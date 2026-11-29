@@ -130,22 +130,6 @@ fn relaunch_args(
     }
 }
 
-#[cfg(test)]
-mod relaunch_tests {
-    use super::relaunch_args;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-
-    #[test]
-    fn a_relaunch_opens_the_session_open_now() {
-        let launch = vec![OsString::from("launched.bubble")];
-        assert_eq!(relaunch_args(launch.clone(), None), launch);
-        let now = Some(Some(PathBuf::from("now.bubble")));
-        assert_eq!(relaunch_args(launch.clone(), now), [OsString::from("now.bubble")]);
-        // Untitled or closed: the launch file is not reopened.
-        assert!(relaunch_args(launch, Some(None)).is_empty());
-    }
-}
 
 /// Windows 10 and 11 slow down the threads of a program they think is in the
 /// background to save power (EcoQoS), and may stop honouring its timer requests. During
@@ -234,4 +218,21 @@ fn failed_to_start(tried: &str, e: &slint::PlatformError) {
              Details are in:\n{log}"
         ))
         .show();
+}
+
+#[cfg(test)]
+mod relaunch_tests {
+    use super::relaunch_args;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_relaunch_opens_the_session_open_now() {
+        let launch = vec![OsString::from("launched.bubble")];
+        assert_eq!(relaunch_args(launch.clone(), None), launch);
+        let now = Some(Some(PathBuf::from("now.bubble")));
+        assert_eq!(relaunch_args(launch.clone(), now), [OsString::from("now.bubble")]);
+        // Untitled or closed: the launch file is not reopened.
+        assert!(relaunch_args(launch, Some(None)).is_empty());
+    }
 }

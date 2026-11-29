@@ -4750,14 +4750,12 @@ impl App {
         }
         if self.start_in_progress() {
             self.start_idle = None;
-        } else if self.session_open() {
-            self.start_answered = false;
-            self.start_idle = None;
-        } else if self
-            .start_idle
-            .get_or_insert_with(Instant::now)
-            .elapsed()
-            >= Duration::from_secs(1)
+        } else if self.session_open()
+            || self
+                .start_idle
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= Duration::from_secs(1)
         {
             self.start_answered = false;
             self.start_idle = None;

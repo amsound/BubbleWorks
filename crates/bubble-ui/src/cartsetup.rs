@@ -1392,18 +1392,31 @@ impl Setup {
         let (a, b) = self.trims();
         let (in_x, out_x) = (self.x_of(a), self.x_of(b));
         let mut fade = String::new();
+        // Every fade is logarithmic (D-68): drawn as that curve, level by height, in 24
+        // steps from `x0` to `x1` (rising for a fade-in, falling for a fade-out).
+        let curve = |x0: f32, x1: f32, rising: bool| {
+            let mut p = String::new();
+            for k in 0..=24 {
+                let t = k as f32 / 24.0;
+                let level = log_fade(if rising { t } else { 1.0 - t });
+                let (x, y) = (x0 + (x1 - x0) * t, h * (1.0 - level));
+                p += &format!("{}{x:.1} {y:.1}", if k == 0 { "M" } else { "L" });
+            }
+            p
+        };
         if has_audio {
             if let Some(f) = self.draft.fade_in.filter(|f| f.ms > 0) {
                 let e = self.x_of((a + f.ms as f64 / 1000.0).min(b));
-                fade += &format!("M{in_x:.1} {h:.1}L{e:.1} 0");
+                fade += &curve(in_x, e, true);
             }
             let fo = self
                 .draft
                 .fade_out
                 .map_or(snap.project.settings.default_fade_out_ms, |f| f.ms);
-            if self.draft.fade_out_at_end && fo > 0 {
+            // A cart fades out into its own end as when it is stopped (not a loop).
+            if !self.draft.looping && fo > 0 {
                 let s = self.x_of((b - fo as f64 / 1000.0).max(a));
-                fade += &format!("M{s:.1} 0L{out_x:.1} {h:.1}");
+                fade += &curve(s, out_x, false);
             }
         }
         win.set_fade_path(fade.into());
@@ -1757,6 +1770,17 @@ impl Setup {
         }
         out
     }
+}
+
+/// The engine's logarithmic fade (linear in dB from −60 dB, the floor pulled to 0) at
+/// `t` from 0 (silent) to 1 (full), for drawing; as `shape` in bubble-engine's mixer.
+fn log_fade(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let g = 10f32.powf(-3.0 * (1.0 - t));
+    ((g - 0.001) / 0.999).max(0.0)
 }
 
 #[cfg(test)]

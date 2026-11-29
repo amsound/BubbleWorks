@@ -545,7 +545,7 @@ mod imp {
         let shortcut = gate
             .shortcuts
             .load()
-            .map_or(true, |s| s.contains(&(shift, code)));
+            .is_none_or(|s| s.contains(&(shift, code)));
         if !bound || shortcut {
             return false;
         }
@@ -828,7 +828,7 @@ mod imp {
             assert!(!r.press(KeyCode::KeyA));
             assert!(!r.release(KeyCode::KeyA));
             assert!(!r.press(KeyCode::F1));
-            assert!(r.events().len() == 0 && sent == 2);
+            assert!(r.events().is_empty() && sent == 2);
             assert_eq!(r.down(), 0);
             // The other tool windows are still Bubble's.
             r.os.front(SETUP);
@@ -1022,6 +1022,7 @@ mod imp {
 
         #[test]
         fn release_ignores_what_changed_since_the_press() {
+            #[allow(clippy::type_complexity)]
             let state: [(&str, fn(&Rig)); 5] = [
                 ("not live", |r| r.gate.live.store(false, SeqCst)),
                 ("tools not live", |r| r.gate.tools_live.store(false, SeqCst)),
@@ -1447,10 +1448,10 @@ mod imp {
                     let mut n = 0u32;
                     while !stop.load(Ordering::SeqCst) {
                         // Contents change every time (KeyA stays bound, never a shortcut).
-                        gate.set_bound(names(&["KeyA", if n % 2 == 0 { "F1" } else { "F2" }]));
+                        gate.set_bound(names(&["KeyA", if n.is_multiple_of(2) { "F1" } else { "F2" }]));
                         let mut sc = gate.shortcuts.lock().unwrap();
                         sc.clear();
-                        sc.push((n % 2 == 0, KeyCode::F3));
+                        sc.push((n.is_multiple_of(2), KeyCode::F3));
                         sc.push((true, KeyCode::KeyA));
                         drop(sc);
                         n += 1;
@@ -1542,7 +1543,7 @@ mod imp {
                     writers.push(std::thread::spawn(move || {
                         let mut n = 0u32;
                         while !s.load(Ordering::SeqCst) {
-                            g.set_bound(names(if n % 2 == 0 { &["KeyA", "F1"] } else { &["KeyA"] }));
+                            g.set_bound(names(if n.is_multiple_of(2) { &["KeyA", "F1"] } else { &["KeyA"] }));
                             n += 1;
                         }
                     }));
@@ -1554,9 +1555,9 @@ mod imp {
                         while !s.load(Ordering::SeqCst) {
                             let mut sc = g.shortcuts.lock().unwrap();
                             sc.clear();
-                            sc.push((n % 2 == 0, KeyCode::F2));
+                            sc.push((n.is_multiple_of(2), KeyCode::F2));
                             drop(sc);
-                            g.set_tools(&[(TOOL, 0), (SETUP, CART_SETUP | (n % 2) as u8 * TYPING)]);
+                            g.set_tools(&[(TOOL, 0), (SETUP, CART_SETUP | ((n % 2) as u8 * TYPING))]);
                             g.add_tool(777, 0);
                             n += 1;
                         }

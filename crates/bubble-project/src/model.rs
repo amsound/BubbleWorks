@@ -525,6 +525,8 @@ pub struct Cart {
     /// `None` = project default fade-out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out: Option<FadeSpec>,
+    /// Not used: every cart fades out into its own end (not a loop), as when stopped.
+    /// Kept so sessions that carry it still read and write the same.
     #[serde(default, skip_serializing_if = "is_default")]
     pub fade_out_at_end: bool,
     #[serde(rename = "loop", default, skip_serializing_if = "is_default")]

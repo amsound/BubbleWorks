@@ -1732,7 +1732,7 @@ fn a_burst_bigger_than_the_ring_is_accounted_for_trigger_by_trigger() {
         .map(|id| c.trigger(*id, TriggerSource::Midi, None))
         .collect();
     let accepted = taken.iter().filter(|t| **t).count();
-    assert!(accepted >= 1 && accepted <= 8, "{accepted} accepted by a ring of 8");
+    assert!((1..=8).contains(&accepted), "{accepted} accepted by a ring of 8");
     // The ring takes the first ones and refuses the rest (no gaps that look like luck).
     assert!(taken[..accepted].iter().all(|t| *t) && taken[accepted..].iter().all(|t| !*t));
     // Every refusal is in the log, and every start that is logged was accepted.

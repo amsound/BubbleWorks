@@ -148,7 +148,7 @@ Superseded in part by D-62: Escape no longer fades or stops anything.
 
 ## D-31 De-click starts; fading loops end — Accepted (audio)
 
-A voice that starts on a non-silent sample (an In point set mid-waveform, a file that does not start at zero) gets a 1.5 ms linear ramp unless the cart already fades in longer; carts starting from silence play sample-exact. A looping cart that is fading out no longer wraps: it plays at most to its Out point and ends (reason "stopped", so play-next does not fire). The de-click length is an engine setting (`EngineConfig::declick_ms`).
+A voice that starts on a non-silent sample (an In point set mid-waveform, a file that does not start at zero) gets a 1.5 ms linear ramp unless the cart already fades in longer; carts starting from silence play sample-exact. A looping cart that is fading out no longer wraps: it plays at most to its Out point and ends (reason "stopped", so play-next does not fire). (Changed by D-67: a stopped loop fades out fully, looping on across the join.) The de-click length is an engine setting (`EngineConfig::declick_ms`).
 
 Also: PPM −10 dBFS moved to three quarters of the scale; gain sliders are −12 … +12 dB with 0 in the middle (values outside are kept, the knob pins at the end); dialogs share one button bar (separator, primary on the right) and small windows size themselves to their content.
 
@@ -333,3 +333,12 @@ A dark line on a light background reads thinner than a white one on dark, so the
 ## D-66 The product is BubbleWorks — Accepted (app, 2026-11-29, version 0.3.0)
 
 The app's name is BubbleWorks wherever people see it: window titles, message boxes, menus, About, the log's first line, the file type name in Explorer, the release files (`BubbleWorks.exe`) and the docs. The interface crate is `crates/bubble-ui` and its program `BubbleWorks` (no "slint" in Bubble's own names; Slint stays credited as the toolkit). What users never see, or what would break, keeps "Bubble": the data folder (preferences, logs, backups and recovery carry on), the `.bubble` session ending (every session and file association keeps working), the default session folder, the internal crate names and the `BUBBLE_*` test switches. Releases are built for Windows x64 only for now.
+
+## D-67 Fades out at a cart's own end, and across a loop's join — Accepted (engine, 2026-11-29)
+
+A cart's fade-out applies whenever it stops: pressed to stop, or reaching its own end (its Out point, or the end of the file). It fades over its own fade-out time (or the session default), reaching silence at the end, and still counts as played to the end, so Play Next follows. A looping cart starts with its fade-in and fades out when stopped, but its loop point never fades in or out; a stopped loop keeps looping while its fade-out runs, so the fade is never cut short (this replaces the earlier rule that a fading loop ends at its Out point). The stored `fade_out_at_end` setting is not used.
+
+
+## D-68 Every fade is logarithmic — Accepted (engine, 2026-11-29)
+
+All fades (in, out on stop, out at a cart's end, Stop All, Page and Group) use the logarithmic curve: linear in dB from −60 dB, the reference player's default law. Imported short clips with quick fades sounded wrong on the gentler equal-power curve used before. There is no setting; the curve stored with each fade is kept in the session but not used. The short anti-click ramps (a few ms) stay linear.

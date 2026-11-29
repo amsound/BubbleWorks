@@ -49,7 +49,8 @@ enum Prepared {
     Files(Vec<std::io::Result<PreparedFile>>),
     Relink(Result<PreparedRelink, ControlError>),
     Moves(PreparedMoves),
-    SaveAs(Result<SaveAsDone, ControlError>),
+    // Boxed: by far the largest result, and the others are passed often.
+    SaveAs(Box<Result<SaveAsDone, ControlError>>),
     /// A new session's folder (and its file) made on the helper thread.
     NewSession(Result<NewSessionDone, String>),
     /// A backup read and decoded, with where its audio files are.
@@ -1252,7 +1253,7 @@ impl Core {
                 // The plan holds its own snapshot: the lock is let go before the files
                 // are checked and the session encoded.
                 let plan = lock().save_as_plan(path);
-                Prepared::SaveAs(plan.and_then(|plan| plan.encode(moves)))
+                Prepared::SaveAs(Box::new(plan.and_then(|plan| plan.encode(moves))))
             }
             Intent::CreateSession(parent, name, wav, then) => {
                 Prepared::NewSession(Core::make_new_session(parent, name, *wav, then))
@@ -1813,8 +1814,10 @@ impl Core {
                     continue;
                 }
                 Intent::SaveAsWith(p, _) => match match prepared {
-                    Prepared::SaveAs(Ok(done)) => Ok(c.finish_save_as_encoded(done)),
-                    Prepared::SaveAs(Err(e)) => Err(e),
+                    Prepared::SaveAs(r) => match *r {
+                        Ok(done) => Ok(c.finish_save_as_encoded(done)),
+                        Err(e) => Err(e),
+                    },
                     _ => Err(ControlError::Invalid("not prepared".into())),
                 } {
                     Ok(bytes) => {

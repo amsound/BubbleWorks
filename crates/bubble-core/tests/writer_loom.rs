@@ -18,6 +18,7 @@
 //!   deadline is NOT modelled (loom has no clock); the waits here are unbounded, so loom
 //!   reporting no deadlock shows that `finish()` always gets its acks, not that it does so
 //!   in time.
+//!
 //! Not modelled: the lane thread dying and restarting, panicking jobs, write errors,
 //! `Remove`, the done channel, `slow()`.
 //!

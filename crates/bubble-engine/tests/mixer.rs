@@ -162,6 +162,104 @@ fn completion_emits_event_and_frees_voice() {
 }
 
 #[test]
+fn a_cart_fades_out_into_its_own_end() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(0.5, 2000);
+    let fade = Fade {
+        frames: 480,
+        curve: FadeCurve::Linear,
+    };
+    // Trimmed to end at 1500: the fade-out is the last 480 frames before it.
+    play(
+        &mut h,
+        1,
+        &buf,
+        PlayParams {
+            end_frame: Some(1500),
+            fade_out: fade,
+            ..Default::default()
+        },
+    );
+    let out = render(&mut m, 2048);
+    let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+    assert!((left[1000] - 0.5).abs() < 1e-6, "full level before the fade: {}", left[1000]);
+    assert!(left[1020..1500].windows(2).all(|w| w[1] <= w[0]), "falls steadily");
+    assert!(left[1260] < 0.3 && left[1260] > 0.2, "about half way: {}", left[1260]);
+    assert!(left[1499] < 0.01, "silent at its end: {}", left[1499]);
+    assert!(left[1500..].iter().all(|s| *s == 0.0));
+    let ev = events(&mut h);
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            EngineEvent::VoiceEnded {
+                reason: EndReason::Completed,
+                ..
+            }
+        )),
+        "still counts as played to the end"
+    );
+}
+
+#[test]
+fn a_cart_shorter_than_its_fade_out_still_sounds_and_a_stop_fades_from_where_it_is() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let fade = Fade {
+        frames: 480,
+        curve: FadeCurve::Linear,
+    };
+    // 300 frames with a 480-frame fade-out: it starts part way down and falls to its end.
+    let short = dc(0.5, 300);
+    play(&mut h, 1, &short, PlayParams { fade_out: fade, ..Default::default() });
+    let out = render(&mut m, 400);
+    let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+    assert!(left[0] > 0.25, "audible from the start: {}", left[0]);
+    assert!(left[299] < 0.01 && left[300..].iter().all(|s| *s == 0.0));
+
+    // Stopped during its end fade: no jump up, then silent within the stop's fade.
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(0.5, 2000);
+    play(&mut h, 2, &buf, PlayParams { end_frame: Some(1500), fade_out: fade, ..Default::default() });
+    let before = render(&mut m, 1260);
+    let last = before[1259 * 2];
+    h.send(EngineCommand::Stop {
+        target: StopTarget::Cart(CartKey(2)),
+        fade: Some(Fade { frames: 100, curve: FadeCurve::Linear }),
+    })
+    .unwrap();
+    let after = render(&mut m, 200);
+    let l: Vec<f32> = after.iter().step_by(2).copied().collect();
+    assert!(l[0] <= last + 1e-6, "no jump up: {} after {}", l[0], last);
+    assert!(l[100..].iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn a_looping_cart_does_not_fade_at_its_out_point() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(0.5, 1000);
+    play(
+        &mut h,
+        1,
+        &buf,
+        PlayParams {
+            looping: true,
+            fade_out: Fade {
+                frames: 480,
+                curve: FadeCurve::Linear,
+            },
+            ..Default::default()
+        },
+    );
+    let out = render(&mut m, 3000);
+    let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+    assert!(left.iter().all(|s| (*s - 0.5).abs() < 1e-6), "a loop plays on at full level");
+    assert_eq!(h.status().active_voices(), 1);
+}
+
+#[test]
 fn looping_wraps_between_in_and_out_points() {
     let (mut h, mut m) = engine(4);
     no_limiter(&mut h);
@@ -903,7 +1001,7 @@ fn group_stop_target_stops_only_that_group() {
 }
 
 #[test]
-fn starting_on_a_loud_sample_ramps_in_and_a_fading_loop_ends() {
+fn starting_on_a_loud_sample_ramps_in_and_a_fading_loop_fades_fully() {
     let (mut h, mut m) = Engine::new(EngineConfig::new(SR, 2)); // default 1.5 ms de-click
     no_limiter(&mut h);
     let a = dc(0.5, 4_800);
@@ -912,8 +1010,8 @@ fn starting_on_a_loud_sample_ramps_in_and_a_fading_loop_ends() {
     assert!(out[0].abs() < 0.02, "starts near silence: {}", out[0]);
     assert!((out[150 * 2] - 0.5).abs() < 1e-6, "full level after 1.5 ms");
 
-    // A looping cart told to stop with a fade longer than what is left plays to its
-    // Out point and ends instead of looping again.
+    // A looping cart told to stop fades out over its whole fade, looping on meanwhile
+    // (the fade is never cut short at the Out point), and then ends.
     let (mut h, mut m) = engine(4);
     no_limiter(&mut h);
     let short = dc(0.25, 960); // 20 ms
@@ -923,7 +1021,10 @@ fn starting_on_a_loud_sample_ramps_in_and_a_fading_loop_ends() {
         &short,
         PlayParams {
             looping: true,
-            fade_out: Fade::from_ms(3_000.0, SR, FadeCurve::Linear),
+            fade_out: Fade {
+                frames: 2_400,
+                curve: FadeCurve::Linear,
+            },
             ..Default::default()
         },
     );
@@ -933,7 +1034,11 @@ fn starting_on_a_loud_sample_ramps_in_and_a_fading_loop_ends() {
         fade: None,
     })
     .unwrap();
-    render(&mut m, 2_000);
+    let out = render(&mut m, 3_000);
+    let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+    assert!(left[1_500] > 0.05, "still sounding, fading, after the Out point: {}", left[1_500]);
+    assert!(left[1..2_400].windows(2).all(|w| w[1] <= w[0] + 1e-6), "falls steadily across joins");
+    assert!(left[2_400..].iter().all(|s| *s == 0.0), "silent once the fade is done");
     let ended = events(&mut h).into_iter().any(|e| {
         matches!(
             e,
@@ -944,7 +1049,7 @@ fn starting_on_a_loud_sample_ramps_in_and_a_fading_loop_ends() {
             }
         )
     });
-    assert!(ended, "ended at the Out point while fading");
+    assert!(ended, "ended once faded out");
 }
 
 #[test]

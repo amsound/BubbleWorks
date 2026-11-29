@@ -18,7 +18,7 @@ use bubble_engine::{
     db_to_gain,
 };
 use bubble_project::{
-    Action, AssetMeta, Binding, BindingSource, Cart, Control, Curve, DuplicatePolicy,
+    Action, AssetMeta, Binding, BindingSource, Cart, Control, DuplicatePolicy,
     AssetRef, ExclusiveGroup, Extra, FadeSpec, MouseMode, OutroStart, Page, Project, Retrigger, Scope,
     Section, Sections, StopScope, Trim, io as pio, make_asset_ref, output_index, relink,
 };
@@ -1606,13 +1606,13 @@ impl Controller {
             (None, Some(t)) => (at(t.in_frames), Some(at(t.out_frames))),
             (None, None) => (0, None),
         };
+        // Every fade is logarithmic (linear in dB, as the reference player's default
+        // law): imported short clips with quick fades sounded wrong on a gentler curve.
+        // The curve stored with a fade is kept in the session but not used (owner,
+        // 2026-11-29: no choice of curve).
         let fade = |f: FadeSpec| Fade {
             frames: (f.ms as u64 * rate as u64 / 1000) as u32,
-            curve: match f.curve {
-                Curve::Linear => FadeCurve::Linear,
-                Curve::EqualPower => FadeCurve::EqualPower,
-                Curve::Exponential => FadeCurve::Exponential,
-            },
+            curve: FadeCurve::Exponential,
         };
         let retrigger = match c.retrigger.unwrap_or(s.default_retrigger) {
             Retrigger::Restart => bubble_engine::Retrigger::Restart,

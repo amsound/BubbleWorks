@@ -233,6 +233,9 @@ struct Voice {
     pan_r: Ramp,
     env: Envelope,
     fade_out: Fade,
+    /// The play's own speed (its preset), for the fade into its end: the live speed bar
+    /// does not move that fade's level.
+    play_speed: f32,
     group: u32,
     page: u32,
     started_seq: u64,
@@ -269,6 +272,7 @@ impl Voice {
             pan_r: Ramp::new(0.0),
             env: Envelope::start(Fade::NONE),
             fade_out: Fade::NONE,
+            play_speed: 1.0,
             group: 0,
             page: 0,
             started_seq: 0,
@@ -309,6 +313,7 @@ impl Voice {
             pan_r: self.pan_r,
             env: self.env,
             fade_out: self.fade_out,
+            play_speed: self.play_speed,
             group: self.group,
             page: self.page,
             started_seq: self.started_seq,
@@ -329,14 +334,11 @@ impl Voice {
     }
 
     /// At or past the Out point: moves on to the next section or loops, carrying the
-    /// overshoot so the join is sample for sample. False when the voice ends here:
-    /// nothing follows, or a plain loop is fading out (it plays to its Out). A cart
-    /// in sections fades out across the joins, so a fade is never cut short.
+    /// overshoot so the join is sample for sample. False when the voice ends here
+    /// (nothing follows). A loop, or a cart in sections, fades out across the joins, so
+    /// a fade is never cut short; the loop point itself never fades (owner, 2026-11-29).
     /// `audio` is the voice's own, held apart while it renders.
     fn pass_out(&mut self, audio: &Playable) -> bool {
-        if self.env.stopping() && self.section == VoiceSection::Whole {
-            return false;
-        }
         let over = self.pos.saturating_sub(self.end);
         let (start, end, looping, section) = match self.section {
             VoiceSection::Intro => (self.main.0, self.main.1, true, VoiceSection::Main),
@@ -535,7 +537,10 @@ impl Mixer {
                     if matches_target(v, target) {
                         let f = fade.unwrap_or(v.fade_out);
                         v.pending_reason = EndReason::Stopped;
-                        v.env.release(f.frames.max(kill), f.curve);
+                        // A fade of the safety ramp's length or less is that ramp: linear
+                        // (a logarithmic one this short would drop at once and click).
+                        let curve = if f.frames <= kill { FadeCurve::Linear } else { f.curve };
+                        v.env.release(f.frames.max(kill), curve);
                     }
                 }
             }
@@ -723,8 +728,10 @@ impl Mixer {
                 } else {
                     kill
                 };
+                // The safety ramp alone is linear (see Stop).
+                let curve = if f <= kill { FadeCurve::Linear } else { v.fade_out.curve };
                 v.pending_reason = EndReason::Stopped;
-                v.env.release(f, v.fade_out.curve);
+                v.env.release(f, curve);
             }
         }
 
@@ -754,6 +761,7 @@ impl Mixer {
         v.pos = start;
         v.frac = 0.0;
         v.rate = Ramp::new(p.speed.clamp(0.0, MAX_SPEED));
+        v.play_speed = p.speed.clamp(0.05, MAX_SPEED);
         v.peak_l = 0.0;
         v.peak_r = 0.0;
         v.start = start;
@@ -1036,7 +1044,24 @@ impl Mixer {
                     // Held at (or slowing into) speed 0, a voice would repeat one sample:
                     // a DC offset, not silence. Fade it out below 5% speed.
                     let moving = (v.rate.cur / 0.05).min(1.0);
-                    let g = v.gain.next() * env * moving;
+                    // The cart's fade-out at its own end, as when it is stopped (D-67):
+                    // a level from how far the end is (not looping, nothing after), so the
+                    // cart is still playing, not stopping, until it ends there (presses,
+                    // seeks, speed and Play Next as before); a stop meanwhile fades down
+                    // from this level. Over the fade's length at the play's own speed,
+                    // reaching silence on its last frame.
+                    let at_end = if v.fade_out.frames > 0 && v.after_out().is_none() {
+                        let left = v.end.saturating_sub(v.pos) as f32 - f - 1.0;
+                        let span = v.fade_out.frames as f32 * v.play_speed;
+                        if left < span {
+                            shape(v.fade_out.curve, left / span)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    let g = v.gain.next() * env * moving * at_end;
                     if direct {
                         // Keep the pan ramps moving; balance does not apply to 5.1.
                         v.pan_l.next();
@@ -1079,7 +1104,7 @@ impl Mixer {
                     v.frac -= step as f64;
                     v.pos += step;
                     if v.pos >= v.end {
-                        // A loop that is fading out plays to its Out point and ends.
+                        // A loop goes on (a fade-out carries on across the join).
                         if !v.pass_out(&audio) {
                             finished = Some(if v.env.stopping() {
                                 v.pending_reason
