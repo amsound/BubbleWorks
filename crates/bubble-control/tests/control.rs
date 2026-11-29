@@ -2123,8 +2123,8 @@ fn a_relink_is_worked_out_off_the_session_and_applied_in_one_quick_step() {
     assert_eq!(c.project().assets[0].path, "../Moved/Sounds/a.wav");
     assert_eq!(c.project().assets[2].path, "../Moved/Sounds/c.wav");
     // Only the file chosen was fingerprinted again; the others kept theirs.
-    for i in 0..3 {
-        assert_eq!(c.project().assets[i].fingerprint, before.assets[i].fingerprint);
+    for (now, then) in c.project().assets.iter().zip(&before.assets).take(3) {
+        assert_eq!(now.fingerprint, then.fingerprint);
     }
     wait_ready(&mut c);
     assert!(c.missing_assets().is_empty());
