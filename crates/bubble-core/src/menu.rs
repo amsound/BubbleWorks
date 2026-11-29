@@ -87,6 +87,10 @@ pub enum Cmd {
     ToggleEditMode,
     AddPage,
     RemovePage,
+    /// Edit ▸ Clear Page: every cart on the current page.
+    ClearPage,
+    /// Edit ▸ Rename Page…: the current page's tab, ready to type.
+    RenamePage,
     StopAll,
     StopPage,
     StopAllNow,
@@ -94,7 +98,7 @@ pub enum Cmd {
     Outputs,
     /// This machine's settings (Bubble ▸ Settings… on a Mac, File ▸ Settings… elsewhere).
     Settings,
-    /// Session ▸ Grid Size: the current page's rows and columns.
+    /// Edit ▸ Grid Size: the current page's rows and columns.
     GridSize(u16, u16),
     ReassignOutputs,
     MidiEnabled,
@@ -105,10 +109,19 @@ pub enum Cmd {
     MouseLeftRight,
     ScopeGlobal,
     Limiter,
+    /// Settings ▸ Audio ▸ Check System Volume.
+    VolumeCheck,
     ShowLog,
-    ShowDiagnostics,
     /// Shows Bubble's log file (start-up and audio events) in the file manager.
     ShowLogs,
+    /// Help ▸ Bubble User Guide: the guide on the web.
+    UserGuide,
+    /// Help ▸ Acknowledgements: the open-source libraries Bubble uses, and their
+    /// licences.
+    Acknowledgements,
+    /// About Bubble: its version, and Slint and the libraries credited (Help menu
+    /// outside macOS; the Bubble menu on a Mac).
+    About,
     /// Global output attenuation preset in dB.
     OutputLevel(i32),
     ProjectSettings,
@@ -232,7 +245,7 @@ pub fn t(label: &str) -> String {
         let core: String = w.chars().filter(|c| c.is_alphanumeric()).collect();
         core.len() == 1 && core.chars().all(|c| c.is_ascii_uppercase())
             || core.len() > 1 && core.chars().all(|c| !c.is_lowercase())
-            || ["Bubble", "SpotOn", "Finder"].contains(&core.as_str())
+            || ["Bubble", "BubbleWorks", "SpotOn", "Finder"].contains(&core.as_str())
     };
     label
         .split(' ')
@@ -292,13 +305,23 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             Cmd::RevealSession,
         )
         .enabled(snap.path.is_some()),
-        Item::action(t("Relink Missing Files…"), Cmd::Relink),
+        // Only when something is missing: otherwise the dialog has nothing to find.
+        Item::action(t("Relink Missing Files…"), Cmd::Relink).enabled(!snap.missing.is_empty()),
         Item::action(t("Reload All Audio"), Cmd::ReloadAudio),
     ]);
     #[cfg(not(target_os = "macos"))]
     file.extend([
         Item::Separator,
-        Item::action(t("Quit"), Cmd::Quit).accel("CmdOrCtrl+Q"),
+        // Windows names it Exit.
+        Item::action(
+            if cfg!(target_os = "macos") {
+                "Quit"
+            } else {
+                "Exit"
+            },
+            Cmd::Quit,
+        )
+        .accel("CmdOrCtrl+Q"),
     ]);
 
     let edit = vec![
@@ -344,10 +367,6 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             .accel("CmdOrCtrl+D")
             .enabled(has_sel),
         Item::action(t("Clear Cart"), Cmd::ClearCart).enabled(has_sel),
-        Item::Separator,
-        Item::action(t("Edit Mode"), Cmd::ToggleEditMode)
-            .accel("CmdOrCtrl+E")
-            .check(st.edit_mode),
     ];
     let machine = core.prefs.machine();
     let level = machine.output_level_db;
@@ -377,9 +396,10 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
     ]);
 
     let cart = vec![
+        // Edit mode only: Show mode locks editing.
         Item::action(t("Cart Setup…"), Cmd::AudioSetup)
             .accel("CmdOrCtrl+I")
-            .enabled(has_sel),
+            .enabled(has_sel && st.edit_mode),
         Item::action(t("Speed Bar…"), Cmd::SpeedBar)
             .accel("CmdOrCtrl+B")
             .enabled(has_sel),
@@ -404,12 +424,12 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         .map(|(r, c)| {
             Item::action(grid_label(r, c), Cmd::GridSize(r, c))
                 .check((r, c) == (rows, cols))
-                .enabled(grid_fits(snap, snap.page, r, c))
+                .enabled(st.edit_mode && grid_fits(snap, snap.page, r, c))
         })
         .collect();
     grid.extend([
         Item::Separator,
-        Item::action(t("Other…"), Cmd::PageSettings),
+        Item::action(t("Other…"), Cmd::PageSettings).enabled(st.edit_mode),
     ]);
 
     let audio = vec![
@@ -440,17 +460,33 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         backups.push(Item::action(t("No backups yet"), Cmd::RestoreBackup(0)).enabled(false));
     }
     let session = vec![
-        Item::action(t("Session Settings…"), Cmd::ProjectSettings).accel("CmdOrCtrl+Comma"),
+        // No shortcut: ⌘, is the Mac's Settings (this computer's), and Windows has none.
+        Item::action(t("Session Settings…"), Cmd::ProjectSettings),
         Item::sub(t("Restore from Backup"), backups),
-        Item::Separator,
-        Item::action(t("Add Page"), Cmd::AddPage),
-        Item::action(t("Copy Page"), Cmd::CopyPage),
-        Item::action(t("Paste Page (Replaces This One)"), Cmd::PastePage)
-            .enabled(core.page_clip.is_some()),
-        Item::sub(t("Grid Size"), grid),
-        Item::Separator,
-        Item::action(t("Delete Page…"), Cmd::RemovePage).enabled(pages > 1),
     ];
+    // The current page, in the page tab menu's order (Add first), edited in Edit mode
+    // only (Copy works in Show mode too); Edit Mode last.
+    let page_has_carts = snap
+        .project
+        .pages
+        .get(snap.page)
+        .is_some_and(|p| !p.cells.is_empty());
+    let mut edit = edit;
+    edit.extend([
+        Item::Separator,
+        Item::action(t("Add Page"), Cmd::AddPage).enabled(st.edit_mode),
+        Item::action(t("Rename Page…"), Cmd::RenamePage).enabled(st.edit_mode),
+        Item::sub(t("Grid Size"), grid),
+        Item::action(t("Copy Page"), Cmd::CopyPage),
+        Item::action(t("Paste Page (Replace)"), Cmd::PastePage)
+            .enabled(st.edit_mode && core.page_clip.is_some()),
+        Item::action(t("Clear Page"), Cmd::ClearPage).enabled(st.edit_mode && page_has_carts),
+        Item::action(t("Delete Page…"), Cmd::RemovePage).enabled(st.edit_mode && pages > 1),
+        Item::Separator,
+        Item::action(t("Edit Mode"), Cmd::ToggleEditMode)
+            .accel("CmdOrCtrl+E")
+            .check(st.edit_mode),
+    ]);
     let view = vec![
         Item::sub(
             "Page Bar Size",
@@ -473,7 +509,6 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         ),
         Item::Separator,
         Item::action(t("Playout Log"), Cmd::ShowLog).accel("CmdOrCtrl+L"),
-        Item::action(t("Audio Diagnostics"), Cmd::ShowDiagnostics),
         Item::action(t("Show Log File"), Cmd::ShowLogs),
     ];
     // Windows and Linux: Settings… in File (macOS has it in the Bubble menu).
@@ -483,6 +518,13 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             at..at,
             [Item::Separator, Item::action(t("Settings…"), Cmd::Settings)],
         );
+    }
+    let mut help = vec![
+        Item::action(t("BubbleWorks User Guide"), Cmd::UserGuide),
+        Item::action(t("Acknowledgements"), Cmd::Acknowledgements),
+    ];
+    if !cfg!(target_os = "macos") {
+        help.extend([Item::Separator, Item::action(t("About BubbleWorks"), Cmd::About)]);
     }
     let top = |title: &str, items| Top {
         title: title.into(),
@@ -496,6 +538,7 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             top("Cart", cart),
             top("Audio", audio),
             top("View", view),
+            top("Help", help),
         ],
     }
 }
@@ -503,7 +546,7 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
 /// How a playing cart shows its progress, in `Prefs.tile_progress` order.
 pub const TILE_PROGRESS: [&str; 3] = ["Progress Bar", "Clock", "Countdown Only"];
 
-/// Grid sizes offered in Session ▸ Grid Size (rows, columns).
+/// Grid sizes offered in Edit ▸ Grid Size (rows, columns).
 pub const GRID_SIZES: [(u16, u16); 8] = [
     (3, 4),
     (3, 5),
@@ -599,6 +642,11 @@ pub fn apply_common(
         Cmd::Limiter => {
             let on = !core.prefs.machine().limiter;
             core.edit_machine(|p| p.limiter = Some(on));
+        }
+        Cmd::VolumeCheck => {
+            core.prefs.skip_volume_check = !core.prefs.skip_volume_check;
+            core.save_prefs();
+            core.volume_check_changed();
         }
         Cmd::OutputLevel(db) => core.edit_machine(|p| p.output_level_db = Some(*db as f32)),
         Cmd::GridSize(r, c) => intents.push(crate::Intent::ResizePage(snap.page, *r, *c)),

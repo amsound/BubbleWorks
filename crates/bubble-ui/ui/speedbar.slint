@@ -1,0 +1,466 @@
+// Speed Bar: one cart's playback speed, live, in a small window of its own (board
+// "Speed bar, minimal layout – Windows 11", layout B). Up to four are open at once, one
+// per cart; the window's title names the cart. Everything shown comes from Rust
+// (src/speedbar.rs); every press goes back to it.
+//
+//   [−] [▒▒▒▒▒▒▒▒|100%          ] [+]
+//   [ x0 | 2.0 s ⏱ ]   [ 1.0 s ⏱ | x1 ]
+//
+// Choosing a time (board "Speed bar: choosing the x0 / x1 time with preset chips",
+// 2026-11-28): the lower row becomes the times, the x0 or x1 tag at its own end; a
+// time applies at once and the row comes back. The window keeps its size.
+//
+//   [x0] [0.5 s] [1.0 s] [2.0 s] [3.0 s] [5.0 s]
+
+import { Theme, SvgIcon, ThemeIcons } from "theme.slint";
+
+export struct SpeedInfo {
+    number: string,
+    label: string,
+    colour: color,
+    number-colour: color,
+    // 0 stopped, 1 playing, 2 slowing, 3 halted, 4 returning.
+    state: int,
+    state-text: string,
+    percent: string,
+    caption: string,
+    x0-time: string,
+    x1-time: string,
+}
+
+// x0 or x1: a large action, then its time with a timer, which opens the chooser.
+component SplitButton inherits Rectangle {
+    in property <string> text;
+    in property <string> time;
+    // The action waits for the cart to play; its time can be chosen any time.
+    in property <bool> enabled: true;
+    // 0 plain, 1 in progress (accent tint), 2 the thing to press (accent),
+    // 3 done (amber).
+    in property <int> look;
+    in property <string> label;
+    // x1: its time first, the action at the right (a mirror of x0).
+    in property <bool> flip;
+    callback pressed();
+    callback choose();
+    height: 48px;
+    horizontal-stretch: 1;
+    border-radius: Theme.mac ? 8px : 4px;
+    border-width: root.look == 0 && Theme.mac ? 0px : 1phx;
+    border-color: root.look == 3 ? Theme.warning : root.look == 1 ? Theme.accent : Theme.control-border;
+    background: root.look == 2 ? Theme.accent : root.look == 1 ? Theme.accent.transparentize(55%) : root.look == 3 ? Theme.warning.transparentize(85%) : Theme.mac ? Theme.text.transparentize(87%) : Theme.control;
+    // No clip: the two halves round their own outer corners (a rounded clip is drawn
+    // off-screen and pasted back, blurring what is inside at 150 %).
+    property <color> ink: root.look == 2 ? Theme.on-accent : root.look == 3 ? Theme.warning : Theme.text;
+    HorizontalLayout {
+        if !root.flip: act-half := Rectangle {
+            horizontal-stretch: 1;
+            border-top-left-radius: root.border-radius;
+            border-bottom-left-radius: root.border-radius;
+            accessible-role: button;
+            accessible-label: root.label;
+            background: act.pressed ? Theme.text.transparentize(80%) : act.has-hover && root.enabled ? Theme.text.transparentize(92%) : transparent;
+            Text {
+                text: root.text;
+                font-size: 16px;
+                font-weight: 700;
+                color: root.ink;
+                opacity: root.enabled ? 1 : 0.45;
+            }
+            act := TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.pressed();
+                }
+            }
+        }
+        if !root.flip: Rectangle {
+            width: 1phx;
+            background: root.look == 2 ? Theme.on-accent.transparentize(60%) : Theme.control-border.transparentize(40%);
+        }
+        Rectangle {
+            width: 84px;
+            border-top-left-radius: root.flip ? root.border-radius : 0;
+            border-bottom-left-radius: root.flip ? root.border-radius : 0;
+            border-top-right-radius: root.flip ? 0 : root.border-radius;
+            border-bottom-right-radius: root.flip ? 0 : root.border-radius;
+            accessible-role: button;
+            accessible-label: root.label + " time";
+            background: pick.pressed ? Theme.text.transparentize(80%) : pick.has-hover ? Theme.text.transparentize(92%) : transparent;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 6px;
+                Text {
+                    text: root.time;
+                    color: root.ink;
+                    vertical-alignment: center;
+                    opacity: root.enabled ? 1 : 0.6;
+                }
+                SvgIcon {
+                    files: ThemeIcons.timer;
+                    dp: 16px;
+                    y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+                    colour: root.ink;
+                }
+            }
+            pick := TouchArea {
+                clicked => {
+                    root.choose();
+                }
+            }
+        }
+        if root.flip: Rectangle {
+            width: 1phx;
+            background: root.look == 2 ? Theme.on-accent.transparentize(60%) : Theme.control-border.transparentize(40%);
+        }
+        if root.flip: Rectangle {
+            horizontal-stretch: 1;
+            border-top-right-radius: root.border-radius;
+            border-bottom-right-radius: root.border-radius;
+            accessible-role: button;
+            accessible-label: root.label;
+            background: act2.pressed ? Theme.text.transparentize(80%) : act2.has-hover && root.enabled ? Theme.text.transparentize(92%) : transparent;
+            Text {
+                text: root.text;
+                font-size: 16px;
+                font-weight: 700;
+                color: root.ink;
+                opacity: root.enabled ? 1 : 0.45;
+            }
+            act2 := TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.pressed();
+                }
+            }
+        }
+    }
+}
+
+// The speed as a bar box: 25 % at the left, 100 % at the centre hairline, 400 % at the
+// right (a log scale), filled from the centre to the speed, the value written on the
+// empty side of the centre. Drag to set it; a double click or tap: 100 %.
+component SpeedBox inherits Rectangle {
+    in property <float> speed;
+    // Halted (x0 done): filled amber from the left edge.
+    in property <bool> halted;
+    callback changed(float);
+    callback reset();
+    // Screen readers: a step down or up.
+    callback step(bool);
+    property <float> p: root.speed <= 0.25 ? 0 : min(1, ln(root.speed / 0.25) / ln(16));
+    // The speed line, 2 dp on whole pixels.
+    property <length> line: max(1phx, round(2px / 1phx) * 1phx);
+    property <length> centre: round(root.width / 2 / 1phx) * 1phx;
+    property <length> at: round(root.width * root.p / 1phx) * 1phx;
+    height: 40px;
+    horizontal-stretch: 1;
+    border-radius: Theme.mac ? 6px : 4px;
+    border-width: 1phx;
+    border-color: Theme.control-border;
+    background: Theme.dark ? #15171b : #ffffff;
+    accessible-role: slider;
+    accessible-label: "Speed";
+    accessible-value: label.text;
+    accessible-action-increment => {
+        root.step(true);
+    }
+    accessible-action-decrement => {
+        root.step(false);
+    }
+    // The fill, between the speed and the centre.
+    Rectangle {
+        x: min(root.at, root.centre);
+        y: 1phx;
+        width: abs(root.at - root.centre);
+        height: parent.height - 2phx;
+        background: root.halted ? Theme.warning.transparentize(55%) : Theme.accent.transparentize(Theme.dark ? 62% : 55%);
+    }
+    // Where the speed is: a 2 px line (amber when halted).
+    if root.at != root.centre: Rectangle {
+        x: round(clamp(root.at - root.line / 2, 1phx, root.width - 1phx - root.line) / 1phx) * 1phx;
+        y: 1phx;
+        width: root.line;
+        height: parent.height - 2phx;
+        background: root.halted ? Theme.warning : Theme.accent;
+    }
+    // 100 %.
+    Rectangle {
+        x: root.centre;
+        y: 1phx;
+        width: 1phx;
+        height: parent.height - 2phx;
+        background: Theme.text.transparentize(50%);
+    }
+    label := Text {
+        x: root.at <= root.centre ? root.centre + 10px : round((root.centre - 10px - self.width) / 1phx) * 1phx;
+        text: round(root.speed * 100) + "%";
+        font-size: 16px;
+        color: Theme.text;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    // A drag sets the speed once the pointer has moved a little: a tap (or the first
+    // of a double tap, which resets) changes nothing, and never restarts a halted cart.
+    property <bool> dragging;
+    property <duration> last-down: -10s;
+    property <bool> resetting;
+    ta := TouchArea {
+        mouse-cursor: ew-resize;
+        function set(x: length) {
+            let q = clamp(x / root.width, 0, 1);
+            let v = 0.25 * pow(16, q);
+            // Close to 100 %: exactly 100 %.
+            root.changed(abs(v - 1) < 0.03 ? 1 : v);
+        }
+        // Two presses within 400 ms (a double click or a double tap): 100 %, as quick
+        // edit's sliders do. Slint's own double click misses taps.
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.dragging = false;
+                if animation-tick() - root.last-down < 400ms {
+                    // Reset, and held on: a drag after it does not move it again.
+                    root.last-down = -10s;
+                    root.resetting = true;
+                    root.reset();
+                } else {
+                    root.resetting = false;
+                    root.last-down = animation-tick();
+                }
+            }
+        }
+        moved => {
+            if self.pressed && !root.resetting && (root.dragging || abs(self.mouse-x - self.pressed-x) > 4px) {
+                // A drag is not the first press of a double one.
+                root.last-down = -10s;
+                root.dragging = true;
+                self.set(self.mouse-x);
+            }
+        }
+
+    }
+}
+
+// The − and + beside the box: a 5 % step.
+component StepButton inherits Rectangle {
+    in property <bool> plus;
+    callback clicked();
+    width: 40px;
+    height: 40px;
+    border-radius: Theme.mac ? 6px : 4px;
+    border-width: 1phx;
+    border-color: Theme.control-border;
+    background: ta.pressed ? Theme.text.transparentize(80%) : ta.has-hover ? Theme.button-hover : Theme.control;
+    accessible-role: button;
+    accessible-label: root.plus ? "Faster" : "Slower";
+    // Drawn on whole pixels: a 14 dp bar, and a crossing one for +.
+    Rectangle {
+        x: round((parent.width - 14px) / 2 / 1phx) * 1phx;
+        y: round((parent.height - 2phx) / 2 / 1phx) * 1phx;
+        width: 14px;
+        height: 2phx;
+        background: Theme.text;
+    }
+    if root.plus: Rectangle {
+        x: round((parent.width - 2phx) / 2 / 1phx) * 1phx;
+        y: round((parent.height - 14px) / 2 / 1phx) * 1phx;
+        width: 2phx;
+        height: 14px;
+        background: Theme.text;
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A time in the chooser row: the current one filled with the accent.
+component TimeChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback chosen();
+    height: 48px;
+    horizontal-stretch: 1;
+    min-width: 0;
+    preferred-width: 0;
+    border-radius: Theme.mac ? 8px : 4px;
+    border-width: root.on || Theme.mac ? 0px : 1phx;
+    border-color: Theme.control-border;
+    background: root.on ? Theme.accent : ta.pressed ? Theme.text.transparentize(80%) : ta.has-hover ? Theme.button-hover : Theme.mac ? Theme.text.transparentize(87%) : Theme.control;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    Text {
+        text: root.text;
+        color: root.on ? Theme.on-accent : Theme.text;
+        font-weight: 600;
+    }
+    ta := TouchArea {
+        clicked => {
+            root.chosen();
+        }
+    }
+}
+
+// x0 or x1 at the end of the chooser row: which time is being set. Pressed, the row
+// goes back without a change.
+component TimeTag inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    callback pressed();
+    width: 44px;
+    height: 48px;
+    border-radius: Theme.mac ? 8px : 4px;
+    border-width: 1phx;
+    border-color: Theme.accent;
+    background: ta.pressed ? Theme.accent.transparentize(60%) : Theme.accent.transparentize(Theme.dark ? 82% : 85%);
+    accessible-role: button;
+    accessible-label: root.label;
+    Text {
+        text: root.text;
+        font-size: 16px;
+        font-weight: 700;
+        color: Theme.text;
+    }
+    ta := TouchArea {
+        clicked => {
+            root.pressed();
+        }
+    }
+}
+
+export component SpeedBarWindow inherits Window {
+    in property <image> window-icon;
+    in property <string> window-title;
+    title: window-title;
+    icon: window-icon;
+    width: 360px;
+    // As tall as what it holds.
+    height: body.preferred-height;
+    background: Theme.cart-panel;
+    default-font-family: Theme.ui-font;
+    default-font-size: Theme.mac ? 13px : 14px;
+
+    in property <SpeedInfo> info;
+    // The slider: the live speed while playing, else the cart's preset.
+    in-out property <float> speed: 1;
+    // The time chooser: none (-1), x0 (0) or x1 (1), its times, and which is chosen
+    // (-1: none of them, as an x1 set to Instant).
+    in property <int> picking: -1;
+    in property <[string]> times;
+    in property <int> chosen-time: -1;
+
+    callback speed-changed(float);
+    // "x0", "x1", "reset", "pick-x0", "pick-x1", "close-pick".
+    callback action(string);
+    // A time from the chooser (its index).
+    callback time-chosen(int);
+
+
+    // A 5 % step from the speed shown, on whole 5 %, within 25 – 400 %. Nothing at the
+    // ends, and − does nothing while slowing or halted (below 25 %): it would restart
+    // the cart.
+    function step(up: bool) {
+        if (!up && root.speed <= 0.25) || (up && root.speed >= 4) || root.info.state == 3 {
+            return;
+        }
+        let pc = round(root.speed * 100);
+        let next = up ? (floor(pc / 5) + 1) * 5 : (ceil(pc / 5) - 1) * 5;
+        let v = clamp(next / 100, 0.25, 4);
+        root.speed = v;
+        root.speed-changed(v);
+    }
+
+    FocusScope {
+        body := VerticalLayout {
+            padding: 12px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 8px;
+                StepButton {
+                    clicked => {
+                        root.step(false);
+                    }
+                }
+                SpeedBox {
+                    speed: root.info.state == 3 ? 0 : root.speed;
+                    halted: root.info.state == 3;
+                    changed(v) => {
+                        root.speed = v;
+                        root.speed-changed(v);
+                    }
+                    reset => {
+                        root.action("reset");
+                    }
+                    step(up) => {
+                        root.step(up);
+                    }
+                }
+                StepButton {
+                    plus: true;
+                    clicked => {
+                        root.step(true);
+                    }
+                }
+            }
+            // x0 and x1.
+            if root.picking < 0: HorizontalLayout {
+                spacing: 12px;
+                SplitButton {
+                    text: "x0";
+                    label: Theme.mac ? "Slow to a Stop" : "Slow to a stop";
+                    time: info.x0-time;
+                    enabled: info.state != 0;
+                    look: info.state == 2 ? 1 : info.state == 3 ? 3 : 0;
+                    pressed => {
+                        root.action("x0");
+                    }
+                    choose => {
+                        root.action("pick-x0");
+                    }
+                }
+                SplitButton {
+                    text: "x1";
+                    flip: true;
+                    label: Theme.mac ? "Back to Normal Speed" : "Back to normal speed";
+                    time: info.x1-time;
+                    enabled: info.state != 0;
+                    look: info.state == 4 ? 1 : info.state == 3 ? 2 : 0;
+                    pressed => {
+                        root.action("x1");
+                    }
+                    choose => {
+                        root.action("pick-x1");
+                    }
+                }
+            }
+            // Choosing a time: the times in place of x0 and x1, the tag at the end
+            // its button was (x0 left, x1 right).
+            if root.picking >= 0: HorizontalLayout {
+                spacing: 6px;
+                if root.picking == 0: TimeTag {
+                    text: "x0";
+                    label: Theme.mac ? "Slow to a Stop Time: Close" : "Slow to a stop time: close";
+                    pressed => {
+                        root.action("close-pick");
+                    }
+                }
+                for t[i] in root.times: TimeChip {
+                    text: t;
+                    on: root.chosen-time == i;
+                    chosen => {
+                        root.time-chosen(i);
+                    }
+                }
+                if root.picking == 1: TimeTag {
+                    text: "x1";
+                    label: Theme.mac ? "Back to Normal Time: Close" : "Back to normal time: close";
+                    pressed => {
+                        root.action("close-pick");
+                    }
+                }
+            }
+        }
+    }
+}

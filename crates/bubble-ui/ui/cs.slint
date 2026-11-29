@@ -1,0 +1,1259 @@
+// Cart Setup's parts, to the build spec (Windows 11, 100 / 125 / 150 / 200 %):
+// geometry in dp, every hairline 1phx, every icon an SVG drawn at exactly its file's
+// size or twice it in physical pixels (spec section 7).
+
+import { Theme, TextCommand, Clock, SvgIcon, IconFiles, ThemeIcons } from "theme.slint";
+export { SvgIcon, IconFiles } from "theme.slint";
+
+// One icon in each size it is drawn in (`f12` only for the 12 dp class).
+
+// The icons Cart Setup uses: Fluent System Icons (MIT) and three drawn for Bubble.
+// The `f30` files (transport, copy, paste, delete) are the same designs drawn on the
+// 30 px grid (2 px lines, straight edges on whole pixels): Cart Setup and quick edit
+// show them at 20 dp, which is 30 px at 150 %, where a scaled file's lines fall
+// between pixels.
+export global Ic {
+    out property <IconFiles> zoom-fit: {
+        f16: @image-url("icons/zoom-to-fit-16.svg"),
+        f20: @image-url("icons/zoom-to-fit-20.svg"),
+        f24: @image-url("icons/zoom-to-fit-24.svg"),
+        f30: @image-url("icons/zoom-to-fit-30.svg"),
+    };
+    // The tiles' In-and-Out trim icon (one design for both, tiles spec 6).
+    out property <IconFiles> top-tail: {
+        f16: @image-url("icons/tiles/trim-in-out-16.svg"),
+        f20: @image-url("icons/tiles/trim-in-out-20.svg"),
+        f24: @image-url("icons/tiles/trim-in-out-24.svg"),
+        // Drawn on the 30 px grid: Cart Setup shows it at 20 dp, 30 px at 150 %.
+        f30: @image-url("icons/tiles/trim-in-out-30.svg"),
+    };
+    out property <IconFiles> set-playhead: {
+        f16: @image-url("icons/set-to-playhead-16.svg"),
+        f20: @image-url("icons/set-to-playhead-20.svg"),
+        f24: @image-url("icons/set-to-playhead-24.svg"),
+        f30: @image-url("icons/set-to-playhead-30.svg"),
+    };
+    out property <IconFiles> previous: {
+        f16: @image-url("icons/fluent/arrow_previous_16_regular.svg"),
+        f20: @image-url("icons/fluent/arrow_previous_20_regular.svg"),
+        f24: @image-url("icons/fluent/arrow_previous_24_regular.svg"),
+        f30: @image-url("icons/previous-30.svg"),
+    };
+    out property <IconFiles> repeat: {
+        f16: @image-url("icons/fluent/arrow_repeat_all_16_regular.svg"),
+        f20: @image-url("icons/fluent/arrow_repeat_all_20_regular.svg"),
+        f24: @image-url("icons/fluent/arrow_repeat_all_24_regular.svg"),
+        f30: @image-url("icons/repeat-30.svg"),
+    };
+    out property <IconFiles> play: {
+        f16: @image-url("icons/fluent/play_16_regular.svg"),
+        f20: @image-url("icons/fluent/play_20_regular.svg"),
+        f24: @image-url("icons/fluent/play_24_regular.svg"),
+        f30: @image-url("icons/play-30.svg"),
+    };
+    out property <IconFiles> pause: {
+        f16: @image-url("icons/fluent/pause_16_regular.svg"),
+        f20: @image-url("icons/fluent/pause_20_regular.svg"),
+        f24: @image-url("icons/fluent/pause_24_regular.svg"),
+        f30: @image-url("icons/pause-30.svg"),
+    };
+    out property <IconFiles> speaker-mute: {
+        f16: @image-url("icons/fluent/speaker_mute_16_regular.svg"),
+        f20: @image-url("icons/fluent/speaker_mute_20_regular.svg"),
+        f24: @image-url("icons/fluent/speaker_mute_24_regular.svg"),
+    };
+    out property <IconFiles> stop: {
+        f16: @image-url("icons/fluent/stop_16_regular.svg"),
+        f20: @image-url("icons/fluent/stop_20_regular.svg"),
+        f24: @image-url("icons/fluent/stop_24_regular.svg"),
+        f30: @image-url("icons/stop-30.svg"),
+    };
+    out property <IconFiles> subtract: {
+        f16: @image-url("icons/fluent/subtract_16_regular.svg"),
+        f20: @image-url("icons/fluent/subtract_20_regular.svg"),
+        f24: @image-url("icons/fluent/subtract_24_regular.svg"),
+    };
+    out property <IconFiles> add: {
+        f16: @image-url("icons/fluent/add_16_regular.svg"),
+        f20: @image-url("icons/fluent/add_20_regular.svg"),
+        f24: @image-url("icons/fluent/add_24_regular.svg"),
+    };
+    out property <IconFiles> swap: {
+        f16: @image-url("icons/fluent/arrow_swap_16_regular.svg"),
+        f20: @image-url("icons/fluent/arrow_swap_20_regular.svg"),
+        f24: @image-url("icons/fluent/arrow_swap_24_regular.svg"),
+    };
+    out property <IconFiles> speaker: {
+        f16: @image-url("icons/fluent/speaker_2_16_regular.svg"),
+        f20: @image-url("icons/fluent/speaker_2_20_regular.svg"),
+        f24: @image-url("icons/fluent/speaker_2_24_regular.svg"),
+    };
+    out property <IconFiles> eyedropper: {
+        f16: @image-url("icons/fluent/eyedropper_16_regular.svg"),
+        f20: @image-url("icons/fluent/eyedropper_20_regular.svg"),
+        f24: @image-url("icons/fluent/eyedropper_24_regular.svg"),
+    };
+    out property <IconFiles> dismiss: {
+        f12: @image-url("icons/fluent/dismiss_12_regular.svg"),
+        f16: @image-url("icons/fluent/dismiss_16_regular.svg"),
+        f20: @image-url("icons/fluent/dismiss_20_regular.svg"),
+        f24: @image-url("icons/fluent/dismiss_24_regular.svg"),
+    };
+    out property <IconFiles> chevron: {
+        f12: @image-url("icons/fluent/chevron_down_12_regular.svg"),
+        f16: @image-url("icons/fluent/chevron_down_16_regular.svg"),
+        f20: @image-url("icons/fluent/chevron_down_20_regular.svg"),
+        f24: @image-url("icons/fluent/chevron_down_24_regular.svg"),
+    };
+    out property <IconFiles> settings: {
+        f16: @image-url("icons/fluent/settings_16_regular.svg"),
+        f20: @image-url("icons/fluent/settings_20_regular.svg"),
+        f24: @image-url("icons/fluent/settings_24_regular.svg"),
+    };
+    out property <IconFiles> cut: {
+        f16: @image-url("icons/fluent/cut_16_regular.svg"),
+        f20: @image-url("icons/fluent/cut_20_regular.svg"),
+        f24: @image-url("icons/fluent/cut_24_regular.svg"),
+    };
+    out property <IconFiles> copy: {
+        f16: @image-url("icons/fluent/copy_16_regular.svg"),
+        f20: @image-url("icons/fluent/copy_20_regular.svg"),
+        f24: @image-url("icons/fluent/copy_24_regular.svg"),
+        f30: @image-url("icons/copy-30.svg"),
+    };
+    out property <IconFiles> paste: {
+        f16: @image-url("icons/fluent/clipboard_paste_16_regular.svg"),
+        f20: @image-url("icons/fluent/clipboard_paste_20_regular.svg"),
+        f24: @image-url("icons/fluent/clipboard_paste_24_regular.svg"),
+        f30: @image-url("icons/paste-30.svg"),
+    };
+    out property <IconFiles> prohibited: {
+        f12: @image-url("icons/fluent/prohibited_12_regular.svg"),
+        f16: @image-url("icons/fluent/prohibited_16_regular.svg"),
+        f20: @image-url("icons/fluent/prohibited_20_regular.svg"),
+        f24: @image-url("icons/fluent/prohibited_24_regular.svg"),
+    };
+    out property <IconFiles> arrow-next: {
+        f12: @image-url("icons/fluent/arrow_next_12_regular.svg"),
+        f16: @image-url("icons/fluent/arrow_next_16_regular.svg"),
+        f20: @image-url("icons/fluent/arrow_next_20_regular.svg"),
+        f24: @image-url("icons/fluent/arrow_next_24_regular.svg"),
+    };
+    out property <IconFiles> info: {
+        f12: @image-url("icons/fluent/info_12_regular.svg"),
+        f16: @image-url("icons/fluent/info_16_regular.svg"),
+        f20: @image-url("icons/fluent/info_20_regular.svg"),
+        f24: @image-url("icons/fluent/info_24_regular.svg"),
+    };
+    out property <IconFiles> bullet-list: {
+        f16: @image-url("icons/fluent/text_bullet_list_ltr_16_regular.svg"),
+        f20: @image-url("icons/fluent/text_bullet_list_ltr_20_regular.svg"),
+        f24: @image-url("icons/fluent/text_bullet_list_ltr_24_regular.svg"),
+    };
+    out property <IconFiles> arrow-down: {
+        f12: @image-url("icons/fluent/arrow_down_12_regular.svg"),
+        f16: @image-url("icons/fluent/arrow_down_16_regular.svg"),
+        f20: @image-url("icons/fluent/arrow_down_20_regular.svg"),
+        f24: @image-url("icons/fluent/arrow_down_24_regular.svg"),
+    };
+    out property <IconFiles> share: {
+        f16: @image-url("icons/fluent/share_16_regular.svg"),
+        f20: @image-url("icons/fluent/share_20_regular.svg"),
+        f24: @image-url("icons/fluent/share_24_regular.svg"),
+    };
+    out property <IconFiles> delete: {
+        f16: @image-url("icons/fluent/delete_16_regular.svg"),
+        f20: @image-url("icons/fluent/delete_20_regular.svg"),
+        f24: @image-url("icons/fluent/delete_24_regular.svg"),
+        f30: @image-url("icons/delete-30.svg"),
+    };
+}
+
+// The spec's colours (section 4), dark and light.
+export global CS {
+    out property <bool> dark: Theme.dark;
+    out property <color> base: dark ? #1f2125 : #f3f5f8;
+    out property <color> card: dark ? #2a2d33 : #ffffff;
+    out property <color> card-line: dark ? #3a3f48 : #d5dae2;
+    // Quick edit's split lines between groups: a step stronger than a card's edge.
+    out property <color> split-line: dark ? #4b515c : #c3c9d3;
+    out property <color> ctl: dark ? #383c44 : #eef1f5;
+    out property <color> ctl-line: dark ? #838b99 : #7f8a9c;
+    out property <color> field: dark ? #15171a : #ffffff;
+    out property <color> text: dark ? #eceef2 : #1c1f23;
+    out property <color> text2: dark ? #a9afb9 : #566070;
+    out property <color> text3: dark ? #737a86 : #6b7482;
+    // The system's accent, which is the spec's #4cc2ff / #0067c0 with Windows' default.
+    out property <color> accent: Theme.accent;
+    out property <color> accent-tint: accent.transparentize(dark ? 84% : 88%);
+    // Text on the accent: the system's pairing (Windows' accent, black or white on it).
+    out property <color> on-accent: Theme.on-accent;
+    out property <color> sec: dark ? #3fb950 : #1a7f37;
+    out property <color> sec-tint: sec.transparentize(dark ? 84% : 88%);
+    out property <color> lcd: #121417;
+    out property <color> ly: #ffd60a;
+    out property <color> lc: #64d2ff;
+    // Hover and pressed: the control's fill 8 % / 14 % lighter (dark) or darker (light).
+    pure public function hover(c: color) -> color {
+        return dark ? c.brighter(8%) : c.darker(8%);
+    }
+    pure public function press(c: color) -> color {
+        return dark ? c.brighter(14%) : c.darker(14%);
+    }
+}
+
+
+// A button: 32 dp high (40 in the band), radius 4, 1phx border, `ctl` fill; text, an
+// icon, or both. `on` is the toggled look (accent border and tint), `primary` the
+// accent fill.
+export component CsButton inherits Rectangle {
+    in property <string> text;
+    in property <IconFiles> icon;
+    in property <bool> has-icon;
+    in property <length> icon-dp: 16px;
+    // What a screen reader says, and the tip, for an icon-only button.
+    in property <string> label;
+    in property <bool> on;
+    // The toggled look is the accent fill, as On play's chosen part and Windows'
+    // toggle buttons (Playback, Loop preview, Mute); without, only the border and text
+    // turn to the accent (Sections). The text keeps its weight either way, so it never
+    // moves.
+    in property <bool> on-fill: true;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <bool> bold;
+    in property <length> pad: 12px;
+    out property <bool> hovered: ta.has-hover && root.enabled;
+    out property <bool> held: false;
+    callback clicked;
+    height: 32px;
+    min-width: row.preferred-width;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: root.primary || (root.on && root.on-fill) ? root.background : root.on ? CS.accent : CS.ctl-line;
+    property <color> fill: root.primary || (root.on && root.on-fill) ? CS.accent : CS.ctl;
+    background: !root.enabled ? root.fill : ta.pressed ? CS.press(root.fill) : ta.has-hover ? CS.hover(root.fill) : root.fill;
+    property <color> ink: !root.enabled ? CS.text3 : root.primary || (root.on && root.on-fill) ? CS.on-accent : root.on ? CS.accent : CS.text;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    row := HorizontalLayout {
+        padding-left: root.text != "" ? root.pad : 0px;
+        padding-right: root.text != "" ? root.pad : 0px;
+        spacing: 8px;
+        alignment: center;
+        if root.has-icon: SvgIcon {
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            files: root.icon;
+            dp: root.icon-dp;
+            colour: root.ink;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.ink;
+            font-size: 14px;
+            font-weight: root.bold ? 600 : 400;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+    // A finger has no hover: press and hold shows the tip too (spec 9).
+    hold := Timer {
+        interval: 500ms;
+        running: ta.pressed;
+        triggered => {
+            root.held = true;
+        }
+    }
+    changed pressed => {
+        if !ta.pressed {
+            root.held = false;
+        }
+    }
+    property <bool> pressed: ta.pressed;
+}
+
+// A CsButton that is a toggle (Loop, Play next): screen readers hear a check box and
+// whether it is on.
+export component CsToggle inherits CsButton {
+    accessible-role: checkbox;
+    accessible-checked: root.on;
+}
+
+// − | +: one 1phx outline, two 40 dp halves split by a 1phx line.
+export component CsNudge inherits Rectangle {
+    out property <bool> minus-hovered: m.has-hover;
+    out property <bool> plus-hovered: p.has-hover;
+    callback minus();
+    callback plus();
+    width: 80px + 1phx + 2phx;
+    height: 40px;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    background: CS.ctl;
+    Rectangle {
+        x: 1phx;
+        y: 1phx;
+        width: 40px;
+        height: parent.height - 2phx;
+        border-top-left-radius: 3px;
+        border-bottom-left-radius: 3px;
+        background: m.pressed ? CS.press(CS.ctl) : m.has-hover ? CS.hover(CS.ctl) : transparent;
+        accessible-role: button;
+        accessible-label: "Earlier";
+        SvgIcon {
+            files: Ic.subtract;
+            dp: 16px;
+        }
+        m := TouchArea {
+            clicked => {
+                root.minus();
+            }
+        }
+    }
+    Rectangle {
+        x: 1phx + 40px;
+        y: 0;
+        width: 1phx;
+        background: CS.ctl-line;
+    }
+    Rectangle {
+        x: 2phx + 40px;
+        y: 1phx;
+        width: 40px;
+        height: parent.height - 2phx;
+        border-top-right-radius: 3px;
+        border-bottom-right-radius: 3px;
+        background: p.pressed ? CS.press(CS.ctl) : p.has-hover ? CS.hover(CS.ctl) : transparent;
+        accessible-role: button;
+        accessible-label: "Later";
+        SvgIcon {
+            files: Ic.add;
+            dp: 16px;
+        }
+        p := TouchArea {
+            clicked => {
+                root.plus();
+            }
+        }
+    }
+}
+
+// A trim time: 104 × 40, the time (click to type), and an inline ✕ whose touch area is
+// the field's right-hand 40 × 40.
+export component CsTimeField inherits Rectangle {
+    in property <[string]> time;
+    in property <string> edit-text;
+    // Trim out: the exact mirror of Trim in, the × at the left and the time flush
+    // with the right edge.
+    in property <bool> mirrored;
+    in-out property <bool> editing;
+    in-out property <string> draft;
+    // Off: the field takes no focus, so Tab passes over it (a trim time of a cart
+    // with no audio).
+    in property <bool> enabled: true;
+    out property <bool> clear-hovered: clear-ta.has-hover;
+    callback typed(string);
+    callback done();
+    callback clear();
+    width: 104px;
+    height: 40px;
+    border-radius: 4px;
+    background: CS.field;
+    border-width: root.editing ? 2phx : 1phx;
+    border-color: root.editing ? CS.accent : CS.ctl-line;
+    // The time as shown while not being typed in.
+    if !root.editing: HorizontalLayout {
+        x: root.mirrored ? 40px : 10px;
+        width: parent.width - 10px - 40px;
+        alignment: root.mirrored ? end : start;
+        Clock {
+            chars: root.time;
+            size: 14px;
+            colour: CS.text;
+        }
+    }
+    // Always there and under the finger, as the Label and Play delay fields are, so a
+    // tap goes straight into it: focus moves from field to field and the touch
+    // keyboard stays up. (Made on the tap, it lost the focus as the tap ended; under
+    // a separate tap area, Windows saw a tap outside a text field and hid the
+    // keyboard.) Its text is hidden until it has the focus; then it is the time to
+    // type over, selected, and the user's from then on: refreshes never touch it.
+    input := TextInput {
+        x: root.mirrored ? 40px : 10px;
+        width: parent.width - 50px;
+        height: parent.height;
+        single-line: true;
+        vertical-alignment: center;
+        horizontal-alignment: root.mirrored ? right : left;
+        font-size: 14px;
+        color: root.editing ? CS.text : transparent;
+        selection-background-color: root.editing ? CS.accent : transparent;
+        enabled: root.enabled;
+        edited => {
+            root.draft = self.text;
+        }
+        accepted => {
+            root.editing = false;
+            root.typed(self.text);
+            root.done();
+        }
+        changed has-focus => {
+            if self.has-focus && !root.editing {
+                self.text = root.edit-text;
+                root.draft = self.text;
+                self.select-all();
+                root.editing = true;
+            } else if !self.has-focus && root.editing {
+                // Another field or anywhere else: set it, as Return does.
+                root.editing = false;
+                root.typed(self.text);
+            }
+        }
+    }
+    Rectangle {
+        x: root.mirrored ? 0 : parent.width - 40px;
+        width: 40px;
+        visible: !root.editing;
+        accessible-role: button;
+        accessible-label: "Clear";
+        SvgIcon {
+            files: Ic.dismiss;
+            dp: 12px;
+            has12: true;
+            colour: clear-ta.has-hover ? CS.text : CS.text2;
+        }
+        clear-ta := TouchArea {
+            enabled: !root.editing;
+            clicked => {
+                root.clear();
+            }
+        }
+    }
+}
+
+// The LCD: the position in the file (yellow) | the time left to Out (cyan, no minus), 40 dp high.
+export component CsLcd inherits Rectangle {
+    in property <string> elapsed-text;
+    in property <string> remaining-text;
+    callback copy(string);
+    height: 40px;
+    border-radius: 4px;
+    background: CS.lcd;
+    border-width: 1phx;
+    border-color: #000000;
+    Rectangle {
+        x: 0;
+        width: round(parent.width / 2 / 1phx) * 1phx;
+        ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Copy " + root.elapsed-text;
+                    activated => {
+                        root.copy(root.elapsed-text);
+                    }
+                }
+            }
+        }
+        Text {
+            text: root.elapsed-text;
+            font-family: Theme.mono-font;
+            font-size: 14px;
+            color: CS.ly;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        x: round(parent.width / 2 / 1phx) * 1phx;
+        y: 6px;
+        width: 1phx;
+        height: parent.height - 12px;
+        background: #2a2e35;
+    }
+    Rectangle {
+        x: round(parent.width / 2 / 1phx) * 1phx + 1phx;
+        width: parent.width - self.x;
+        ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Copy " + root.remaining-text;
+                    activated => {
+                        root.copy(root.remaining-text);
+                    }
+                }
+            }
+        }
+        Text {
+            text: root.remaining-text;
+            font-family: Theme.mono-font;
+            font-size: 14px;
+            color: CS.lc;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A drop-down: 32 dp, `ctl` fill, 1phx outline, an optional prefix ("In") in `text2`,
+// the value, a 12 dp chevron in `text2`. Its menu comes from Rust (`open`).
+export component CsDrop inherits Rectangle {
+    in property <string> value;
+    in property <string> prefix;
+    // Quick edit's Fade Out: the words in the text colour and the value after them in
+    // the secondary one (instead of the other way round).
+    in property <bool> prefix-strong;
+    in property <bool> warn;
+    in property <bool> enabled: true;
+    callback open(length, length);
+    height: 32px;
+    horizontal-stretch: 1;
+    min-width: 48px;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    background: ta.pressed ? CS.press(CS.ctl) : ta.has-hover ? CS.hover(CS.ctl) : CS.ctl;
+    accessible-role: combobox;
+    accessible-value: root.value;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.prefix != "": Text {
+            text: root.prefix;
+            color: root.prefix-strong ? CS.text : CS.text2;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        Text {
+            text: root.value;
+            color: !root.enabled ? CS.text3 : root.prefix-strong ? CS.text2 : CS.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.warn: SvgIcon {
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            files: ThemeIcons.warning;
+            dp: 16px;
+            colour: Theme.warning;
+        }
+        SvgIcon {
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            files: Ic.chevron;
+            dp: 12px;
+            has12: true;
+            colour: CS.text2;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.open(root.absolute-position.x, root.absolute-position.y + root.height + 3px);
+        }
+    }
+}
+
+// A slider: a 4 dp track (accent to the value, `ctl-line` after), an 18 dp accent thumb
+// with a 3 dp inner ring in the card's colour. Pressing the track jumps there; the
+// thumb drags from where it was taken; two presses on it within 400 ms reset it.
+export component CsSlider inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <bool> log-scale;
+    callback changed(float);
+    callback reset();
+    property <float> pos: clamp(log-scale ? log(value / minimum, 2) / log(maximum / minimum, 2) : (value - minimum) / (maximum - minimum), 0, 1);
+    property <length> knob: 18px;
+    property <length> knob-x: (self.width - knob) * pos;
+    property <length> grab;
+    property <duration> knob-down-at: -10s;
+    property <bool> resetting;
+    height: 32px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+    accessible-role: slider;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value: root.value;
+    function set-from(x: length) {
+        let p = clamp((x - root.grab) / max(1px, root.width - root.knob), 0, 1);
+        root.value = root.log-scale ? root.minimum * pow(root.maximum / root.minimum, p) : root.minimum + p * (root.maximum - root.minimum);
+        root.changed(root.value);
+    }
+    Rectangle {
+        x: root.knob / 2;
+        width: root.width - root.knob;
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: CS.ctl-line;
+    }
+    Rectangle {
+        x: root.knob / 2;
+        width: root.knob-x;
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: CS.accent;
+    }
+    Rectangle {
+        x: root.knob-x;
+        y: (parent.height - self.height) / 2;
+        width: root.knob;
+        height: root.knob;
+        border-radius: self.width / 2;
+        background: CS.accent;
+        // The ring: the card's colour 3 dp in from the edge, the accent at the middle.
+        Rectangle {
+            width: root.knob - 6px;
+            height: root.knob - 6px;
+            border-radius: self.width / 2;
+            background: CS.card;
+            Rectangle {
+                width: parent.width - 6px;
+                height: parent.height - 6px;
+                border-radius: self.width / 2;
+                background: CS.accent;
+            }
+        }
+    }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                let slack = e.touch-finger-id != 0 ? 10px : 2px;
+                let on-knob = self.mouse-x >= root.knob-x - slack && self.mouse-x <= root.knob-x + root.knob + slack;
+                root.resetting = false;
+                if on-knob {
+                    if animation-tick() - root.knob-down-at < 400ms {
+                        root.knob-down-at = -10s;
+                        root.resetting = true;
+                        root.reset();
+                    } else {
+                        root.knob-down-at = animation-tick();
+                        root.grab = self.mouse-x - root.knob-x;
+                    }
+                } else {
+                    root.knob-down-at = -10s;
+                    root.grab = root.knob / 2;
+                    root.set-from(self.mouse-x);
+                }
+            }
+        }
+        moved => {
+            if self.pressed && !root.resetting {
+                root.set-from(self.mouse-x);
+            }
+        }
+    }
+}
+
+// On play: three joined segments, 1phx outline and dividers, the chosen one in the
+// accent.
+export component CsSegments inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    callback chose(int);
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    background: CS.ctl;
+    HorizontalLayout {
+        padding: 1phx;
+        for t[i] in root.labels: Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0;
+            preferred-width: 0;
+            border-top-left-radius: i == 0 ? 3px : 0px;
+            border-bottom-left-radius: i == 0 ? 3px : 0px;
+            border-top-right-radius: i == root.labels.length - 1 ? 3px : 0px;
+            border-bottom-right-radius: i == root.labels.length - 1 ? 3px : 0px;
+            background: i == root.current ? CS.accent : seg-ta.pressed ? CS.press(CS.ctl) : seg-ta.has-hover ? CS.hover(CS.ctl) : transparent;
+            accessible-role: button;
+            accessible-label: t;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            if i > 0: Rectangle {
+                x: 0;
+                width: 1phx;
+                background: CS.ctl-line;
+            }
+            Text {
+                text: t;
+                color: i == root.current ? CS.on-accent : CS.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            seg-ta := TouchArea {
+                clicked => {
+                    root.chose(i);
+                }
+            }
+        }
+    }
+}
+
+// A learned key or MIDI note: 32 dp, `field` fill, 1phx outline, bold text, and a 12 dp
+// ✕ whose touch area is 32 × 32.
+export component CsKey inherits Rectangle {
+    in property <string> text;
+    in property <string> clear-label;
+    // Fill the cell it is given (quick edit's row of three equal cells) instead of
+    // being as wide as its text.
+    in property <bool> fill;
+    callback clear();
+    height: 32px;
+    preferred-width: key-text.preferred-width + 12px + 4px + 32px;
+    min-width: root.fill ? 0px : self.preferred-width;
+    border-radius: 4px;
+    background: CS.field;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    key-text := Text {
+        x: 12px;
+        width: max(0px, parent.width - 12px - 4px - 32px);
+        text: root.text;
+        color: CS.text;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        height: parent.height;
+    }
+    Rectangle {
+        x: parent.width - 32px;
+        width: 32px;
+        accessible-role: button;
+        accessible-label: root.clear-label;
+        SvgIcon {
+            files: Ic.dismiss;
+            dp: 12px;
+            has12: true;
+            colour: kx.has-hover ? CS.text : CS.text2;
+        }
+        kx := TouchArea {
+            clicked => {
+                root.clear();
+            }
+        }
+    }
+}
+
+// A colour: 32 × 32, radius 4. Chosen: two rings inside it, white then black, each a
+// whole number of physical pixels (2 / 3 / 3 / 4 at 100 / 125 / 150 / 200 %).
+export component CsSwatch inherits Rectangle {
+    in property <brush> colour;
+    in property <bool> chosen;
+    // Drawn this far in from the square on every side; the touch area keeps the whole
+    // square (quick edit: 28 dp showing at a 32 dp pitch).
+    in property <length> inset: 0px;
+    // What a screen reader says.
+    in property <string> label;
+    callback pressed();
+    property <length> ring: max(2, round(2 * (1px / 1phx))) * 1phx;
+    width: 32px;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        x: root.inset;
+        y: root.inset;
+        width: parent.width - 2 * root.inset;
+        height: parent.height - 2 * root.inset;
+        border-radius: 4px;
+        background: root.colour;
+        // Chosen: one ring in the text's colour (dark on light, light on dark), as quick
+        // edit's swatches; white then black disappeared against a white card.
+        if root.chosen: Rectangle {
+            border-radius: 4px;
+            border-width: root.ring;
+            border-color: CS.text;
+        }
+    }
+    // On the press, so it takes at once.
+    TouchArea {
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                root.pressed();
+            }
+        }
+    }
+}
+
+// The custom colour: nothing picked, an outline with the eyedropper in `text2`;
+// picked, filled with it, the eyedropper in black or white by its lightness, ringed
+// as any chosen colour. A press opens the system's colour picker.
+export component CsCustomSwatch inherits Rectangle {
+    in property <color> colour;
+    in property <bool> picked;
+    in property <bool> light;
+    callback pressed();
+    property <length> ring: max(2, round(2 * (1px / 1phx))) * 1phx;
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    background: root.picked ? root.colour : transparent;
+    border-width: root.picked ? 0px : 1phx;
+    border-color: CS.ctl-line;
+    accessible-role: button;
+    accessible-label: "Other colour";
+    if root.picked: Rectangle {
+        border-radius: 4px;
+        border-width: root.ring;
+        border-color: CS.text;
+    }
+    SvgIcon {
+        files: Ic.eyedropper;
+        dp: 16px;
+        colour: !root.picked ? CS.text2 : root.light ? #000000 : #ffffff;
+    }
+    TouchArea {
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                root.pressed();
+            }
+        }
+    }
+}
+
+// A dashed 1phx outline (a section not added yet).
+export component CsDashed inherits Rectangle {
+    in property <color> colour;
+    // 4 dp dashes about 8 dp apart, spread evenly along each side so every side starts
+    // and ends with a dash at the corners: the corners are alike (an L each), with no
+    // gap left over at one end. Each dash on whole pixels.
+    property <int> nx: max(2, round((root.width - 4px) / 8px) + 1);
+    property <int> ny: max(2, round((root.height - 4px) / 8px) + 1);
+    property <length> sx: (root.width - 4px) / (nx - 1);
+    property <length> sy: (root.height - 4px) / (ny - 1);
+    for i in root.nx: Rectangle {
+        x: round(i * root.sx / 1phx) * 1phx;
+        y: 0;
+        width: 4px;
+        height: 1phx;
+        background: root.colour;
+    }
+    for i in root.nx: Rectangle {
+        x: round(i * root.sx / 1phx) * 1phx;
+        y: root.height - 1phx;
+        width: 4px;
+        height: 1phx;
+        background: root.colour;
+    }
+    for i in root.ny: Rectangle {
+        x: 0;
+        y: round(i * root.sy / 1phx) * 1phx;
+        width: 1phx;
+        height: 4px;
+        background: root.colour;
+    }
+    for i in root.ny: Rectangle {
+        x: root.width - 1phx;
+        y: round(i * root.sy / 1phx) * 1phx;
+        width: 1phx;
+        height: 4px;
+        background: root.colour;
+    }
+}
+
+// A card: radius 8, 1phx outline, 12 / 16 dp padding, rows 32 dp with 6 dp gaps.
+export component CsCard inherits Rectangle {
+    border-radius: 8px;
+    border-width: 1phx;
+    border-color: CS.card-line;
+    background: CS.card;
+    VerticalLayout {
+        padding-top: 12px;
+        padding-bottom: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 6px;
+        @children
+    }
+}
+
+// A 36 × 32 dp − or + (drawn on whole pixels), for `CsBarBox`.
+component CsStep inherits Rectangle {
+    in property <bool> plus;
+    in property <string> label;
+    callback clicked();
+    width: 36px;
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    background: ta.pressed ? CS.press(CS.ctl) : ta.has-hover ? CS.hover(CS.ctl) : CS.ctl;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        x: round((parent.width - 12px) / 2 / 1phx) * 1phx;
+        y: round((parent.height - 2phx) / 2 / 1phx) * 1phx;
+        width: 12px;
+        height: 2phx;
+        background: CS.text;
+    }
+    if root.plus: Rectangle {
+        x: round((parent.width - 2phx) / 2 / 1phx) * 1phx;
+        y: round((parent.height - 12px) / 2 / 1phx) * 1phx;
+        width: 2phx;
+        height: 12px;
+        background: CS.text;
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A bar box with − and + (board "Cart Setup round 5"): Gain, Pan and Speed. A 32 dp box
+// between two 36 × 32 dp buttons; filled from the centre hairline to the value, with a
+// 2 px line at the value, and the value written on the empty side of the centre. Drag
+// to set it, double click or tap for the centre, − / + step it. `log-scale`: the
+// centre is the geometric middle (Speed: 100 % between 25 % and 400 %).
+export component CsBarBox inherits HorizontalLayout {
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <bool> log-scale;
+    in-out property <float> value;
+    in property <string> text;
+    // One − / + press.
+    in property <float> step;
+    in property <string> label;
+    callback changed(float);
+    callback reset();
+    spacing: 4px;
+    height: 32px;
+    pure function pos(v: float) -> float {
+        root.log-scale
+            ? clamp(ln(max(v, root.minimum) / root.minimum) / ln(root.maximum / root.minimum), 0, 1)
+            : clamp((v - root.minimum) / (root.maximum - root.minimum), 0, 1)
+    }
+    function set(v: float) {
+        let c = clamp(v, root.minimum, root.maximum);
+        root.value = c;
+        root.changed(c);
+    }
+    function nudge(up: bool) {
+        if root.log-scale {
+            // Whole steps in percent (Speed): 5 % at a time.
+            let pc = round(root.value * 100);
+            let s = root.step * 100;
+            root.set((up ? (floor(pc / s) + 1) * s : (ceil(pc / s) - 1) * s) / 100);
+        } else {
+            let n = round(root.value / root.step);
+            root.set((up ? n + 1 : n - 1) * root.step);
+        }
+    }
+    CsStep {
+        label: root.label + " down";
+        clicked => {
+            root.nudge(false);
+        }
+    }
+    box := Rectangle {
+        horizontal-stretch: 1;
+        min-width: 0;
+        preferred-width: 0;
+        border-radius: 4px;
+        border-width: 1phx;
+        border-color: CS.ctl-line;
+        background: CS.field;
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-value: root.text;
+        accessible-action-increment => {
+            root.nudge(true);
+        }
+        accessible-action-decrement => {
+            root.nudge(false);
+        }
+        property <length> centre: round(self.width / 2 / 1phx) * 1phx;
+        property <length> line: max(1phx, round(2px / 1phx) * 1phx);
+        // A drag sets the value once the pointer has moved a little: a tap (or the first
+        // of a double tap, which resets) changes nothing.
+        property <bool> dragging;
+        property <duration> last-down: -10s;
+        property <bool> resetting;
+        property <length> at: round(self.width * root.pos(root.value) / 1phx) * 1phx;
+        Rectangle {
+            x: min(box.at, box.centre);
+            y: 1phx;
+            width: abs(box.at - box.centre);
+            height: parent.height - 2phx;
+            background: CS.accent.transparentize(CS.dark ? 62% : 55%);
+        }
+        if box.at != box.centre: Rectangle {
+            x: round(clamp(box.at - box.line / 2, 1phx, box.width - 1phx - box.line) / 1phx) * 1phx;
+            y: 1phx;
+            width: box.line;
+            height: parent.height - 2phx;
+            background: CS.accent;
+        }
+        Rectangle {
+            x: box.centre;
+            y: 1phx;
+            width: 1phx;
+            height: parent.height - 2phx;
+            background: CS.text.transparentize(50%);
+        }
+        Text {
+            x: box.at <= box.centre ? box.centre + 8px : round((box.centre - 8px - self.width) / 1phx) * 1phx;
+            height: parent.height;
+            text: root.text;
+            color: CS.text;
+            vertical-alignment: center;
+        }
+        ta := TouchArea {
+            mouse-cursor: ew-resize;
+            function drag(x: length) {
+                let q = clamp(x / box.width, 0, 1);
+                let v = root.log-scale
+                    ? root.minimum * pow(root.maximum / root.minimum, q)
+                    : root.minimum + (root.maximum - root.minimum) * q;
+                // Near the centre: exactly the centre.
+                root.set(abs(q - 0.5) < 0.015
+                    ? (root.log-scale ? sqrt(root.minimum * root.maximum) : (root.minimum + root.maximum) / 2)
+                    : v);
+            }
+            // Two presses within 400 ms (a double click or a double tap): the centre, as
+            // quick edit's sliders do. Slint's own double click misses taps.
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    box.dragging = false;
+                    if animation-tick() - box.last-down < 400ms {
+                        // Reset, and held on: a drag after it does not move it again.
+                        box.last-down = -10s;
+                        box.resetting = true;
+                        root.reset();
+                    } else {
+                        box.resetting = false;
+                        box.last-down = animation-tick();
+                    }
+                }
+            }
+            moved => {
+                if self.pressed && !box.resetting && (box.dragging || abs(self.mouse-x - self.pressed-x) > 4px) {
+                    // A drag is not the first press of a double one.
+                    box.last-down = -10s;
+                    box.dragging = true;
+                    self.drag(self.mouse-x);
+                }
+            }
+        }
+    }
+    CsStep {
+        plus: true;
+        label: root.label + " up";
+        clicked => {
+            root.nudge(true);
+        }
+    }
+}
+
+// A row in a card: an 88 dp label (13 dp, `text2`, never wraps), 12 dp, the control.
+export component CsRow inherits HorizontalLayout {
+    in property <string> label;
+    height: 32px;
+    spacing: 12px;
+    Text {
+        width: 88px;
+        text: root.label;
+        font-size: 13px;
+        color: CS.text2;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+    @children
+}
+
+// A square icon-only button, 36 dp (quick edit's Cart Setup, Cut, Copy, Paste and
+// Delete): `ctl` fill and outline, a 20 dp icon. `accent` is the tinted look (accent
+// outline, icon and a light wash), `danger` the red one. A tip with `label` shows after
+// the pointer rests on it.
+export component CsIconButton inherits Rectangle {
+    in property <IconFiles> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> accent;
+    in property <bool> danger;
+    callback clicked;
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: !root.enabled ? CS.ctl-line : root.accent ? CS.accent : root.danger ? Theme.danger-edge : CS.ctl-line;
+    property <color> fill: root.accent ? CS.accent-tint : root.danger ? Theme.danger-fill : CS.ctl;
+    background: !root.enabled ? CS.ctl : ta.pressed ? CS.press(root.fill) : ta.has-hover ? CS.hover(root.fill) : root.fill;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    SvgIcon {
+        files: root.icon;
+        dp: 20px;
+        colour: !root.enabled ? CS.text3 : root.accent ? CS.accent : root.danger ? Theme.danger-icon : CS.text;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+    property <bool> tip-shown;
+    property <bool> hovering: ta.has-hover;
+    tip-delay := Timer {
+        interval: 600ms;
+        running: ta.has-hover && !root.tip-shown && !ta.pressed;
+        triggered => {
+            root.tip-shown = true;
+        }
+    }
+    changed hovering => {
+        if !self.hovering {
+            self.tip-shown = false;
+        }
+    }
+    if root.tip-shown && ta.has-hover && !ta.pressed: Rectangle {
+        y: -self.height - 6px;
+        x: (root.width - self.width) / 2;
+        width: tip.preferred-width + 16px;
+        height: tip.preferred-height + 8px;
+        border-radius: 4px;
+        background: Theme.panel;
+        border-width: 1phx;
+        border-color: Theme.panel-border;
+        tip := Text {
+            text: root.label;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Quick edit's gain: a box with a 1phx hairline at its centre (0 dB). A fill runs from
+// the hairline to the value (left for a cut, right for a boost) and ends in a 3 dp
+// accent stroke at the value; at 0 dB the two sit on top of each other. The value in
+// words stays in the half the fill leaves free: the right half for a cut or zero, the
+// left for a boost. A press or drag sets the value from where the pointer is; a
+// double-click puts it back to 0 dB.
+export component CsGainBox inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum: -12;
+    in property <float> maximum: 12;
+    // What a screen reader says it is.
+    in property <string> label: "Gain";
+    // The value as text, the same wherever it is shown ("-" is a true minus).
+    out property <string> text: root.tenths == 0 ? "0.0 dB" : (root.tenths > 0 ? "+" : "−") + floor(abs(root.tenths) / 10) + "." + mod(abs(root.tenths), 10) + " dB";
+    callback changed(float);
+    callback reset();
+    // An assistive technology asked for a little more or less.
+    callback step(int);
+    // As stored: within 0.25 dB of zero is exactly 0, else to 0.1 dB; never "-0".
+    property <int> tenths: abs(root.value) < 0.25 ? 0 : round(root.value * 10);
+    // Inside the outline, in whole physical pixels: the box's width less its two lines,
+    // the centre line, and where the value is on it. Beyond the range it stops at the
+    // edge of the box.
+    property <length> inner: root.width - 2phx;
+    property <length> mid: 1phx + round(root.inner / 2 / 1phx) * 1phx;
+    property <float> frac: clamp(root.value, root.minimum, root.maximum) / (root.value < 0 ? -root.minimum : root.maximum);
+    property <length> reach: root.value < 0 ? (root.mid - 1phx) * root.frac : (root.width - 1phx - root.mid - 1phx) * root.frac;
+    property <length> at: round((root.mid + root.reach) / 1phx) * 1phx;
+    property <length> stroke: 3px;
+    // A boost (the fill is on the right), so the text goes to the left.
+    property <bool> boost: root.value > 0 && root.tenths != 0;
+    height: 32px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    background: CS.field;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-action-increment => {
+        root.step(1);
+    }
+    accessible-action-decrement => {
+        root.step(-1);
+    }
+    function set-from(x: length) {
+        let h = max(1px, root.mid - 1phx);
+        let p = clamp((x - root.mid) / h, -1, 1);
+        root.value = p < 0 ? -p * root.minimum : p * root.maximum;
+        root.changed(root.value);
+    }
+    // No clip: the fill and stroke stay inside the outline by their own sums.
+    // The fill, from the centre line to the value.
+    Rectangle {
+        x: min(root.mid, root.at);
+        y: 1phx;
+        width: abs(root.at - root.mid);
+        height: parent.height - 2phx;
+        background: CS.accent.transparentize(CS.dark ? 60% : 65%);
+    }
+    // The 0 dB hairline.
+    Rectangle {
+        x: root.mid;
+        y: 1phx;
+        width: 1phx;
+        height: parent.height - 2phx;
+        background: CS.ctl-line;
+    }
+    // The value's text, in the half that is free, next to the 0 dB line: left-aligned
+    // 10 dp right of it for a cut or zero, right-aligned 10 dp left of it for a boost.
+    Text {
+        x: root.boost ? 1phx + 10px : root.mid + 1phx + 10px;
+        y: 1phx;
+        width: max(0px, root.boost ? root.mid - 1phx - 20px : root.width - 1phx - root.mid - 1phx - 20px);
+        height: parent.height - 2phx;
+        text: root.text;
+        color: CS.text;
+        font-size: 14px;
+        horizontal-alignment: root.boost ? right : left;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+    // The stroke at the value, kept inside the box.
+    Rectangle {
+        x: clamp(root.at - root.stroke / 2, 1phx, root.width - 1phx - root.stroke);
+        y: 1phx;
+        width: root.stroke;
+        height: parent.height - 2phx;
+        background: CS.accent;
+    }
+    // A second press within 400 ms and a few dp of the first resets to 0 dB. Done here
+    // rather than with `double-clicked`, which a double tap on a touch screen does not
+    // always raise.
+    property <duration> last-down: -1s;
+    property <length> last-x: -100px;
+    ta := TouchArea {
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                if animation-tick() - root.last-down < 400ms && abs(self.mouse-x - root.last-x) < 12px {
+                    root.last-down = -1s;
+                    root.reset();
+                } else {
+                    root.last-down = animation-tick();
+                    root.last-x = self.mouse-x;
+                    root.set-from(self.mouse-x);
+                }
+            }
+        }
+        moved => {
+            if self.pressed && root.last-down >= 0s {
+                root.set-from(self.mouse-x);
+            }
+        }
+    }
+}

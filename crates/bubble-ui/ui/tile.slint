@@ -1,0 +1,780 @@
+// One cart tile (design: "Bubble main window design" canvas, Tile component):
+//
+//   ┌──────────────────────────────────────┐
+//   │ 12  G1 Drums              C5  F1     │  number, group; MIDI note (outlined), hotkey
+//   │            Label text                │  typeface, size and alignment from Display
+//   │ [A] ×0.75 ↻ ⇥ +2             -1:23   │  output, speed, icons (the rest in +N); time
+//   │▀▀▀▀▀▀▀▀▀▀▀▀▀▀────────────────────────│  progress bar (or a dial by the time, or none)
+//   └──────────────────────────────────────┘
+//
+// Playing, the tile has a ring inside its edge: 1 px dark, 4 px state colour, 1 px
+// dark, so it shows on a cart of the same colour. Selection and quick edit's ring sit
+// outside, 1–4 px into the 6 px gap, so they never touch a neighbour.
+//
+// Input is reported, not acted on: the app decides what a press does in each mode.
+
+import { Theme, Clock } from "theme.slint";
+import { SvgIcon, IconFiles } from "cs.slint";
+
+// The tile's icons (tiles spec section 5): Fluent System Icons (MIT) for loop, hold,
+// muted, file changed, arriving, pause, timer and list; the rest drawn for Bubble. All
+// white, coloured by the tint.
+global Ti {
+    out property <IconFiles> loop: { f16: @image-url("icons/tiles/loop-16.svg"), f20: @image-url("icons/tiles/loop-20.svg"), f24: @image-url("icons/tiles/loop-24.svg") };
+    out property <IconFiles> trim-in: { f16: @image-url("icons/tiles/trim-in-16.svg"), f20: @image-url("icons/tiles/trim-in-20.svg"), f24: @image-url("icons/tiles/trim-in-24.svg") };
+    out property <IconFiles> trim-out: { f16: @image-url("icons/tiles/trim-out-16.svg"), f20: @image-url("icons/tiles/trim-out-20.svg"), f24: @image-url("icons/tiles/trim-out-24.svg") };
+    out property <IconFiles> trim-in-out: { f16: @image-url("icons/tiles/trim-in-out-16.svg"), f20: @image-url("icons/tiles/trim-in-out-20.svg"), f24: @image-url("icons/tiles/trim-in-out-24.svg") };
+    out property <IconFiles> plays-next: { f16: @image-url("icons/tiles/plays-next-16.svg"), f20: @image-url("icons/tiles/plays-next-20.svg"), f24: @image-url("icons/tiles/plays-next-24.svg") };
+    out property <IconFiles> stops-others: { f16: @image-url("icons/tiles/stops-others-16.svg"), f20: @image-url("icons/tiles/stops-others-20.svg"), f24: @image-url("icons/tiles/stops-others-24.svg") };
+    out property <IconFiles> hold-to-play: { f16: @image-url("icons/tiles/hold-to-play-16.svg"), f20: @image-url("icons/tiles/hold-to-play-20.svg"), f24: @image-url("icons/tiles/hold-to-play-24.svg") };
+    out property <IconFiles> muted: { f16: @image-url("icons/tiles/muted-16.svg"), f20: @image-url("icons/tiles/muted-20.svg"), f24: @image-url("icons/tiles/muted-24.svg") };
+    out property <IconFiles> file-changed: { f16: @image-url("icons/tiles/file-changed-16.svg"), f20: @image-url("icons/tiles/file-changed-20.svg"), f24: @image-url("icons/tiles/file-changed-24.svg") };
+    out property <IconFiles> delay: { f16: @image-url("icons/tiles/delay-16.svg"), f20: @image-url("icons/tiles/delay-20.svg"), f24: @image-url("icons/tiles/delay-24.svg") };
+    out property <IconFiles> sections: { f16: @image-url("icons/tiles/sections-16.svg"), f20: @image-url("icons/tiles/sections-20.svg"), f24: @image-url("icons/tiles/sections-24.svg") };
+    out property <IconFiles> pause: { f16: @image-url("icons/fluent/pause_16_regular.svg"), f20: @image-url("icons/fluent/pause_20_regular.svg"), f24: @image-url("icons/fluent/pause_24_regular.svg") };
+    out property <IconFiles> arriving: { f16: @image-url("icons/tiles/audio-arriving-16.svg"), f20: @image-url("icons/tiles/audio-arriving-20.svg"), f24: @image-url("icons/tiles/audio-arriving-24.svg"), f36: @image-url("icons/tiles/audio-arriving-36.svg") };
+    out property <IconFiles> plus: { f16: @image-url("icons/tiles/plus-16.svg"), f20: @image-url("icons/tiles/plus-20.svg"), f24: @image-url("icons/tiles/plus-24.svg"), f36: @image-url("icons/tiles/plus-36.svg") };
+}
+
+// One icon of the row by its name (model.rs `icon`), `dp` square.
+component TileIcon inherits SvgIcon {
+    in property <string> name;
+    files: root.name == "loop" ? Ti.loop : root.name == "trim-in" ? Ti.trim-in
+        : root.name == "trim-out" ? Ti.trim-out : root.name == "trim-in-out" ? Ti.trim-in-out
+        : root.name == "plays-next" ? Ti.plays-next : root.name == "stops-others" ? Ti.stops-others
+        : root.name == "hold-to-play" ? Ti.hold-to-play : root.name == "muted" ? Ti.muted
+        : root.name == "file-changed" ? Ti.file-changed : root.name == "delay" ? Ti.delay
+        : root.name == "sections" ? Ti.sections : Ti.pause;
+    // Hold and File changed fill 14 of 16 px where the others fill 12: drawn smaller.
+    shrink: root.name == "hold-to-play" || root.name == "file-changed" ? 12 / 14 : 1;
+}
+
+export enum CartState { empty, loading, missing, error, ready, playing, stopping }
+
+export struct Tile {
+    has-cart: bool,
+    // 1-based position on the page.
+    number: int,
+    label: string,
+    bg: color,
+    fg: color,
+    group: string,
+    // The hotkey keycap text.
+    triggers: string,
+    // The MIDI trigger ("C5"), in an outlined chip before the keycap.
+    midi: string,
+    // The output letter ("A"); empty for a control button.
+    output: string,
+    // The output is playing elsewhere or not set up here (amber badge).
+    rerouted: bool,
+    // Icon names (drawn by TileIcon) for the icon row, most important first: those that
+    // do not fit collapse into a "+N" chip.
+    icons: [string],
+    // For the "+N" chip's tip: entry k names the icons from k on ("Loop, Stop all").
+    icon-tails: [string],
+    // "×0.75" when the speed is not 100%.
+    speed: string,
+    state: CartState,
+    selected: bool,
+    learning: bool,
+    // A control button (STOP GROUP, STOP PAGE, STOP ALL).
+    control: bool,
+    // Shown after a moment's hover (why the output is rerouted).
+    tip: string,
+    // Audio is being copied into this cell (the busy popover has the details).
+    copying: bool,
+}
+
+// What changes while a cart plays, apart from the rest of its tile: a tile reads this
+// from its own row of a second model, so progress and the countdown update the bar and
+// the time without re-evaluating the label, its fitting, the chips and the icons.
+export struct TileLive {
+    time: string,
+    // `time`, one string per character (see Clock).
+    time-chars: [string],
+    progress: float,
+    // Playing Main of a cart in sections, so the countdown will start again (not once
+    // its Outro is queued, nor while fading out). A looping cart's own loop icon is
+    // already in the icon row.
+    repeating: bool,
+    ending: bool,
+}
+
+// A cart label measured at one size, inside a clipped empty box so it is never drawn.
+component LabelProbe inherits Text {
+    wrap: word-wrap;
+    accessible-role: none;
+}
+
+// The playing (or learning) ring, inside the tile's edge: 1 px dark, 4 px colour,
+// 1 px dark, so it shows on a cart of the same colour.
+component StateRing inherits Rectangle {
+    in property <color> colour;
+    in property <color> keyline;
+    // Whole device pixels (see TileView's `dp`), so every edge is even.
+    in property <length> k: 1px;
+    in property <length> band: 4px;
+    border-radius: 8px;
+    border-width: root.k;
+    border-color: keyline;
+    Rectangle {
+        x: root.k;
+        y: root.k;
+        width: parent.width - 2 * root.k;
+        height: parent.height - 2 * root.k;
+        border-radius: 8px - root.k;
+        border-width: root.band;
+        border-color: root.colour;
+        Rectangle {
+            x: root.band;
+            y: root.band;
+            width: parent.width - 2 * root.band;
+            height: parent.height - 2 * root.band;
+            border-radius: max(0px, 8px - root.k - root.band);
+            border-width: root.k;
+            border-color: root.keyline;
+        }
+    }
+}
+
+// How cart labels look (Session Settings ▸ Display).
+export struct LabelStyle {
+    font: string,
+    weight: int,
+    size: float,
+    small: float,
+    // 0 left/top, 1 centre, 2 right/bottom.
+    h-align: int,
+    v-align: int,
+}
+
+export component TileView inherits Rectangle {
+    in property <Tile> tile;
+    in property <TileLive> live;
+    in property <LabelStyle> style;
+    in property <bool> edit-mode;
+    // Quick edit's ring marks this cart instead of the selection outline.
+    in property <bool> ringed;
+    // Files are dragged over it, or a cart is being moved onto it.
+    in property <bool> drop-target;
+    in property <color> drop-color: Theme.drop;
+    // While playing: 0 a progress bar along the bottom, 1 a dial by the time, 2 the
+    // countdown only (Settings ▸ General).
+    in property <int> progress-style;
+    // The window's scale factor, to put lines on whole device pixels.
+    in property <float> scale: 1;
+
+    // A press: right button, touch, and the modifiers held.
+    callback down(bool /* right */, bool /* touch */, bool /* shift */, bool /* alt */, bool /* ctrl */);
+    // Where the last press was (tile coordinates), for a menu at the pointer.
+    out property <length> press-x;
+    out property <length> press-y;
+    callback up(bool /* touch */);
+    // Touch in Edit mode: a tap (released before the hold time) or a press-and-hold.
+    callback tap();
+    callback hold();
+    callback double();
+    // The pointer moved while pressed (tile coordinates).
+    callback dragged(length, length);
+    callback released-at(length, length);
+    callback show-tip(string, length, length);
+    callback hide-tip();
+
+    property <bool> holding;
+    property <bool> held;
+    property <bool> playing: tile.state == CartState.playing || tile.state == CartState.stopping;
+    // The state colour: yellow playing, purple fading, red inside the ending warning.
+    property <color> state-color: tile.state == CartState.stopping ? Theme.fading : live.ending ? Theme.ending : Theme.playing;
+
+    // 6 px clear of the 6 px playing ring at the sides, 4 px at the top.
+    property <length> pad: 12px;
+    property <length> top: 10px;
+    // A length as whole device pixels, at least one: at 125 % a 1 px line is one device
+    // pixel, not 1.25 (which blurs it unevenly from edge to edge).
+    pure function dp(v: length) -> length {
+        max(1px / root.scale, round(v * root.scale / 1px) * 1px / root.scale)
+    }
+    property <length> k: dp(1px);
+    property <length> band: dp(4px);
+    property <length> ring: 2 * self.k + self.band;
+    property <length> bar-h: dp(8px);
+    // The dark lines either side of the ring's colour, and the bar's.
+    property <color> keyline: #000000cc;
+    property <length> small: clamp(12px * style.small, 8px, 40px);
+    property <length> time-size: clamp(clamp(self.height / 7, 14px, 22px) * style.small, 8px, 60px);
+    property <length> label-size: clamp(clamp(self.height / 5, 13px, 26px) * style.size, 6px, 120px);
+    // A long label steps down to the largest of these sizes that fits, no smaller than
+    // 13 px (or the full size, if a small setting makes that smaller). Only the sizes
+    // tried are measured: a short label measures one, and only again when it or the
+    // tile changes.
+    property <length> label-floor: min(label-size, 13px);
+    property <length> label-w: root.width - 2 * pad;
+    property <length> label-h: max(0px, bottom.y - 2px - (top + top-h + 2px));
+    property <int> label-step: fit-0.preferred-height <= label-h ? 0
+        : fit-1.preferred-height <= label-h ? 1
+        : fit-2.preferred-height <= label-h ? 2
+        : fit-3.preferred-height <= label-h ? 3
+        : fit-4.preferred-height <= label-h ? 4
+        : fit-5.preferred-height <= label-h ? 5
+        : 6;
+    pure function step-size(k: float) -> length {
+        max(label-floor, label-size * k)
+    }
+    property <length> fitted-size: label-step == 0 ? step-size(1)
+        : label-step == 1 ? step-size(0.85)
+        : label-step == 2 ? step-size(0.7)
+        : label-step == 3 ? step-size(0.6)
+        : label-step == 4 ? step-size(0.55)
+        : step-size(0.5);
+    // Still too long at the smallest size: from the top, ending in an ellipsis.
+    property <bool> label-too-long: label-step == 6;
+    property <string> label-font: style.font != "" ? style.font : Theme.mac ? "System Font" : "";
+    // Control buttons use the same lettering as every other tile (they were bold and
+    // spaced out, which looked like another font beside the session's tiles).
+    property <int> label-weight: max(style.weight, 600);
+    property <length> label-spacing: 0px;
+    // The bottom row ends here: its figures 7 px above the progress bar (ring 6 + bar
+    // 8), or 14 px from the bottom: the figures are heavier than the top row's chips,
+    // so the same 10 px as the top looked tighter. The row's box runs
+    // below the figures' baseline (room for letters' tails, from the font), so it ends
+    // that much lower. Kept while idle too, so nothing moves when a cart starts.
+    property <length> descent: (max(18px, time-probe.preferred-height) - time-probe.font-metrics.ascent - time-probe.font-metrics.descent) / 2;
+    property <length> bottom-y: (progress-style == 0 ? self.height - self.ring - self.bar-h - 7px : self.height - 14px) + descent;
+    // The middle of the time's figures, in the bottom row: the badge, icons and chips
+    // on the left are centred on it, so both sides of the row line up.
+    property <length> fig-mid: bottom.height - descent - time-probe.font-metrics.cap-height / 2;
+    property <bool> over-chip: icon-box.hidden > 0 && icon-box.chip-x + icon-box.chip-w <= icon-box.width && ta.has-hover
+        && ta.mouse-x >= bottom.x + icon-box.x + icon-box.chip-x - 2px
+        && ta.mouse-x <= bottom.x + icon-box.x + icon-box.chip-x + icon-box.chip-w + 2px
+        && ta.mouse-y >= bottom.y - 2px && ta.mouse-y <= bottom.y + bottom.height + 2px;
+    property <bool> tip-shown;
+    changed over-chip => {
+        root.tip-shown = false;
+        if !self.over-chip {
+            root.hide-tip();
+        }
+    }
+    property <length> top-h: max(small + 4px, chips.preferred-height);
+
+    border-radius: 8px;
+    background: tile.has-cart ? tile.bg : Theme.empty-tile;
+
+    // Empty cell in Edit mode: a "+" to show it can take audio.
+    if !tile.has-cart && edit-mode && !tile.copying: SvgIcon {
+        files: Ti.plus;
+        dp: 24px;
+        colour: Theme.empty-mark;
+    }
+    // Audio arriving: an outline and a quiet icon; the busy popover has the words.
+    if tile.copying: Rectangle {
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: Theme.accent.transparentize(15%);
+        SvgIcon {
+            files: Ti.arriving;
+            dp: 24px;
+            colour: #8fb0ff;
+        }
+    }
+    // The number of an empty cell.
+    if !tile.has-cart: Text {
+        x: pad;
+        y: top;
+        text: tile.number;
+        font-size: small;
+        color: Theme.empty-mark;
+    }
+
+    // A cart not ready yet (audio loading) or missing is dimmed; the rest is unchanged.
+    // Dimmed by its colours, not `opacity`: opacity draws the whole tile into an
+    // off-screen layer first, which went wrong on the Surface Pro X's OpenGL.
+    property <float> dim: tile.state == CartState.missing || tile.state == CartState.error ? 0.5 : tile.state == CartState.loading ? 0.45 : 0;
+    property <color> ink: tile.fg.transparentize(root.dim);
+    content := Rectangle {
+        visible: tile.has-cart;
+
+        // ---- top row: number + group (left), hotkey keycap (right) ----
+        chips := HorizontalLayout {
+            x: pad;
+            y: top;
+            width: root.width - 2 * pad;
+            height: self.preferred-height;
+            spacing: 6px;
+            Text {
+                text: tile.number;
+                font-size: small;
+                color: root.ink.transparentize(28%);
+                vertical-alignment: center;
+            }
+            if tile.group != "": Rectangle {
+                border-radius: 4px;
+                background: root.ink.transparentize(80%);
+                horizontal-stretch: 0;
+                min-width: group-text.preferred-width + 12px;
+                group-text := Text {
+                    text: tile.group;
+                    font-size: small * 0.92;
+                    color: root.ink;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            // The MIDI note: outlined, so it reads apart from the keycap after it.
+            if tile.midi != "": Rectangle {
+                border-radius: 4px;
+                border-width: 1.5px;
+                border-color: root.ink.transparentize(15%);
+                horizontal-stretch: 0;
+                min-width: midi-text.preferred-width + 12px;
+                midi-text := Text {
+                    text: tile.midi;
+                    font-size: small;
+                    font-weight: 600;
+                    color: root.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            // A prominent "keycap", so the operator can read the hotkey at a glance.
+            if tile.triggers != "": Rectangle {
+                border-radius: 4px;
+                background: root.ink.transparentize(12%);
+                horizontal-stretch: 0;
+                min-width: key-text.preferred-width + 12px;
+                key-text := Text {
+                    text: tile.triggers;
+                    font-size: small;
+                    font-weight: 600;
+                    color: tile.bg.transparentize(root.dim);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // ---- bottom row: output badge, speed, icon row (left); time (right) ----
+        bottom := HorizontalLayout {
+            x: pad;
+            width: root.width - 2 * pad;
+            // One height whatever it holds (time, tag or spinner), so the label above
+            // never moves.
+            height: max(18px, time-probe.preferred-height);
+            y: bottom-y - self.height;
+            spacing: 5px;
+            alignment: stretch;
+            if tile.output != "": Rectangle {
+                y: root.fig-mid - self.height / 2;
+                height: small + 4px;
+                min-width: max(self.height, out-text.preferred-width + 6px);
+                horizontal-stretch: 0;
+                border-radius: 4px;
+                background: tile.rerouted ? Theme.rerouted.transparentize(root.dim) : root.ink.transparentize(76%);
+                out-text := Text {
+                    text: tile.output;
+                    font-size: small * 0.92;
+                    font-weight: 700;
+                    color: tile.rerouted ? #000000.transparentize(root.dim) : root.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            if tile.speed != "": Rectangle {
+                y: root.fig-mid - self.height / 2;
+                height: small + 4px;
+                min-width: speed-text.preferred-width + 10px;
+                horizontal-stretch: 0;
+                border-radius: 4px;
+                background: root.ink.transparentize(80%);
+                speed-text := Text {
+                    text: tile.speed;
+                    font-size: small * 0.92;
+                    font-weight: 600;
+                    color: root.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            // The icons that fit, then "+N" for the rest.
+            icon-box := Rectangle {
+                horizontal-stretch: 1;
+                // 16 dp, the tiles spec's icon class (scaled with Display's small size).
+                property <length> icon: max(8px, round(16px * style.small / 1px) * 1px);
+                out property <length> slot: self.icon + 5px;
+                out property <length> chip-w: small * 1.5 + 8px;
+                property <int> count: tile.icons.length;
+                property <int> fit: max(0, floor((self.width + 5px) / self.slot));
+                out property <int> shown: self.count <= self.fit ? self.count : max(0, floor((self.width - self.chip-w) / self.slot));
+                out property <int> hidden: self.count - self.shown;
+                out property <length> chip-x: self.shown * self.slot;
+                for icon[i] in tile.icons: TileIcon {
+                    visible: i < icon-box.shown;
+                    x: i * icon-box.slot;
+                    y: root.fig-mid - self.height / 2;
+                    name: icon;
+                    dp: icon-box.icon;
+                    colour: root.ink;
+                }
+                // Only where it fits: the time comes first.
+                if self.hidden > 0 && self.chip-x + self.chip-w <= self.width: Rectangle {
+                    x: icon-box.chip-x;
+                    y: root.fig-mid - self.height / 2;
+                    width: icon-box.chip-w;
+                    height: small + 4px;
+                    border-radius: 4px;
+                    background: root.ink.transparentize(80%);
+                    Text {
+                        text: "+" + icon-box.hidden;
+                        font-size: small * 0.92;
+                        font-weight: 600;
+                        color: root.ink;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            // Not ready yet: a small spinner (the busy popover says why).
+            // Drawn here, not the style's Spinner (which takes the accent colour): an arc
+            // image in the tile's dimmed ink, turning once a second. It exists, and so asks
+            // for frames, only while this tile is loading.
+            if tile.state == CartState.loading: Image {
+                y: root.fig-mid - self.height / 2;
+                width: small + 2px;
+                height: small + 2px;
+                source: @image-url("icons/tiles/spinner.svg");
+                image-fit: contain;
+                colorize: root.ink;
+                transform-rotation: mod(animation-tick() / 1s, 1) * 360deg;
+            }
+            // MISSING / ERROR as a small tag; otherwise the time.
+            if tile.state == CartState.missing || tile.state == CartState.error: Rectangle {
+                y: root.fig-mid - self.height / 2;
+                height: small + 6px;
+                min-width: tag.preferred-width + 12px;
+                horizontal-stretch: 0;
+                border-radius: 4px;
+                background: #00000059.transparentize(root.dim);
+                tag := Text {
+                    text: tile.state == CartState.missing ? "MISSING" : "ERROR";
+                    font-size: small * 0.92;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                    color: #ffb4a8.transparentize(root.dim);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            // The loop icon, as in the icon row, while Main will start again. It comes
+            // and goes with Main (after the Intro; gone when the Outro is queued).
+            if live.repeating && tile.state != CartState.missing && tile.state != CartState.error: TileIcon {
+                y: root.fig-mid - self.height / 2;
+                horizontal-stretch: 0;
+                name: "loop";
+                dp: icon-box.icon;
+                colour: root.ink;
+            }
+            // A ring by the time, filling clockwise from the top as the cart plays: the
+            // track as a full stroked circle in the keyline colour and the played part as
+            // a stroked arc over it, in points (`fit: preserve`). Strokes, not a disc with
+            // a hole laid over it: each piece was snapped to whole pixels on its own, and
+            // at 150 % the hole sat off centre (a skewed ring, a "cone"). As tall as the
+            // figures and centred on them.
+            if root.playing && root.progress-style == 1: dial := Rectangle {
+                property <angle> a: clamp(live.progress, 0, 1) * 360deg;
+                // Ring thickness 20 % of the diameter (the hole 60 %), as before. Both
+                // shapes are filled, not stroked, so their edges are smoothed like the
+                // tile's other rounded shapes, and drawn in one place so the hole is
+                // always centred.
+                property <float> d: self.width / 1px;
+                property <float> c: self.d / 2;
+                property <float> ro: self.d / 2;
+                property <float> ri: self.d * 0.3;
+                property <string> large: self.a > 180deg ? "1" : "0";
+                y: root.fig-mid - self.height / 2;
+                width: root.dp(time-probe.font-metrics.cap-height * 1.05);
+                height: self.width;
+                horizontal-stretch: 0;
+                Path {
+                    width: dial.width;
+                    height: dial.height;
+                    fit: preserve;
+                    fill: dial.a >= 359.5deg ? root.state-color : root.keyline;
+                    fill-rule: evenodd;
+                    commands: "M " + dial.c + " " + (dial.c - dial.ro)
+                        + " A " + dial.ro + " " + dial.ro + " 0 1 1 " + dial.c + " " + (dial.c + dial.ro)
+                        + " A " + dial.ro + " " + dial.ro + " 0 1 1 " + dial.c + " " + (dial.c - dial.ro) + " Z"
+                        + " M " + dial.c + " " + (dial.c - dial.ri)
+                        + " A " + dial.ri + " " + dial.ri + " 0 1 0 " + dial.c + " " + (dial.c + dial.ri)
+                        + " A " + dial.ri + " " + dial.ri + " 0 1 0 " + dial.c + " " + (dial.c - dial.ri) + " Z";
+                }
+                if dial.a > 0.5deg && dial.a < 359.5deg: Path {
+                    width: dial.width;
+                    height: dial.height;
+                    fit: preserve;
+                    fill: root.state-color;
+                    commands: "M " + dial.c + " " + (dial.c - dial.ro)
+                        + " A " + dial.ro + " " + dial.ro + " 0 " + dial.large + " 1 "
+                        + (dial.c + dial.ro * sin(dial.a)) + " " + (dial.c - dial.ro * cos(dial.a))
+                        + " L " + (dial.c + dial.ri * sin(dial.a)) + " " + (dial.c - dial.ri * cos(dial.a))
+                        + " A " + dial.ri + " " + dial.ri + " 0 " + dial.large + " 0 "
+                        + dial.c + " " + (dial.c - dial.ri) + " Z";
+                }
+            }
+            // Digits in fixed cells, so the countdown never shifts as it changes.
+            if tile.state != CartState.missing && tile.state != CartState.error: Clock {
+                chars: live.time-chars;
+                size: time-size;
+                weight: 600;
+                colour: root.ink;
+                alignment: end;
+                horizontal-stretch: 0;
+            }
+        }
+
+        // The time's font, measured (never drawn): where its figures sit in the row.
+        time-probe := Text {
+            width: 0;
+            text: "0";
+            font-size: time-size;
+            font-weight: 600;
+            color: transparent;
+            accessible-role: none;
+        }
+
+        // ---- label in the remaining area ("|" or Shift+Return is a line break) ----
+        Text {
+            x: pad;
+            y: top + top-h + 2px;
+            width: root.width - 2 * pad;
+            height: max(0px, bottom.y - 2px - self.y);
+            text: tile.label;
+            // The large label in San Francisco's Display design, as macOS sets large
+            // text (the window default is its Text design; fonts.rs).
+            font-family: label-font;
+            font-weight: label-weight;
+            letter-spacing: label-spacing;
+            font-size: fitted-size;
+            color: root.ink;
+            wrap: word-wrap;
+            overflow: label-too-long ? TextOverflow.elide : TextOverflow.clip;
+            horizontal-alignment: style.h-align == 0 ? TextHorizontalAlignment.left : style.h-align == 2 ? TextHorizontalAlignment.right : TextHorizontalAlignment.center;
+            vertical-alignment: label-too-long || style.v-align == 0 ? TextVerticalAlignment.top : style.v-align == 2 ? TextVerticalAlignment.bottom : TextVerticalAlignment.center;
+        }
+        // The label at each size, never drawn, to measure it.
+        Rectangle {
+            width: 0;
+            height: 0;
+            clip: true;
+            fit-0 := LabelProbe {
+                width: label-w;
+                text: tile.label;
+                font-family: label-font;
+                font-weight: label-weight;
+                letter-spacing: label-spacing;
+                font-size: step-size(1);
+            }
+            fit-1 := LabelProbe {
+                width: label-w;
+                text: tile.label;
+                font-family: label-font;
+                font-weight: label-weight;
+                letter-spacing: label-spacing;
+                font-size: step-size(0.85);
+            }
+            fit-2 := LabelProbe {
+                width: label-w;
+                text: tile.label;
+                font-family: label-font;
+                font-weight: label-weight;
+                letter-spacing: label-spacing;
+                font-size: step-size(0.7);
+            }
+            fit-3 := LabelProbe {
+                width: label-w;
+                text: tile.label;
+                font-family: label-font;
+                font-weight: label-weight;
+                letter-spacing: label-spacing;
+                font-size: step-size(0.6);
+            }
+            fit-4 := LabelProbe {
+                width: label-w;
+                text: tile.label;
+                font-family: label-font;
+                font-weight: label-weight;
+                letter-spacing: label-spacing;
+                font-size: step-size(0.55);
+            }
+            fit-5 := LabelProbe {
+                width: label-w;
+                text: tile.label;
+                font-family: label-font;
+                font-weight: label-weight;
+                letter-spacing: label-spacing;
+                font-size: step-size(0.5);
+            }
+        }
+    }
+
+    // Pressed: the tile darkens 12 % for as long as it is held, so a finger sees its
+    // press at once (a play delay, hold to play, or quick edit coming in Edit mode).
+    // Over the tile body and its content, under the state ring; a plain fill, no layer.
+    if ta.pressed && (tile.has-cart || root.edit-mode): Rectangle {
+        border-radius: 8px;
+        background: #0000001f;
+    }
+
+    // ---- state: the ring inside the edge, and the progress bar inside the ring ----
+    if root.playing: StateRing {
+        colour: root.state-color;
+        keyline: root.keyline;
+        k: root.k;
+        band: root.band;
+    }
+    // Its bottom corners follow the ring's inner corners. The track and the fill round
+    // their own corners: rounded clipping is not applied by every renderer (software,
+    // some OpenGL drivers), and the fill's square corner then showed over the curve.
+    if root.playing && root.progress-style == 0: Rectangle {
+        property <length> r: max(0px, 8px - root.ring);
+        x: root.ring;
+        y: root.height - root.ring - root.bar-h;
+        width: root.width - 2 * root.ring;
+        height: root.bar-h;
+        background: root.keyline;
+        border-bottom-left-radius: self.r;
+        border-bottom-right-radius: self.r;
+        // No `clip`: the track and fill stay inside and round themselves, and a rounded
+        // clip makes the GPU renderers draw this into an off-screen layer every frame.
+        // A dark track under a 1 px keyline; the ring's own keyline is below it.
+        track := Rectangle {
+            y: root.k;
+            height: parent.height - root.k;
+            background: #00000066;
+            border-bottom-left-radius: parent.r;
+            border-bottom-right-radius: parent.r;
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp(live.progress, 0, 1);
+                background: root.state-color;
+                border-bottom-left-radius: min(track.border-bottom-left-radius, self.width);
+                // Rounds as it reaches the end, to meet the track's right corner.
+                border-bottom-right-radius: max(0px, track.border-bottom-right-radius - (parent.width - self.width));
+            }
+        }
+    }
+    // Selection (Edit mode) and the cart quick edit or Cart Setup is open for: outside
+    // the edge, a 1 px line then a 2 px one (3 px in light mode), in the 4 px nearest
+    // the tile.
+    if (tile.selected && edit-mode) || ringed: Rectangle {
+        property <length> out: root.dp(4px);
+        property <length> outer: root.dp(Theme.ring-outer-width);
+        x: -self.out;
+        y: -self.out;
+        width: root.width + 2 * self.out;
+        height: root.height + 2 * self.out;
+        border-radius: 8px + self.out;
+        border-width: self.outer;
+        border-color: Theme.ring-outer;
+        Rectangle {
+            x: parent.outer;
+            y: parent.outer;
+            width: parent.width - 2 * parent.outer;
+            height: parent.height - 2 * parent.outer;
+            border-radius: 8px + parent.out - parent.outer;
+            border-width: root.k;
+            border-color: Theme.ring-inner;
+        }
+    }
+    // Learning a trigger: the ring pulsing until a key or MIDI message arrives.
+    // Its colour pulses by alpha, not `opacity`: opacity drew the ring into an off-screen
+    // layer every frame (that kind of drawing went wrong on the Surface Pro X).
+    if tile.learning: StateRing {
+        colour: Theme.learning.transparentize(0.75 - 0.75 * abs(sin(animation-tick() / 1100ms * 180deg)));
+        keyline: root.keyline.transparentize(0.75 - 0.75 * abs(sin(animation-tick() / 1100ms * 180deg)));
+        k: root.k;
+        band: root.band;
+    }
+    if drop-target: Rectangle {
+        border-radius: 8px;
+        border-width: 3px;
+        border-color: root.drop-color;
+    }
+
+    // A touch press waits for release (tap) or the hold time. Only in Edit mode: in
+    // Show mode touch plays on press like the mouse, for the lowest latency.
+    hold-timer := Timer {
+        interval: 500ms;
+        running: root.holding;
+        triggered => {
+            root.holding = false;
+            root.held = true;
+            root.hold();
+        }
+    }
+    // Over the "+N" chip: the icons it stands for; elsewhere the tile's own tip.
+    tip-timer := Timer {
+        interval: 600ms;
+        running: ta.has-hover && !ta.pressed && !root.tip-shown && (root.over-chip || tile.tip != "");
+        triggered => {
+            root.tip-shown = true;
+            root.show-tip(root.over-chip ? tile.icon-tails[icon-box.shown] : tile.tip, ta.mouse-x, ta.mouse-y);
+        }
+    }
+
+    ta := TouchArea {
+        changed has-hover => {
+            if !self.has-hover {
+                root.tip-shown = false;
+                root.hide-tip();
+            }
+        }
+        double-clicked => {
+            root.double();
+        }
+        moved => {
+            if self.pressed {
+                if root.holding && (abs(self.mouse-x - self.pressed-x) > 12px || abs(self.mouse-y - self.pressed-y) > 12px) {
+                    // A touch that moves is not a tap or a hold.
+                    root.holding = false;
+                    root.held = true;
+                }
+                root.dragged(self.mouse-x, self.mouse-y);
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.hide-tip();
+                root.press-x = self.mouse-x;
+                root.press-y = self.mouse-y;
+                if e.button == PointerEventButton.right {
+                    root.down(true, false, e.modifiers.shift, e.modifiers.alt, e.modifiers.control);
+                } else if e.button == PointerEventButton.left {
+                    if (e.touch-finger-id != 0) && root.edit-mode {
+                        root.held = false;
+                        root.holding = true;
+                    } else {
+                        root.down(false, (e.touch-finger-id != 0), e.modifiers.shift, e.modifiers.alt, e.modifiers.control);
+                    }
+                }
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                if e.button == PointerEventButton.right {
+                    // Right-click acted on press.
+                } else if root.holding {
+                    root.holding = false;
+                    if e.kind == PointerEventKind.up {
+                        root.tap();
+                    }
+                } else if !root.held {
+                    root.up((e.touch-finger-id != 0));
+                }
+                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                    root.released-at(self.mouse-x, self.mouse-y);
+                }
+                root.held = false;
+            }
+        }
+    }
+}

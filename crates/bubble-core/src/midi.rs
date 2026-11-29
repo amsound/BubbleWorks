@@ -34,7 +34,7 @@ fn keep_port_list_current() {
         let spawned = std::thread::Builder::new()
             .name("bubble-midi-list".into())
             .spawn(move || {
-                let client = MidiInput::new("Bubble (ports)");
+                let client = MidiInput::new("BubbleWorks (ports)");
                 let _ = tx.send(());
                 if client.is_ok() {
                     // SAFETY: runs this thread's own run loop; it returns only if the
@@ -54,7 +54,7 @@ fn keep_port_list_current() {}
 
 pub fn available_ports() -> Vec<String> {
     keep_port_list_current();
-    let Ok(m) = MidiInput::new("Bubble (scan)") else {
+    let Ok(m) = MidiInput::new("BubbleWorks (scan)") else {
         return vec![];
     };
     m.ports()
@@ -86,7 +86,7 @@ impl MidiInputs {
             if !wanted.is_empty() && !wanted.contains(&name) {
                 continue;
             }
-            let mut input = match MidiInput::new("Bubble") {
+            let mut input = match MidiInput::new("BubbleWorks") {
                 Ok(m) => m,
                 Err(e) => {
                     me.errors.push(format!("MIDI unavailable: {e}"));
@@ -115,7 +115,7 @@ impl MidiInputs {
                 activity.store(epoch.elapsed().as_millis().max(1) as u64, Relaxed);
                 let t = Instant::now();
                 // As everywhere: a panic elsewhere must not silence MIDI for good.
-                let mut c = ctrl.lock().unwrap_or_else(|p| p.into_inner());
+                let mut c = crate::app::timed(&ctrl);
                 lock_wait.fetch_max(t.elapsed().as_micros() as u64, Relaxed);
                 c.handle_input(&InputEvent::Midi {
                     port: port_name.clone(),

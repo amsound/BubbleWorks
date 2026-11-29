@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.2.8"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.90"
@@ -43,4 +43,5 @@ debug = 1
 # its shaders only when used (see vendor/README.md).
 [patch.crates-io]
 i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
 femtovg = { path = "vendor/femtovg" }

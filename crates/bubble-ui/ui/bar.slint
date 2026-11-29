@@ -1,0 +1,662 @@
+// The page bar, at the bottom of the window or the top (Settings ▸ General), to the
+// settled design in docs/pagebar-spec.md:
+//   [page tabs…] [+] [status, in the flexible space] [Edit] | [Page ✋] [All ✋]
+// The page shown is fused to the cart panel: the panel's colour, touching its edge,
+// with a 3 px bar in the system accent. The other tabs are recessed 6 px, outlined,
+// all one width. A green dot marks a page with something playing. Edit, Page and All
+// follow the board "Page bar final" (2026-11-27): neutral buttons with a 1 px line,
+// Edit amber when on (a deeper amber while held), All red, Page and All with Fluent's
+// hand after the label.
+// Everything sits on the bar's centre line. Sizes come from the bar size (small,
+// medium, large), as in the spec's table.
+
+import { Theme, Field, SvgIcon, ThemeIcons } from "theme.slint";
+
+export struct PageTab {
+    name: string,
+    // Something on the page is playing (a yellow bar along the top).
+    playing: bool,
+}
+
+export struct StatusItem {
+    text: string,
+    error: bool,
+    // Information, not a warning (audio being prepared).
+    info: bool,
+}
+
+component Tab inherits Rectangle {
+    in property <PageTab> page;
+    in property <bool> current;
+    // The bar is at the top of the window: the carts are below the tab.
+    in property <bool> at-top;
+    // From the size table: tab text size, the red dot's diameter.
+    in property <length> text-size;
+    in property <length> dot;
+    // How far the tab reaches past the bar's edge toward the carts.
+    in property <length> overshoot;
+    // Edit mode: a tab can be dragged to reorder and double-clicked to rename.
+    in property <bool> editable;
+    // Change page on release (Edit mode, where a tab can be dragged or renamed, and
+    // while a name is being typed, so the press outside the field commits it first);
+    // otherwise on press.
+    in property <bool> select-on-release;
+    callback select();
+    callback rename();
+    callback menu(length, length);
+    // Dragging: the pointer's x in the tab and where the press began, and the drop.
+    callback drag(length, length);
+    callback drop(length);
+
+    property <bool> dragging;
+    property <bool> holding;
+    property <bool> held;
+    // The last tap or click: a second one soon after, near it, renames (the same for
+    // a finger and the mouse; Slint's own double-click misses taps).
+    property <duration> last-up: -10s;
+    property <length> last-x: -100px;
+    // The active tab is 6 px taller, toward the cart panel; its text sits where an
+    // inactive tab's would, on the bar's centre line.
+    property <length> inset: current ? 6px : 0px;
+    property <length> r: 8px;
+    background: current ? Theme.cart-panel : Theme.tab-off;
+    border-width: current ? 0px : 1px;
+    border-color: Theme.tab-off-border;
+    border-top-left-radius: current && !at-top ? 0 : r;
+    border-top-right-radius: current && !at-top ? 0 : r;
+    border-bottom-left-radius: current && at-top ? 0 : r;
+    border-bottom-right-radius: current && at-top ? 0 : r;
+    // No `clip`: everything inside stays within the tab or clips itself to a plain
+    // rectangle. A rounded clip made the GPU renderers draw each tab into an
+    // off-screen layer, and not every renderer applies it.
+    accessible-role: button;
+    accessible-label: page.name + (page.playing ? ", playing" : "");
+    accessible-checkable: true;
+    accessible-checked: current;
+    // The active tab's sides: a 1 px outline round its shape, with the edge facing the
+    // carts pushed 2 px out of view, so no part of it shows at any display scale (at
+    // 150% one pixel is 1.5 device pixels, and half a row used to show as a hairline).
+    // The accent bar covers the outer edge.
+    // The tab reaches `overshoot` past the bar, over the join with the carts; the
+    // outline stops at the bar's edge, so it does not show on the cart panel.
+    if root.current: Rectangle {
+        y: root.at-top ? 0 : root.overshoot;
+        height: parent.height - root.overshoot;
+        clip: true;
+        Rectangle {
+            y: root.at-top ? 0 : -2px;
+            height: parent.height + 2px;
+            border-width: 1px;
+            border-color: Theme.tab-off-border;
+            border-top-left-radius: root.at-top ? root.r : 0;
+            border-top-right-radius: root.at-top ? root.r : 0;
+            border-bottom-left-radius: root.at-top ? 0 : root.r;
+            border-bottom-right-radius: root.at-top ? 0 : root.r;
+        }
+    }
+    // The active tab's accent: 3 px along its outer edge, following the tab's rounded
+    // corners itself (a rounded shape seen through a 3 px strip). Rounded clipping is
+    // not applied by every renderer (software, some OpenGL drivers), so the tab's own
+    // clip cannot be relied on to round it.
+    if root.current: Rectangle {
+        y: root.at-top ? 0 : parent.height - self.height;
+        height: 3px;
+        clip: true;
+        Rectangle {
+            y: root.at-top ? 0 : parent.height - self.height;
+            height: 2 * root.r;
+            background: Theme.accent;
+            border-top-left-radius: root.at-top ? root.r : 0;
+            border-top-right-radius: root.at-top ? root.r : 0;
+            border-bottom-left-radius: root.at-top ? 0 : root.r;
+            border-bottom-right-radius: root.at-top ? 0 : root.r;
+        }
+    }
+    // The name: centred, up to two lines, then clipped.
+    one-line := Text {
+        visible: false;
+        text: "Ag";
+        font-size: root.text-size;
+    }
+    Rectangle {
+        x: 10px;
+        y: root.at-top ? 0 : root.inset;
+        width: parent.width - 20px;
+        height: parent.height - root.inset;
+        clip: true;
+        Text {
+            width: parent.width;
+            height: min(self.preferred-height, 2 * one-line.preferred-height);
+            y: (parent.height - self.height) / 2;
+            text: page.name;
+            wrap: word-wrap;
+            overflow: clip;
+            color: root.current ? Theme.tab-on-text : Theme.tab-off-text;
+            font-size: root.text-size;
+            font-weight: root.current ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: top;
+        }
+    }
+    // Something is playing on another page: a green dot, 4 from the top and 5 from the
+    // right of the tab (the page shown has its playing carts in front of you).
+    if page.playing && !root.current: Rectangle {
+        // Whole physical pixels (7 dp is 10.5 px at 150 %).
+        property <length> d: round(root.dot / 1phx) * 1phx;
+        x: round((parent.width - 5px - self.d) / 1phx) * 1phx;
+        y: round(((root.at-top ? 0 : root.inset) + 4px) / 1phx) * 1phx;
+        width: self.d;
+        height: self.d;
+        border-radius: self.d / 2;
+        background: Theme.tab-dot;
+    }
+    Timer {
+        interval: 500ms;
+        running: root.holding;
+        triggered => {
+            root.holding = false;
+            root.held = true;
+            root.menu(ta.mouse-x, ta.mouse-y);
+        }
+    }
+    ta := TouchArea {
+        moved => {
+            if self.pressed && !root.held {
+                if root.editable && !root.dragging && abs(self.mouse-x - self.pressed-x) > 8px {
+                    root.dragging = true;
+                    root.holding = false;
+                }
+                if root.dragging {
+                    root.drag(self.mouse-x, self.pressed-x);
+                }
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                if e.button == PointerEventButton.right {
+                    // Nothing but a fresh left press may drag the tab after its menu.
+                    root.dragging = false;
+                    root.holding = false;
+                    root.held = true;
+                    root.menu(self.mouse-x, self.mouse-y);
+                } else if e.button == PointerEventButton.left {
+                    root.dragging = false;
+                    // Only a press that starts on the tab may drag it (a stale press
+                    // delivered here after a menu must not).
+                    root.held = self.mouse-x < 0 || self.mouse-x > self.width || self.mouse-y < 0 || self.mouse-y > self.height;
+                    root.holding = e.touch-finger-id != 0;
+                    // In Show mode the page changes on press, as a cart plays on press:
+                    // waiting for the finger or button to lift added the tap's length.
+                    if !root.select-on-release {
+                        root.select();
+                    }
+                }
+            } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                if root.dragging {
+                    root.drop(self.mouse-x);
+                } else if !root.held {
+                    if root.select-on-release {
+                        root.select();
+                    }
+                    if root.editable && animation-tick() - root.last-up < 500ms && abs(self.mouse-x - root.last-x) < 24px {
+                        root.last-up = -10s;
+                        root.rename();
+                    } else {
+                        root.last-up = animation-tick();
+                        root.last-x = self.mouse-x;
+                    }
+                }
+                root.dragging = false;
+                root.holding = false;
+                root.held = false;
+            } else if e.kind == PointerEventKind.cancel {
+                root.dragging = false;
+                root.holding = false;
+                root.held = false;
+            }
+        }
+    }
+}
+
+
+// A bar button: Edit (a toggle), Page and All. Bold, spaced 0.06 em; Page and All have
+// Fluent's hand after the label. A tooltip after a moment under the mouse.
+component BarButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <length> text-size;
+    in property <length> pad;
+    // The hand's size (0: none).
+    in property <length> icon;
+    in property <color> fill;
+    in property <color> line;
+    in property <length> line-width;
+    in property <color> ink;
+    in property <bool> checkable;
+    in property <bool> checked;
+    // While held: the fill and ink to show (by default the fill, 20 % darker).
+    in property <color> press-fill: fill.darker(20%);
+    in property <color> press-ink: ink;
+    // Under the pointer: by default the fill, 8 % brighter (which shows nothing on a
+    // fill as dark as the bar's own).
+    in property <color> hover-fill: fill.brighter(8%);
+    callback clicked();
+    callback show-tip(string, length, length);
+    callback hide-tip();
+    property <bool> tip-shown;
+    // The last press was a finger: no tooltip (hover can linger after a tap).
+    property <bool> touched;
+    // The label on whole pixels, the hand after it, all centred on whole pixels so the
+    // hand stays sharp at 100–200 %.
+    property <length> label-w: ceil(label.preferred-width / 1phx) * 1phx;
+    property <length> content: label-w + (root.icon > 0 ? 7px + root.icon : 0px);
+    border-radius: 8px;
+    background: ta.pressed ? press-fill : ta.has-hover && fill.alpha > 0 ? hover-fill : fill;
+    border-width: line-width;
+    border-color: line;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-checkable: checkable;
+    accessible-checked: checked;
+    preferred-width: root.content + 2 * root.pad;
+    label := Text {
+        x: round((root.width - root.content) / 2 / 1phx) * 1phx;
+        width: root.label-w;
+        height: root.height;
+        text: root.text;
+        color: ta.pressed ? root.press-ink : root.ink;
+        font-size: root.text-size;
+        font-weight: 700;
+        letter-spacing: root.text-size * 0.06;
+        vertical-alignment: center;
+    }
+    if root.icon > 0: SvgIcon {
+        x: round((label.x + root.label-w + 7px) / 1phx) * 1phx;
+        y: round((root.height - root.icon) / 2 / 1phx) * 1phx;
+        files: ThemeIcons.hand-right;
+        dp: root.icon;
+        colour: ta.pressed ? root.press-ink : root.ink;
+    }
+    Timer {
+        interval: 600ms;
+        running: ta.has-hover && !ta.pressed && !root.touched && !root.tip-shown && root.tip != "";
+        triggered => {
+            root.tip-shown = true;
+            root.show-tip(root.tip, ta.mouse-x, ta.mouse-y);
+        }
+    }
+    ta := TouchArea {
+        changed has-hover => {
+            if !self.has-hover {
+                root.tip-shown = false;
+                root.hide-tip();
+            }
+        }
+        changed pressed => {
+            if self.pressed && root.tip-shown {
+                root.tip-shown = false;
+                root.hide-tip();
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.touched = e.touch-finger-id != 0;
+            } else if e.kind == PointerEventKind.move && e.touch-finger-id == 0 {
+                root.touched = false;
+            }
+        }
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component BottomBar inherits Rectangle {
+    in property <[PageTab]> pages;
+    in property <int> current;
+    in property <bool> edit-mode;
+    in property <[StatusItem]> status;
+    // The page being renamed (-1: none) and its name when the rename began.
+    in property <int> renaming: -1;
+    in property <string> rename-text;
+    // Counted up from Rust to end the rename (a press outside the field): it keeps
+    // what has been typed.
+    in property <int> end-rename;
+    // Where the rename field is, in the window, so a press can be told apart.
+    out property <length> rename-x;
+    out property <length> rename-y;
+    out property <length> rename-w;
+    out property <length> rename-h;
+    // Missing files are listed in the status: clicking it opens Relink.
+    in property <bool> status-clickable;
+    // 0 small, 1 medium, 2 large (Settings ▸ General ▸ Page Bar Size).
+    in property <int> size;
+    // The + button's dashed outline, as a path for a `tab-h` square (from Rust).
+    in property <string> plus-dashes;
+
+    callback toggle-mode();
+    callback select-page(int);
+    callback start-rename(int);
+    callback renamed(int, string);
+    callback page-menu(int, length, length);
+    callback move-page(int, int);
+    callback add-page();
+    callback stop-page();
+    callback stop-all();
+    callback status-clicked();
+    // A button's tooltip, at a point in the bar.
+    callback show-tip(string, length, length);
+    callback hide-tip();
+
+    background: Theme.strip;
+
+    // One physical pixel (1px / the window's scale): tabs sit on whole pixels, so
+    // their names stay sharp at 125% and 150%.
+    in property <length> unit: 1px;
+    // At the top of the window (the carts below it), not the bottom.
+    in property <bool> at-top;
+
+    // ---- the size table (docs/pagebar-spec.md) ----
+    property <length> tab-h: size == 0 ? 44px : size == 1 ? 56px : 68px;
+    property <length> btn-h: size == 0 ? 36px : size == 1 ? 44px : 52px;
+    property <length> tab-w-full: size == 0 ? 108px : 112px;
+    property <length> tab-text: size == 0 ? 13px : size == 1 ? 15px : 17px;
+    property <length> btn-text: size == 0 ? 12px : size == 1 ? 14px : 15px;
+    property <length> btn-pad: size == 0 ? 14px : 16px;
+    // Page and All: one width (80 at the small size). The hand is 16 dp at every size:
+    // the only size with sharp files at 100, 150 and 200 % (16, 24, 32 px).
+    property <length> stop-w: size == 0 ? 80px : size == 1 ? 92px : 104px;
+    property <length> hand: 16px;
+    property <length> dot: size == 0 ? 7px : size == 1 ? 8px : 9px;
+
+    // ---- geometry ----
+    property <length> side: 12px;
+    property <length> gap: 8px;
+    // The bar's height is tab-h + 12 (set by the window); its centre line is half that.
+    property <length> btn-y: (self.height - btn-h) / 2;
+    // Inactive tabs and + are recessed 6 px from the cart panel's edge.
+    property <length> off-y: 6px;
+    // From the right: ALL STOP, PAGE STOP, the divider (4 px extra each side), EDIT.
+    property <length> stop-x: self.width - side - stop-w;
+    property <length> page-x: stop-x - gap - stop-w;
+    property <length> divider-x: page-x - gap - 4px - 1px;
+    property <length> edit-x: divider-x - 4px - gap - edit-btn.preferred-width;
+    // The tabs from the left; they shrink together when they do not fit.
+    property <length> plus-w: edit-mode ? tab-h + gap : 0px;
+    property <length> tabs-avail: max(40px, edit-x - gap - side - plus-w);
+    property <length> tab-w: floor(min(tab-w-full, (tabs-avail - (pages.length - 1) * gap) / max(pages.length, 1)) / unit) * unit;
+    property <length> step: tab-w + gap;
+    property <length> tabs-end: side + pages.length * step - gap;
+    // Where a dragged tab would land (-1: not dragging), and how far it has moved.
+    property <int> drag-from: -1;
+    property <int> drag-to: -1;
+    property <length> drag-shift;
+    // Where the dragged tab would end up in the list.
+    property <int> drag-final: drag-to > drag-from ? drag-to - 1 : drag-to;
+
+    // On whole device pixels at any display scale (125%, 150%…), so edges and text
+    // stay sharp.
+    pure function snap(v: length) -> length {
+        round(v / unit) * unit
+    }
+
+    // A tab's place: while one is dragged it follows the pointer, and the others
+    // slide apart to show where it will land.
+    pure function slot(i: int) -> int {
+        if drag-from < 0 || drag-to < 0 || i == drag-from {
+            return i;
+        }
+        let s = i > drag-from ? i - 1 : i;
+        return s >= drag-final ? s + 1 : s;
+    }
+
+    for p[i] in pages: Rectangle {
+        x: i == root.drag-from && root.drag-to >= 0
+            ? round((side + i * step + root.drag-shift) / unit) * unit
+            : round((side + root.slot(i) * step) / unit) * unit;
+        animate x {
+            duration: root.drag-from >= 0 && i != root.drag-from ? 120ms : 0ms;
+            easing: ease-out;
+        }
+        // The page shown reaches 1 px under the cart panel (at the bar's top edge with
+        // the bar at the bottom, its bottom edge with the bar at the top), drawn above
+        // the rest, so no gap shows at the join.
+        z: i == root.drag-from ? 3 : i == root.current ? 1 : 0;
+        drop-shadow-blur: i == root.drag-from && root.drag-to >= 0 ? 10px : 0px;
+        drop-shadow-color: #00000060;
+        y: snap(i == root.current ? (root.at-top ? off-y : -1px) : off-y);
+        width: tab-w;
+        height: snap(i == root.current ? tab-h + 7px : tab-h);
+        if i != root.renaming: Tab {
+            page: p;
+            current: i == root.current;
+            overshoot: i != root.current ? 0px
+                : root.at-top ? max(0px, parent.y + parent.height - root.height) : max(0px, -parent.y);
+            at-top: root.at-top;
+            text-size: root.tab-text;
+            dot: root.dot;
+            editable: root.edit-mode;
+            select-on-release: root.edit-mode || root.renaming >= 0;
+            select => {
+                root.select-page(i);
+            }
+            rename => {
+                root.start-rename(i);
+            }
+            menu(x, y) => {
+                root.page-menu(i, parent.x + x, parent.y + y);
+            }
+            // `x` is in the tab, which follows the pointer: work in the bar's terms.
+            drag(x, px) => {
+                root.drag-from = i;
+                root.drag-shift = parent.x + x - px - (side + i * step);
+                root.drag-to = clamp(floor((parent.x + x - side + step / 2) / step), 0, pages.length);
+            }
+            drop(x) => {
+                if root.drag-to >= 0 {
+                    root.move-page(i, root.drag-to > i ? root.drag-to - 1 : root.drag-to);
+                }
+                root.drag-from = -1;
+                root.drag-to = -1;
+                root.drag-shift = 0;
+            }
+        }
+        if i == root.renaming: Field {
+            // The whole tab, so the name being typed is visible.
+            width: parent.width;
+            height: parent.height;
+            text: root.rename-text;
+            font-size: root.tab-text;
+            min-width: 0;
+            property <int> ends: root.end-rename;
+            init => {
+                self.focus();
+                self.select-all();
+                root.rename-x = self.absolute-position.x;
+                root.rename-y = self.absolute-position.y;
+                root.rename-w = self.width;
+                root.rename-h = self.height;
+            }
+            changed ends => {
+                if root.renaming == i {
+                    root.renamed(i, self.text);
+                }
+            }
+            accepted(t) => {
+                root.renamed(i, t);
+            }
+            focus-changed(f) => {
+                if !f && root.renaming == i {
+                    root.renamed(i, self.text);
+                }
+            }
+        }
+    }
+    // Add page (Edit mode): a tab-high square with a dashed outline.
+    if edit-mode: Rectangle {
+        x: snap(tabs-end + gap);
+        y: snap(off-y);
+        width: tab-h;
+        height: tab-h;
+        border-radius: 8px;
+        background: plus-ta.has-hover ? Theme.tab-off : transparent;
+        accessible-role: button;
+        accessible-label: "Add page";
+        Path {
+            width: parent.width;
+            height: parent.height;
+            // Drawn as given, in points: the default fit keeps the viewbox's proportions
+            // inside the box less the line width, which shifted and shrank the drawing.
+            fit: preserve;
+            viewbox-width: parent.width / 1px;
+            viewbox-height: parent.height / 1px;
+            commands: root.plus-dashes;
+            stroke: Theme.tab-off-border;
+            stroke-width: 1px;
+            fill: transparent;
+        }
+        // Fluent's + (its ink is about 14 dp across in the 20 dp file, as the drawn one).
+        SvgIcon {
+            files: ThemeIcons.add;
+            dp: 20px;
+            colour: Theme.tab-off-text;
+        }
+        plus-ta := TouchArea {
+            clicked => {
+                root.add-page();
+            }
+        }
+    }
+
+    // Status line, in the flexible space, only when there is something to say.
+    if status.length > 0: Rectangle {
+        x: (edit-mode ? tabs-end + gap + tab-h : tabs-end) + gap;
+        y: btn-y;
+        width: max(0px, edit-x - gap - self.x);
+        height: btn-h;
+        clip: true;
+        HorizontalLayout {
+            alignment: end;
+            spacing: 0;
+            for s[i] in status: HorizontalLayout {
+                if i > 0: Text {
+                    text: "  ·  ";
+                    font-size: 12px;
+                    color: Theme.weak-text;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: s.text;
+                    font-size: 12px;
+                    // Warnings as EDIT's label: #f0a030 dark (9.33:1), #6b3c00 light (5.26:1).
+                    color: s.error ? Theme.error : s.info ? Theme.weak-text : Theme.edit-off-text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+        TouchArea {
+            enabled: root.status-clickable;
+            mouse-cursor: root.status-clickable ? pointer : default;
+            clicked => {
+                root.status-clicked();
+            }
+        }
+    }
+
+    // Edit: neutral when off (Show mode), amber when on, a deeper amber while held.
+    edit-btn := BarButton {
+        x: snap(edit-x);
+        y: snap(btn-y);
+        width: snap(self.preferred-width);
+        height: snap(btn-h);
+        text: "Edit";
+        tip: "Edit";
+        text-size: btn-text;
+        pad: btn-pad;
+        // Off in dark: the bar's own colour, as the tabs not chosen, so only its
+        // outline shows (owner, 2026-11-28).
+        fill: edit-mode ? Theme.edit-on : Theme.dark ? Theme.strip : Theme.bar-button;
+        hover-fill: edit-mode ? Theme.edit-on.brighter(8%) : Theme.dark ? Theme.bar-button : Theme.bar-button.brighter(8%);
+        line: Theme.bar-button-line;
+        line-width: 1px;
+        ink: edit-mode ? Theme.edit-on-text : Theme.bar-button-text;
+        press-fill: Theme.edit-held;
+        press-ink: Theme.edit-on-text;
+        show-tip(t, x, y) => {
+            // Tied to the button's edge, not the pointer: above it with the bar at the
+            // bottom, below it with the bar at the top (main.slint puts a tooltip 18 below
+            // the point, or above it when there is no room).
+            root.show-tip(t, self.x + x, root.at-top ? self.y + self.height - 14px : self.y);
+        }
+        hide-tip => {
+            root.hide-tip();
+        }
+        checkable: true;
+        checked: edit-mode;
+        clicked => {
+            root.toggle-mode();
+        }
+    }
+    Rectangle {
+        x: snap(divider-x);
+        y: snap((parent.height - self.height) / 2);
+        width: 1px;
+        height: snap(round(btn-h * 0.6 / 1px) * 1px);
+        background: Theme.bar-divider;
+    }
+    page-btn := BarButton {
+        x: snap(page-x);
+        y: snap(btn-y);
+        width: snap(stop-w);
+        height: snap(btn-h);
+        text: "Page";
+        tip: "Page stop";
+        text-size: btn-text;
+        pad: 0;
+        icon: hand;
+        fill: Theme.bar-button;
+        line: Theme.bar-button-line;
+        line-width: 1px;
+        ink: Theme.bar-button-text;
+        clicked => {
+            root.stop-page();
+        }
+        show-tip(t, x, y) => {
+            // Tied to the button's edge, not the pointer: above it with the bar at the
+            // bottom, below it with the bar at the top (main.slint puts a tooltip 18 below
+            // the point, or above it when there is no room).
+            root.show-tip(t, self.x + x, root.at-top ? self.y + self.height - 14px : self.y);
+        }
+        hide-tip => {
+            root.hide-tip();
+        }
+    }
+    stop-btn := BarButton {
+        x: snap(stop-x);
+        y: snap(btn-y);
+        width: snap(stop-w);
+        height: snap(btn-h);
+        text: "All";
+        tip: "All stop";
+        text-size: btn-text;
+        pad: 0;
+        icon: hand;
+        fill: Theme.all-stop;
+        line: Theme.bar-button-line;
+        line-width: 1px;
+        ink: #ffffff;
+        clicked => {
+            root.stop-all();
+        }
+        show-tip(t, x, y) => {
+            // Tied to the button's edge, not the pointer: above it with the bar at the
+            // bottom, below it with the bar at the top (main.slint puts a tooltip 18 below
+            // the point, or above it when there is no room).
+            root.show-tip(t, self.x + x, root.at-top ? self.y + self.height - 14px : self.y);
+        }
+        hide-tip => {
+            root.hide-tip();
+        }
+    }
+}

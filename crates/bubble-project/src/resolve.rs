@@ -159,8 +159,13 @@ const SEARCH_MAX_ENTRIES: usize = 100_000;
 
 impl Resolver {
     pub fn new(project_dir: Option<&Path>, project: &Project) -> Self {
-        let search_roots = project
-            .asset_search_paths
+        Self::from_search_paths(project_dir, &project.asset_search_paths)
+    }
+
+    /// As [`Self::new`], from the project's search paths alone, so a lookup can be
+    /// handed to another thread without a copy of the whole project.
+    pub fn from_search_paths(project_dir: Option<&Path>, search_paths: &[String]) -> Self {
+        let search_roots = search_paths
             .iter()
             .filter_map(|s| {
                 let p = from_portable(s);
@@ -383,4 +388,355 @@ pub fn relink(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// A project in `proj_dir` with one asset per file (path stored relative, no hint),
+    /// and the ids in order.
+    fn project_of(proj_dir: &Path, files: &[PathBuf]) -> (Project, Vec<Uuid>) {
+        let mut p = Project::new("T");
+        let mut ids = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            let mut a = make_asset_ref(Some(proj_dir), f).unwrap();
+            a.absolute_hint = None;
+            ids.push(a.id);
+            p.pages[0].ensure_cart(0, i as u16).asset = Some(a.id);
+            p.assets.push(a);
+        }
+        (p, ids)
+    }
+
+    fn resolver_over(proj_dir: Option<&Path>, roots: &[&Path]) -> Resolver {
+        let paths: Vec<String> = roots.iter().map(|r| to_portable(r)).collect();
+        Resolver::from_search_paths(proj_dir, &paths)
+    }
+
+    #[test]
+    fn a_session_folder_moved_whole_still_finds_its_files_by_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Show");
+        write(&old.join("Audio/a.wav"), b"aaaa");
+        write(&dir.path().join("Shared/b.wav"), b"bbbb");
+        let (mut p, ids) = project_of(
+            &old,
+            &[old.join("Audio/a.wav"), dir.path().join("Shared/b.wav")],
+        );
+        // A stale absolute hint (the old place) must not matter once moved.
+        p.assets[0].absolute_hint = Some(AbsoluteHint {
+            platform: Platform::current(),
+            path: old.join("Audio/a.wav").to_string_lossy().to_string(),
+        });
+        assert_eq!(p.assets[0].path, "Audio/a.wav");
+        assert_eq!(p.assets[1].path, "../Shared/b.wav");
+
+        let moved = dir.path().join("Elsewhere/Show2");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&old, &moved).unwrap();
+
+        let mut r = Resolver::new(Some(&moved), &p);
+        match r.resolve(p.asset(ids[0]).unwrap()) {
+            Resolution::Found { path, matched, via } => {
+                assert_eq!(path, normalize(&moved.join("Audio/a.wav")));
+                assert_eq!((matched, via), (Match::Exact, Via::StoredPath));
+            }
+            m => panic!("{m:?}"),
+        }
+        // The one outside the folder goes missing: its relative path now leads nowhere.
+        assert!(matches!(
+            r.resolve(p.asset(ids[1]).unwrap()),
+            Resolution::Missing { .. }
+        ));
+    }
+
+    #[test]
+    fn a_file_with_its_name_changed_is_not_found_by_its_content() {
+        // The search looks up file names, not fingerprints: a renamed file is missing
+        // until the user points at it (relink then fingerprints the file chosen).
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&proj.join("Audio/old-name.wav"), b"the same bytes");
+        let (mut p, ids) = project_of(&proj, &[proj.join("Audio/old-name.wav")]);
+        fs::rename(
+            proj.join("Audio/old-name.wav"),
+            proj.join("Audio/new-name.wav"),
+        )
+        .unwrap();
+        p.asset_search_paths = vec!["Audio".into()];
+        let mut r = Resolver::new(Some(&proj), &p);
+        assert!(matches!(
+            r.resolve(p.asset(ids[0]).unwrap()),
+            Resolution::Missing { .. }
+        ));
+        // Chosen by hand it relinks, and the content matches what was stored.
+        let report = relink(&mut p, Some(&proj), ids[0], &proj.join("Audio/new-name.wav")).unwrap();
+        assert_eq!(report.relinked, vec![ids[0]]);
+        assert_eq!(p.assets[0].path, "Audio/new-name.wav");
+        let mut r = Resolver::new(Some(&proj), &p);
+        assert!(matches!(
+            r.resolve(p.asset(ids[0]).unwrap()),
+            Resolution::Found {
+                matched: Match::Exact,
+                via: Via::StoredPath,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_moved_file_is_found_in_a_search_folder_whatever_the_case_of_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/Jingle.WAV"), b"jingle");
+        let (p, ids) = project_of(&proj, &[dir.path().join("Audio/Jingle.WAV")]);
+        fs::rename(
+            dir.path().join("Audio/Jingle.WAV"),
+            dir.path().join("Audio/jingle.wav"),
+        )
+        .ok();
+        fs::create_dir_all(dir.path().join("Library/deep/er")).unwrap();
+        fs::rename(
+            dir.path().join("Audio/jingle.wav"),
+            dir.path().join("Library/deep/er/JINGLE.wav"),
+        )
+        .unwrap();
+        let mut r = resolver_over(Some(&proj), &[&dir.path().join("Library")]);
+        match r.resolve(p.asset(ids[0]).unwrap()) {
+            Resolution::Found { path, matched, via } => {
+                assert_eq!((matched, via), (Match::Exact, Via::Search));
+                assert!(path.ends_with("JINGLE.wav"), "{path:?}");
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn a_same_named_file_with_other_content_is_not_taken_from_a_search_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/a.wav"), b"original audio");
+        let (p, ids) = project_of(&proj, &[dir.path().join("Audio/a.wav")]);
+        fs::remove_dir_all(dir.path().join("Audio")).unwrap();
+        // Same length (the cheap check) and a different length: both are refused.
+        write(&dir.path().join("Lib1/a.wav"), b"another audio!");
+        write(&dir.path().join("Lib2/a.wav"), b"short");
+        let mut r = resolver_over(
+            Some(&proj),
+            &[&dir.path().join("Lib1"), &dir.path().join("Lib2")],
+        );
+        match r.resolve(p.asset(ids[0]).unwrap()) {
+            Resolution::Missing { tried } => {
+                let names: Vec<_> = tried.iter().filter_map(|t| t.parent()?.file_name()).collect();
+                assert!(names.iter().any(|n| *n == "Lib1"), "{tried:?}");
+                assert!(names.iter().any(|n| *n == "Lib2"), "{tried:?}");
+            }
+            m => panic!("a different file was taken silently: {m:?}"),
+        }
+    }
+
+    #[test]
+    fn the_right_file_is_picked_among_several_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/a.wav"), b"the real one");
+        let (p, ids) = project_of(&proj, &[dir.path().join("Audio/a.wav")]);
+        fs::remove_dir_all(dir.path().join("Audio")).unwrap();
+        for n in ["A", "B", "C"] {
+            write(&dir.path().join("Lib").join(n).join("a.wav"), n.as_bytes());
+        }
+        write(&dir.path().join("Lib/D/a.wav"), b"the real one");
+        let mut r = resolver_over(Some(&proj), &[&dir.path().join("Lib")]);
+        match r.resolve(p.asset(ids[0]).unwrap()) {
+            Resolution::Found { path, matched, .. } => {
+                assert_eq!(matched, Match::Exact);
+                assert!(path.ends_with("D/a.wav") || path.ends_with("D\\a.wav"), "{path:?}");
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn an_asset_with_no_fingerprint_is_taken_unverified_from_a_search_folder() {
+        // What the code does: with nothing to compare, the first file of that name is
+        // used, and it says so (Unverified) so the interface can flag it.
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/a.wav"), b"x");
+        let (mut p, ids) = project_of(&proj, &[dir.path().join("Audio/a.wav")]);
+        p.assets[0].fingerprint = None;
+        fs::remove_dir_all(dir.path().join("Audio")).unwrap();
+        write(&dir.path().join("Lib/a.wav"), b"whatever");
+        let mut r = resolver_over(Some(&proj), &[&dir.path().join("Lib")]);
+        assert!(matches!(
+            r.resolve(p.asset(ids[0]).unwrap()),
+            Resolution::Found {
+                matched: Match::Unverified,
+                via: Via::Search,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_missing_search_folder_is_no_trouble() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/a.wav"), b"aaa");
+        let (mut p, ids) = project_of(&proj, &[dir.path().join("Audio/a.wav")]);
+        fs::remove_dir_all(dir.path().join("Audio")).unwrap();
+        p.asset_search_paths = vec![
+            "does/not/exist".into(),
+            to_portable(&dir.path().join("nor-this")),
+            // A file where a folder is expected.
+            "Show".into(),
+        ];
+        write(&proj.join("Show"), b"not a folder");
+        let mut r = Resolver::new(Some(&proj), &p);
+        match r.resolve(p.asset(ids[0]).unwrap()) {
+            Resolution::Missing { tried } => assert!(!tried.is_empty()),
+            m => panic!("{m:?}"),
+        }
+        // A relative search path with no session folder to be relative to is ignored.
+        let mut r = Resolver::from_search_paths(None, &["Audio".to_string()]);
+        assert!(matches!(
+            r.resolve(p.asset(ids[0]).unwrap()),
+            Resolution::Missing { .. }
+        ));
+    }
+
+    #[test]
+    fn the_search_goes_no_deeper_than_its_limit_and_skips_hidden_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        // One file at each depth, 0 (the root itself) to limit + 3.
+        let mut at = root.clone();
+        for d in 0..=SEARCH_MAX_DEPTH + 3 {
+            write(&at.join(format!("depth{d}.wav")), b"x");
+            at = at.join("d");
+        }
+        write(&root.join(".hidden/secret.wav"), b"x");
+        let mut map = HashMap::new();
+        let mut budget = SEARCH_MAX_ENTRIES;
+        walk(&root, 0, &mut budget, &mut map);
+        for d in 0..=SEARCH_MAX_DEPTH {
+            assert!(map.contains_key(&format!("depth{d}.wav")), "depth {d} not indexed");
+        }
+        for d in SEARCH_MAX_DEPTH + 1..=SEARCH_MAX_DEPTH + 3 {
+            assert!(!map.contains_key(&format!("depth{d}.wav")), "depth {d} was indexed");
+        }
+        assert!(!map.contains_key("secret.wav"), "a hidden folder was searched");
+    }
+
+    #[test]
+    fn the_walk_stops_when_its_entry_budget_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        for f in 0..20 {
+            for n in 0..10 {
+                write(&root.join(format!("f{f}/n{n}.wav")), b"x");
+            }
+        }
+        let mut map = HashMap::new();
+        let mut budget = 50;
+        let t = Instant::now();
+        walk(&root, 0, &mut budget, &mut map);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(budget, 0, "the budget was not used up on a larger tree");
+        let files: usize = map.values().map(Vec::len).sum();
+        assert!(files <= 50, "{files} files indexed on a budget of 50 entries");
+        assert!(files > 0);
+        // A second root shares the one budget: nothing more once it is spent.
+        let other = dir.path().join("Other");
+        write(&other.join("late.wav"), b"x");
+        walk(&other, 0, &mut budget, &mut map);
+        assert!(!map.contains_key("late.wav"));
+    }
+
+    #[test]
+    fn a_wide_and_deep_tree_is_searched_within_a_bound_and_the_file_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/needle.wav"), b"needle");
+        let (mut p, ids) = project_of(&proj, &[dir.path().join("Audio/needle.wav")]);
+        fs::remove_dir_all(dir.path().join("Audio")).unwrap();
+        let lib = dir.path().join("Lib");
+        // 300 folders of 5 files, and a chain far deeper than the limit.
+        for f in 0..300 {
+            for n in 0..5 {
+                write(&lib.join(format!("w{f}/s{n}.wav")), b"x");
+            }
+        }
+        let mut deep = lib.join("chain");
+        for _ in 0..40 {
+            deep = deep.join("d");
+        }
+        write(&deep.join("buried.wav"), b"x");
+        write(&lib.join("w7/needle.wav"), b"needle");
+        p.asset_search_paths = vec![to_portable(&lib)];
+        let t = Instant::now();
+        let mut r = Resolver::new(Some(&proj), &p);
+        let found = r.resolve(p.asset(ids[0]).unwrap());
+        let gone = r.resolve(&AssetRef {
+            path: "buried.wav".into(),
+            fingerprint: None,
+            absolute_hint: None,
+            ..p.assets[0].clone()
+        });
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the search took {:?}",
+            t.elapsed()
+        );
+        assert!(matches!(found, Resolution::Found { via: Via::Search, .. }), "{found:?}");
+        assert!(matches!(gone, Resolution::Missing { .. }), "beyond the depth limit");
+    }
+
+    #[test]
+    fn relinking_does_not_take_a_same_named_file_of_other_content_for_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        let old = dir.path().join("Audio");
+        write(&old.join("a.wav"), b"aaaa");
+        write(&old.join("b.wav"), b"bbbb");
+        write(&old.join("c.wav"), b"cccc");
+        let (mut p, ids) = project_of(
+            &proj,
+            &[old.join("a.wav"), old.join("b.wav"), old.join("c.wav")],
+        );
+        fs::remove_dir_all(&old).unwrap();
+        let new = dir.path().join("New");
+        write(&new.join("a.wav"), b"aaaa");
+        write(&new.join("b.wav"), b"NOT the same file");
+        // c.wav is simply not there.
+        let before_b = p.assets[1].clone();
+        let report = relink(&mut p, Some(&proj), ids[0], &new.join("a.wav")).unwrap();
+        assert_eq!(report.relinked, vec![ids[0]], "{report:?}");
+        assert_eq!(p.assets[1], before_b, "a file of other content was relinked");
+        assert!(p.assets[0].path.ends_with("New/a.wav"), "{}", p.assets[0].path);
+    }
+
+    #[test]
+    fn relinking_to_a_file_that_is_not_there_fails_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Show");
+        write(&dir.path().join("Audio/a.wav"), b"aaaa");
+        let (mut p, ids) = project_of(&proj, &[dir.path().join("Audio/a.wav")]);
+        let before = p.clone();
+        let r = relink(&mut p, Some(&proj), ids[0], &dir.path().join("nowhere/a.wav"));
+        assert!(r.is_err());
+        assert_eq!(p, before);
+        // An asset that is not in the project is no error and no change.
+        let r = relink(&mut p, Some(&proj), Uuid::new_v4(), &dir.path().join("Audio/a.wav"));
+        assert_eq!(r.unwrap(), RelinkReport::default());
+        assert_eq!(p, before);
+    }
 }

@@ -1,0 +1,5599 @@
+//! The main window's behaviour on top of [`Core`]: input from the window becomes
+//! [`Intent`]s, and every change shows through [`App::tick`], which also does the
+//! core's per-frame work (audio watch, opening, jobs, autosave).
+//!
+//! Nothing here blocks: a trigger is sent to the controller as soon as the press
+//! arrives, file dialogs and long jobs run on helper threads (the core's), and the
+//! interface only redraws what changed.
+
+mod audit_run;
+mod display;
+mod soak;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use bubble_control::{CartState as Cs, InputEvent, MouseButton};
+use bubble_core::app::{AfterCreate, AfterSave, Core};
+use bubble_core::dialogs::{AUDIO_EXTS, OPEN_EXTS, Purpose};
+use bubble_core::menu::{Cmd, MenuState};
+use bubble_core::prefs::Appearance;
+use bubble_core::view::{first_empty_cell, free_cell_after, step_cell};
+use bubble_core::{Intent, PendingAction, Snapshot};
+use bubble_project::{Cart, FadeSpec, StopScope};
+use slint::winit_030::winit::event::{ElementState, WindowEvent};
+use slint::winit_030::winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use uuid::Uuid;
+
+use crate::alerts::{Alert, Alerts};
+use crate::model::{self, Selection};
+use crate::{
+    BusyRow, LoadInfo, MainWindow, PageTab, PopupRow, StatusItem, TextCommand, Theme, Tile, TileLive, keys,
+    menu, window,
+};
+use crate::{cartsetup, colour, hotkeys, savepanel, settings};
+use crate::{playoutlog, speedbar};
+
+/// How often the window refreshes while carts play (the clock and progress bars).
+const PLAYING: Duration = Duration::from_millis(33);
+/// While audio loads or a job runs.
+const BUSY: Duration = Duration::from_millis(100);
+/// While files are dragged over the window (the highlight follows the pointer).
+const DRAGGING: Duration = Duration::from_millis(30);
+/// Otherwise: autosave, cloud checks and the status line keep going.
+const IDLE: Duration = Duration::from_secs(1);
+/// A session that loads quicker than this shows no dialog.
+const LOAD_SHOWN_AFTER: Duration = Duration::from_millis(250);
+/// A late update worth a line in the log.
+const STALL_LOGGED: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// Runs a tick on the UI thread when another thread wakes the window.
+    static WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// What an entry in the popup menu does.
+#[derive(Clone)]
+enum Popup {
+    Separator,
+    Assign(usize, u16, u16),
+    PasteCart(usize, u16, u16),
+    Control(usize, u16, u16, bubble_project::Control, Option<Uuid>),
+    Rename(usize),
+    CopyPage(usize),
+    PastePage(usize),
+    ClearPage(usize),
+    RemovePage(usize),
+    /// A page's grid (rows, columns), checked when it is the current size.
+    Grid(usize, u16, u16, bool),
+    /// Session Settings ▸ Pages.
+    PageSettings,
+    /// A quick edit pop-up's choice ("output", "fade" or "group", and its index).
+    Choice(&'static str, usize),
+}
+
+thread_local! {
+    /// When a context menu last closed (for the log of page moves).
+    static MENU_CLOSED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A context-menu entry: what it does, its text, and whether it is enabled.
+type PopupItem = (Popup, String, bool);
+
+/// The dialog on screen (one at a time, most urgent first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dialog {
+    Error,
+    ConfirmClose,
+    // Quitting with nothing to save: asked anyway, a show may be running.
+    ConfirmQuit,
+    Recover,
+    ConfirmDiscard,
+    ConfirmChange,
+    ImportChoice,
+    NewSession,
+    Relink,
+    DeletePage,
+    /// Clear Log… in the Playout Log.
+    ClearLog,
+    /// Windows: the new session's Audio files setting, asked after the Save dialog
+    /// (the Mac asks it inside the Save panel).
+    AudioFiles,
+    /// No session to reopen (a first launch, or the last one is gone): New Session,
+    /// Open or Quit. It comes back until there is a session.
+    Start,
+    /// Cart Setup's close button with edits not kept: Keep, Discard or Cancel.
+    SetupClose,
+    /// About Bubble: version and credits; OK or Acknowledgements.
+    About,
+    /// Output devices below full system volume, or muted: Set to Full, Leave It, or
+    /// Don't Check.
+    VolumeLow,
+}
+
+pub struct App {
+    core: Core,
+    ui: slint::Weak<MainWindow>,
+    edit_mode: bool,
+    selected: Option<Uuid>,
+    /// Keyboard cursor on an empty cell (arrow keys); a cart cell uses `selected`.
+    cursor_empty: Option<(usize, u16, u16)>,
+    /// The cart pressed with the mouse (released on pointer up).
+    pressed: Option<Uuid>,
+    /// The carts in the current page's cells, as shown.
+    ids: Vec<Option<Uuid>>,
+    page_shown: usize,
+    tiles: Rc<VecModel<Tile>>,
+    lives: Rc<VecModel<TileLive>>,
+    pages: Rc<VecModel<PageTab>>,
+    status: Rc<VecModel<StatusItem>>,
+    busy: Rc<VecModel<BusyRow>>,
+    menu_sig: u64,
+    menu_cmds: Vec<Cmd>,
+    shortcuts: menu::Shortcuts,
+    popup: Vec<Popup>,
+    /// Quick edit: the cart, its settings as last shown, and the snapshot's last.
+    quick_edit: Option<Uuid>,
+    qe_cart: Option<Cart>,
+    qe_seen: Option<Cart>,
+    qe_soft: bool,
+    qe_gen: i32,
+    /// The hotkey and MIDI text and Learn state quick edit shows (they live in the session's
+    /// bindings, not the cart, so they are followed on their own).
+    qe_keys: (String, String, bool),
+    renaming: Option<usize>,
+    dialog: Option<Dialog>,
+    /// The native alert on screen, and which prompt it asks.
+    alerts: Alerts,
+    alert_for: Option<Dialog>,
+    /// The system colour picker, for quick edit's or Cart Setup's other colour.
+    picker: colour::Picker,
+    picker_setup: bool,
+    /// Cart Setup is being opened from quick edit: quick edit closes on its first frame.
+    close_qe_after_setup: bool,
+    /// Counts Cart Setup windows opened, so a watchdog gives up only its own.
+    setup_seq: u64,
+    /// The Cart Setup window, and its close button asking about unkept edits.
+    setup: Option<cartsetup::Setup>,
+    setup_close_ask: bool,
+    /// After Cart Setup closes, the main window ignores presses until then: Windows turns
+    /// a tap into a mouse click as the finger lifts, which would land on what was under OK.
+    setup_guard: Option<Instant>,
+    /// What the keyboard is wanted for, for the hot key thread (see `hotkeys`).
+    key_gate: Arc<hotkeys::KeyGate>,
+    /// The Settings (this computer) and Session Settings windows, while open.
+    settings: Option<settings::Settings>,
+    session_settings: Option<settings::SessionSettings>,
+    /// Open Speed Bars, oldest first (at most `speedbar::MAX_OPEN`).
+    speed_bars: Vec<speedbar::SpeedBar>,
+    playout_log: Option<playoutlog::PlayoutLog>,
+    /// Where the Playout Log was and how big, when it was last closed: it opens there
+    /// again while Bubble runs (not kept after quitting).
+    /// Its size in dp, so it comes back the same on a screen of another scale.
+    log_place: Option<(slint::PhysicalPosition, slint::LogicalSize)>,
+    /// Its column widths as last set (Cart, Started, Duration, Source, Result), kept
+    /// the same way.
+    log_columns: Option<[f32; 5]>,
+    /// Clear Log… asked: the alert asks first.
+    clear_log: bool,
+    /// This app, for windows opened later to call back into.
+    me: std::rc::Weak<RefCell<App>>,
+    /// The system Save panel for a new session: open, its answer, and the Audio files
+    /// question still to ask (Windows).
+    save_open: bool,
+    save_tx: std::sync::mpsc::Sender<Option<savepanel::Choice>>,
+    save_rx: std::sync::mpsc::Receiver<Option<savepanel::Choice>>,
+    ask_audio: bool,
+    confirm_close: bool,
+    confirm_quit: bool,
+    /// About Bubble is up.
+    about: bool,
+    /// Windows' shutdown is held back until the question about unsaved work is answered.
+    shutdown_held: bool,
+    allow_close: bool,
+    relink: bool,
+    /// The Start box ("Start with a session") was answered: it stays away until what
+    /// was chosen has finished (a session opened) or come to nothing (a panel
+    /// cancelled). `start_idle` is when everything finished; 1 s later it may come back.
+    start_answered: bool,
+    start_idle: Option<Instant>,
+    /// Delete Page… asked for this page; the dialog confirms.
+    delete_page: Option<usize>,
+    place: bubble_core::view::PlaceTracker,
+    mods: ModifiersState,
+    /// A bound key reached a window instead of the hot key hook while it should have
+    /// been taken (logged once a run: a clue that the hook is missing keys).
+    hook_miss_logged: bool,
+    /// A bound key refused in a tool window because keys could not trigger then (logged
+    /// once a run: a clue that the gate stayed shut).
+    gate_shut_logged: bool,
+    /// Bound keys the main window refused this run, logged with the reason (at most
+    /// `REFUSALS_LOGGED`): a hot key that does nothing then says why.
+    refusals_logged: u32,
+    /// Files dragged over the window, and files dropped (handled together).
+    drag_hover: bool,
+    drops: Vec<PathBuf>,
+    last_title: String,
+    exited: bool,
+    first_tick: bool,
+    /// The core has started (audio, MIDI, the session): see `App::begin`.
+    started: bool,
+    /// When it started, and whether start-up is over (the session and its audio are
+    /// ready, or five seconds have passed): until then the wall shows a progress ring.
+    started_at: Option<Instant>,
+    startup_over: bool,
+    /// The system accent colour shown, and when it was last read (it is followed).
+    accent: Option<[[u8; 3]; 3]>,
+    accent_read: Option<Instant>,
+    /// The next refresh, chosen after each tick (input ticks too, so a cart that just
+    /// started gets the playing rate at once, not after the idle interval).
+    interval: Duration,
+    last_tick: Instant,
+    /// Until then, a stall is expected and not logged (a Cart Setup window being made).
+    stall_expected_until: Option<Instant>,
+    /// When the session now loading began to.
+    load_since: Option<Instant>,
+    /// Session ▸ Reload All Audio is under way: the loading dialog shows its progress
+    /// (as when a session opens), with the most files seen pending.
+    reloading: Option<(usize, Instant)>,
+    timer: std::rc::Weak<slint::Timer>,
+    /// The last input: the engine reports a cart as playing a moment after the press,
+    /// so the window refreshes at the playing rate for a while after any input.
+    last_input: Instant,
+    /// A refresh is due once the input waiting now is taken in (see `act_soon`).
+    refresh_due: bool,
+    /// When something last played. Play Next starts the next cart as the last one
+    /// ends, and the engine reports it playing a moment later: in between nothing
+    /// plays, so the playing rate is kept a little longer, or that tile would wait
+    /// for the idle refresh.
+    last_playing: Instant,
+}
+
+impl std::ops::Deref for App {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+}
+
+/// A problem message as an alert's bold headline and the detail under it: its first
+/// line, or what comes before the first ": " when it is all one line.
+fn headline(msg: &str) -> (String, String) {
+    let msg = msg.trim();
+    if let Some((head, rest)) = msg.split_once('\n') {
+        return (head.trim().to_string(), rest.trim().to_string());
+    }
+    match msg.split_once(": ") {
+        Some((head, rest)) if head.len() <= 80 => (format!("{head}."), rest.to_string()),
+        _ => (msg.to_string(), String::new()),
+    }
+}
+
+/// A label in this platform's style: Title Case on a Mac, sentence case on Windows.
+fn name(mac: &str, other: &str) -> String {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+    .to_string()
+}
+
+/// Opens the window and runs until it closes.
+pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
+    let t = Instant::now();
+    let ui = MainWindow::new()?;
+    log_info(&format!(
+        "start-up: window made in {:.2} s",
+        t.elapsed().as_secs_f32()
+    ));
+    ui.set_window_icon(window::icon());
+    // `BUBBLE_LOOK=windows` draws the Windows look on a Mac (a test aid, for snapshots).
+    let mac_look =
+        cfg!(target_os = "macos") && std::env::var("BUBBLE_LOOK").as_deref() != Ok("windows");
+    ui.global::<Theme>().set_mac(mac_look);
+    ui.global::<Theme>().set_ui_font(ui_font.into());
+    ui.global::<Theme>().set_mono_font(crate::fonts::mono().into());
+
+    // Other threads (jobs, dialogs, device scans, MIDI) wake the window this way.
+    let pending = Arc::new(AtomicBool::new(false));
+    let repaint: Arc<dyn Fn() + Send + Sync> = {
+        let pending = pending.clone();
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                let _ = slint::invoke_from_event_loop(|| {
+                    WAKE.with(|w| {
+                        if let Some(f) = w.borrow().as_ref() {
+                            f();
+                        }
+                    })
+                });
+            }
+        })
+    };
+    let mut core = Core::new(repaint);
+    // First run on a touch screen: the Medium page bar, sized for fingers.
+    if core.prefs.window.is_none() && core.prefs.bar_size == 0 && window::has_touch_screen() {
+        core.prefs.bar_size = 1;
+    }
+    window::restore_place(&ui, core.prefs.window);
+    ui.global::<Theme>()
+        .set_appearance(appearance_index(core.prefs.appearance));
+    ui.set_bar_height(bar_height(core.prefs.bar_size));
+    ui.set_bar_size(core.prefs.bar_size.min(2) as i32);
+    ui.set_plus_dashes(dashed_square(tab_height(core.prefs.bar_size)).into());
+    ui.set_bar_top(core.prefs.bar_top);
+
+    let app = Rc::new(RefCell::new(App::new(core, &ui)));
+    app.borrow_mut().me = Rc::downgrade(&app);
+    log_info(&format!("window ready ({renderer})"));
+    REPORTS_FRAMES.store(matches!(renderer, "femtovg" | "femtovg-wgpu"), Ordering::Relaxed);
+    let _ = i_slint_backend_winit::LOG_HOOK.set(log_info);
+    let _ = i_slint_backend_winit::femtovg_draw_profile::LOG_HOOK.set(log_info);
+    display::install(&app, &ui);
+
+    let timer = Rc::new(slint::Timer::default());
+    app.borrow_mut().timer = Rc::downgrade(&timer);
+    {
+        let a = app.clone();
+        let tick = move || {
+            pending.store(false, Ordering::Release);
+            with(&a, |app| app.tick());
+        };
+        let tick: Rc<dyn Fn()> = Rc::new(tick);
+        let t2 = tick.clone();
+        WAKE.with(|w| *w.borrow_mut() = Some(Box::new(move || t2())));
+        timer.start(slint::TimerMode::Repeated, IDLE, move || tick());
+    }
+    wire(&ui, &app);
+    hook_window_events(&ui, &app);
+    {
+        // Bubble ▸ Settings… (macOS). The menu's action runs inside AppKit's menu
+        // handling: open the window just after.
+        let a = Rc::downgrade(&app);
+        window::on_settings(move || {
+            let a = a.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(app) = a.upgrade() {
+                    act(&app, |a, i| a.command(Cmd::Settings, i));
+                }
+            });
+        });
+        let a = Rc::downgrade(&app);
+        window::on_about(move || {
+            let a = a.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(app) = a.upgrade() {
+                    act(&app, |a, i| a.command(Cmd::About, i));
+                }
+            });
+        });
+    }
+
+    ui.show()?;
+    // Test aid: how long the event loop takes to answer another thread.
+    if std::env::var_os("BUBBLE_PROBE").is_some() {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let sent = Instant::now();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let d = sent.elapsed();
+                    if d > Duration::from_millis(150) {
+                        log_info(&format!("probe: answered after {} ms", d.as_millis()));
+                    }
+                });
+            }
+        });
+    }
+    // Test aid: the interface thread stops for 3 s every 8 s (hot keys must not care).
+    if std::env::var_os("BUBBLE_PROBE_FREEZE").is_some() {
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::Repeated, Duration::from_secs(8), || {
+            log_info("probe: interface frozen for 3 s");
+            std::thread::sleep(Duration::from_secs(3));
+            log_info("probe: interface free");
+        });
+        std::mem::forget(t);
+    }
+    // The first tick runs at once (the window's place).
+    WAKE.with(|w| {
+        if let Some(f) = w.borrow().as_ref() {
+            f();
+        }
+    });
+    // Audio, MIDI, recovery and the session to open start once the window has drawn
+    // its first frame ("Starting…" in the busy popover meanwhile): opening devices
+    // can take seconds, and the window should not wait for it.
+    {
+        let a = app.clone();
+        let begin: Rc<dyn Fn()> = Rc::new(move || {
+            let a = a.clone();
+            slint::Timer::single_shot(Duration::from_millis(1), move || {
+                with(&a, |app| app.begin());
+            });
+        });
+        let once = Rc::new(Cell::new(false));
+        let b = begin.clone();
+        let o = once.clone();
+        let notified = ui.window().set_rendering_notifier(move |state, _| {
+            match state {
+                slint::RenderingState::BeforeRendering => {
+                    crate::stall::drawing(true);
+                    page_change_frame_starts();
+                }
+                slint::RenderingState::AfterRendering => {
+                    crate::stall::drawing(false);
+                    page_change_drawn();
+                    if !o.replace(true) {
+                        b();
+                    }
+                }
+                _ => {}
+            }
+        });
+        // A renderer may accept the notifier and never call it (Skia on Direct3D or Metal):
+        // don't wait for it for long. Only the first of these starts anything.
+        let wait = if notified.is_err() { 150 } else { 500 };
+        let a = app.clone();
+        slint::Timer::single_shot(Duration::from_millis(wait), move || {
+            with(&a, |app| app.begin());
+        });
+    }
+    let result = slint::run_event_loop();
+    if let Ok(mut a) = app.try_borrow_mut() {
+        a.on_exit();
+    }
+    WAKE.with(|w| *w.borrow_mut() = None);
+    result
+}
+
+trait RestartWith {
+    fn restart_with(&self, d: Duration);
+}
+
+impl RestartWith for slint::Timer {
+    fn restart_with(&self, d: Duration) {
+        if self.interval() != d {
+            self.set_interval(d);
+        }
+    }
+}
+
+/// Turns the main window back on when dropped, unless disarmed: a tool window that
+/// fails to open must never leave it disabled.
+struct EnableOnDrop {
+    ui: slint::Weak<MainWindow>,
+    armed: bool,
+}
+
+impl Drop for EnableOnDrop {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(ui) = self.ui.upgrade()
+        {
+            window::set_enabled(ui.window(), true);
+        }
+    }
+}
+
+/// Whether the renderer reports frames (the software one and Skia may not).
+static REPORTS_FRAMES: AtomicBool = AtomicBool::new(true);
+
+fn log_info(s: &str) {
+    bubble_core::log::info(s);
+}
+
+fn appearance_index(a: Appearance) -> i32 {
+    match a {
+        Appearance::System => 0,
+        Appearance::Light => 1,
+        Appearance::Dark => 2,
+    }
+}
+
+/// Saves a window as a 32-bit BMP (no image library needed).
+fn save_bmp(w: &slint::Window, path: &std::ffi::OsStr) {
+    match w.take_snapshot() {
+        Ok(buf) => {
+            let (wd, h) = (buf.width(), buf.height());
+            let size = 54 + wd * h * 4;
+            let mut bmp = Vec::with_capacity(size as usize);
+            bmp.extend(b"BM");
+            bmp.extend(size.to_le_bytes());
+            bmp.extend(0u32.to_le_bytes());
+            bmp.extend(54u32.to_le_bytes());
+            bmp.extend(40u32.to_le_bytes());
+            bmp.extend((wd as i32).to_le_bytes());
+            bmp.extend((-(h as i32)).to_le_bytes());
+            bmp.extend(1u16.to_le_bytes());
+            bmp.extend(32u16.to_le_bytes());
+            bmp.extend([0u8; 24]);
+            for p in buf.as_slice() {
+                bmp.extend([p.b, p.g, p.r, p.a]);
+            }
+            match std::fs::write(path, bmp) {
+                Ok(()) => log_info(&format!("snapshot saved ({wd} x {h})")),
+                Err(e) => log_info(&format!("snapshot not saved: {e}")),
+            }
+        }
+        Err(e) => log_info(&format!("snapshot failed: {e}")),
+    }
+}
+
+/// The page bar's tab height for a size (0 small, 1 medium, 2 large), from the table in
+/// docs/pagebar-spec.md; the bar is 12 px taller (6 px each side).
+fn tab_height(size: u8) -> f32 {
+    match size {
+        0 => 44.0,
+        1 => 56.0,
+        _ => 68.0,
+    }
+}
+
+fn bar_height(size: u8) -> f32 {
+    tab_height(size) + 12.0
+}
+
+/// The + button's 1 px dashed outline, as path commands for a square of `side` points
+/// with 8 px corners (Slint draws no dashed lines): about 3 px dashes, 3 px apart.
+fn dashed_square(side: f32) -> String {
+    let (r, a, b) = (8.0f32, 0.5f32, side - 0.5);
+    // The outline as many short steps, clockwise from the top-left corner's end.
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let arc = |pts: &mut Vec<(f32, f32)>, cx: f32, cy: f32, from: f32| {
+        for k in 0..=12 {
+            let t = (from + 90.0 * k as f32 / 12.0).to_radians();
+            pts.push((cx + (r - 0.5) * t.cos(), cy + (r - 0.5) * t.sin()));
+        }
+    };
+    pts.push((a + r - 0.5, a));
+    pts.push((b - r + 0.5, a));
+    arc(&mut pts, b - r + 0.5, a + r - 0.5, 270.0);
+    pts.push((b, b - r + 0.5));
+    arc(&mut pts, b - r + 0.5, b - r + 0.5, 0.0);
+    pts.push((a + r - 0.5, b));
+    arc(&mut pts, a + r - 0.5, b - r + 0.5, 90.0);
+    pts.push((a, a + r - 0.5));
+    arc(&mut pts, a + r - 0.5, a + r - 0.5, 180.0);
+    // Start from the middle of the top-left corner (the outline is closed: its first
+    // point is its last), so the pattern can be centred on the corners.
+    let mid = pts.len() - 7;
+    let pts: Vec<(f32, f32)> = pts[mid..].iter().chain(&pts[1..=mid]).copied().collect();
+    // About 3 px dashes, 3 px apart, stretched a little so that each quarter of the
+    // outline (corner middle to corner middle) holds a whole number of them, beginning
+    // with half a dash: every corner then has a dash centred on it, each corner is a
+    // mirror image of itself, all four look the same, and there is no seam (B-020).
+    let length: f32 = pts
+        .windows(2)
+        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
+        .sum();
+    let quarter = length / 4.0;
+    let period = quarter / (quarter / 6.0).round().max(1.0);
+    let (dash, gap) = (period / 2.0, period / 2.0);
+    let mut out = String::new();
+    let (mut along, mut on) = (dash / 2.0, true);
+    out += &format!("M{:.2} {:.2}", pts[0].0, pts[0].1);
+    for w in pts.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        let len = ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)).sqrt();
+        let mut done = 0.0f32;
+        while done < len {
+            let left = (if on { dash } else { gap }) - along;
+            let step = left.min(len - done);
+            done += step;
+            along += step;
+            let t = done / len.max(1e-6);
+            let (x, y) = (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t);
+            if on {
+                out += &format!("L{x:.2} {y:.2}");
+            }
+            if along >= (if on { dash } else { gap }) - 1e-4 {
+                along = 0.0;
+                on = !on;
+                if on {
+                    out += &format!("M{x:.2} {y:.2}");
+                }
+            }
+        }
+    }
+    // The last gap ends where the outline began, which opened an empty dash there.
+    if let Some(i) = out.rfind('M')
+        && !out[i..].contains('L')
+    {
+        out.truncate(i);
+    }
+    // The outline starts and ends in the middle of the top-left corner's dash: its two
+    // halves are joined into one stroke (the first half's steps after the last's).
+    if let Some(second) = out[1..].find('M').map(|i| i + 1) {
+        let first = out[..second].to_string();
+        if let Some(l) = first.find('L') {
+            out = format!("{}{}", &out[second..], &first[l..]);
+        }
+    }
+    out
+}
+
+/// Runs `f` with the app, then applies what it asked for and refreshes. If the app
+/// is busy (a callback from inside a callback), `f` runs right after instead.
+fn with<R: 'static>(app: &Rc<RefCell<App>>, f: impl FnOnce(&mut App) -> R + 'static) -> Option<R> {
+    match app.try_borrow_mut() {
+        Ok(mut a) => {
+            let _phase = crate::stall::enter(crate::stall::Phase::Work);
+            Some(f(&mut a))
+        }
+        Err(_) => {
+            let a = app.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                let _ = with(&a, f);
+            });
+            None
+        }
+    }
+}
+
+/// Input: act, then show the result at once.
+fn act(app: &Rc<RefCell<App>>, f: impl FnOnce(&mut App, &mut Vec<Intent>) + 'static) {
+    with(app, move |a| {
+        a.last_input = Instant::now();
+        let mut intents = Vec::new();
+        f(a, &mut intents);
+        a.apply_intents(intents);
+        a.tick();
+    });
+}
+
+/// Input that comes in bursts (a finger dragging on a touch screen sends many moves a
+/// frame): act at once, so nothing is lost or out of order, but refresh once after
+/// the waiting input is taken in. A refresh per move redrew Cart Setup's waveform
+/// image each time and fell far behind the finger on a large window.
+fn act_soon(app: &Rc<RefCell<App>>, f: impl FnOnce(&mut App, &mut Vec<Intent>) + 'static) {
+    let me = Rc::downgrade(app);
+    with(app, move |a| {
+        a.last_input = Instant::now();
+        let mut intents = Vec::new();
+        f(a, &mut intents);
+        a.apply_intents(intents);
+        if !a.refresh_due {
+            a.refresh_due = true;
+            // Timers run after the window events waiting now.
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(app) = me.upgrade() {
+                    with(&app, |a| {
+                        a.refresh_due = false;
+                        a.tick();
+                    });
+                }
+            });
+        }
+    });
+}
+
+macro_rules! on {
+    ($ui:expr, $app:expr, $method:ident, |$a:ident, $i:ident $(, $arg:ident)*| $body:block) => {{
+        let app = $app.clone();
+        $ui.$method(move |$($arg),*| {
+            act(&app, move |$a, $i| $body);
+        });
+    }};
+}
+
+/// Cart Setup's callbacks act on its `Setup` (taken out of the app while they run).
+///
+/// `on_setup!(keep_typing, ...)` is for the two callbacks that must not first end a
+/// half-typed In or Out time (see below), `on_setup!(soon, ...)` for input that comes
+/// in bursts (see `act_soon`); every other callback uses the plain form.
+macro_rules! on_setup {
+    (keep_typing, $win:expr, $me:expr, $method:ident, |$s:ident, $a:ident, $snap:ident, $i:ident $(, $arg:ident)*| $body:block) => {
+        on_setup!(@run false, act, $win, $me, $method, |$s, $a, $snap, $i $(, $arg)*| $body)
+    };
+    (soon, $win:expr, $me:expr, $method:ident, |$s:ident, $a:ident, $snap:ident, $i:ident $(, $arg:ident)*| $body:block) => {
+        on_setup!(@run true, act_soon, $win, $me, $method, |$s, $a, $snap, $i $(, $arg)*| $body)
+    };
+    ($win:expr, $me:expr, $method:ident, |$s:ident, $a:ident, $snap:ident, $i:ident $(, $arg:ident)*| $body:block) => {
+        on_setup!(@run true, act, $win, $me, $method, |$s, $a, $snap, $i $(, $arg)*| $body)
+    };
+    (@run $end:expr, $act:ident, $win:expr, $me:expr, $method:ident, |$s:ident, $a:ident, $snap:ident, $i:ident $(, $arg:ident)*| $body:block) => {{
+        let me = $me.clone();
+        $win.$method(move |$($arg),*| {
+            if let Some(app) = me.upgrade() {
+                $act(&app, move |$a, $i| {
+                    let $snap = $a.core.snapshot();
+                    if let Some(taken) = $a.setup.take() {
+                        #[allow(unused_mut)]
+                        let mut $s = taken;
+                        // A time half typed into In or Out is set before anything else
+                        // the user does. Not when the window changed size: the touch
+                        // keyboard coming up resizes it, and ending the typing then
+                        // took the field's focus and the keyboard went away. Nor for a
+                        // time being set itself: going from In straight to Out, Out
+                        // already has the focus when In's time arrives, and ending
+                        // "the typing" then ended Out's and took its focus.
+                        let typing = if $end {
+                            $s.win.invoke_end_typing()
+                        } else {
+                            slint::SharedString::new()
+                        };
+                        if let Some((which, text)) = typing.split_once('|') {
+                            $s.trim_typed(which, text, &$snap, $i);
+                        }
+                        $body
+                        if $a.setup.is_none() {
+                            $a.setup = Some($s);
+                        }
+                    }
+                });
+            }
+        });
+    }};
+}
+
+fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
+    for keep in [true, false] {
+        let me = me.clone();
+        let f = move || {
+            if let Some(app) = me.upgrade() {
+                act(&app, move |a, i| a.close_setup(keep, i));
+            }
+        };
+        if keep {
+            win.on_ok(f);
+        } else {
+            win.on_cancel(f);
+        }
+    }
+    // Straight to the window, at once: heard on the press, before the field takes the
+    // keyboard, so the touch keyboard comes up with its number layout.
+    let weak = win.as_weak();
+    win.on_numeric_keys(move |on| {
+        if let Some(w) = weak.upgrade() {
+            crate::window::numeric_keys(w.window(), on);
+        }
+    });
+    on_setup!(win, me, on_gain_changed, |s, a, snap, i, v| {
+        s.gain(v, &snap, i);
+    });
+    on_setup!(win, me, on_pan_changed, |s, a, _snap, _i, v| {
+        s.pan(v);
+    });
+    on_setup!(win, me, on_speed_changed, |s, a, snap, i, v| {
+        s.speed(v, &snap, i);
+    });
+    on_setup!(win, me, on_reset, |s, a, snap, i, what| {
+        s.reset(what.as_str(), &snap, i);
+    });
+    on_setup!(win, me, on_toggle, |s, a, snap, i, what| {
+        s.toggle(what.as_str(), &snap, i);
+    });
+    on_setup!(win, me, on_label_edited, |s, a, _snap, _i, t| {
+        s.draft.label = model::unpiped(&t);
+    });
+    on_setup!(win, me, on_notes_edited, |s, a, _snap, _i, t| {
+        s.draft.notes = t.to_string();
+    });
+    on_setup!(win, me, on_delay_edited, |s, a, _snap, _i, t| {
+        // Checked as it is typed: a reason shows beside the field at once, and OK
+        // waits until it is put right (nothing is quietly changed).
+        match cartsetup::parse_delay(&t) {
+            Ok(ms) => {
+                s.draft.play_delay_ms = ms;
+                s.delay_error = None;
+            }
+            Err(why) => s.delay_error = Some(why),
+        }
+        s.win.set_delay_error(s.delay_error.unwrap_or("").into());
+    });
+    on_setup!(win, me, on_colour, |s, a, _snap, _i, idx| {
+        if let Some(c) = model::SETUP_SWATCHES.get(idx as usize).copied() {
+            s.set_colour(Some(c));
+        }
+    });
+    on_setup!(win, me, on_pick_colour, |s, a, _snap, _i| {
+        let [r, g, b] = s.current_rgb();
+        a.picker_setup = true;
+        a.picker.open((r, g, b), s.win.window());
+    });
+    on_setup!(win, me, on_choice_menu, |s, a, snap, _i, field, x, y| {
+        let rows = s.choices(field.as_str(), &a.core, &snap);
+        s.win.set_popup_rows(ModelRc::new(VecModel::from(rows)));
+        s.win.set_popup_x(x);
+        s.win.set_popup_y(y);
+        let w = s.win.as_weak();
+        window::on_main(move || {
+            if let Some(win) = w.upgrade() {
+                window::run_menu(x, y, || win.invoke_open_popup());
+            }
+        });
+    });
+    on_setup!(win, me, on_popup_chosen, |s, a, _snap, _i, id| {
+        s.chosen(id);
+    });
+    on_setup!(win, me, on_nudge, |s, a, snap, i, which, d| {
+        s.nudge(which.as_str(), d as f64, &snap, i);
+    });
+    on_setup!(keep_typing, win, me, on_trim_typed, |s, a, snap, i, which, text| {
+        s.trim_typed(which.as_str(), text.as_str(), &snap, i);
+    });
+    on_setup!(win, me, on_action, |s, a, snap, i, what| {
+        if !s.action(what.as_str(), &snap, i) {
+            let id = s.id;
+            match what.as_str() {
+                "learn" => {
+                    if snap.learning.is_some_and(|l| l.cart == id) {
+                        i.push(Intent::CancelLearn);
+                    } else {
+                        i.push(Intent::LearnDefault(id));
+                    }
+                }
+                "clear-key" => i.push(Intent::ClearBindings(id, Some(true))),
+                "clear-midi" => i.push(Intent::ClearBindings(id, Some(false))),
+                "learn-outro" => {
+                    if snap.learning.is_some_and(|l| l.cart == id) {
+                        i.push(Intent::CancelLearn);
+                    } else {
+                        i.push(Intent::LearnOutro(id));
+                    }
+                }
+                "clear-outro" => i.push(Intent::ClearOutroTrigger(id)),
+                "replace" => {
+                    if let Some((page, row, col)) = snap.project.cart_position(id) {
+                        a.core.files.request(Purpose::Assign {
+                            page,
+                            row,
+                            col,
+                            many: false,
+                        });
+                    }
+                }
+                "locate" => {
+                    if let Some(asset) = s.draft.asset {
+                        a.core.files.request(Purpose::Relink(asset));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    // Ctrl+. / ⌘. is Cancel (or cancels Learn). Escape is not: it is an ordinary hot key.
+    let me4 = me.clone();
+    win.on_key(move |name, shift| {
+        let Some(app) = me4.upgrade() else { return };
+        act(&app, move |a, i| {
+            let snap = a.core.snapshot();
+            if name.as_str() == "cancel" {
+                if snap.learning.is_some() {
+                    i.push(Intent::CancelLearn);
+                } else {
+                    a.close_setup(false, i);
+                }
+            } else if name.as_str() == "return" {
+                a.close_setup(true, i);
+            } else if let Some(s) = &mut a.setup {
+                s.key(name.as_str(), shift, &snap, i);
+            }
+        });
+    });
+    on_setup!(win, me, on_wave_down, |s, a, snap, i, x, y, touch| {
+        s.wave_down(x, y, touch, &snap, i);
+    });
+    on_setup!(soon, win, me, on_wave_move, |s, a, snap, i, x, _y| {
+        s.wave_move(x, &snap, i);
+    });
+    on_setup!(win, me, on_wave_up, |s, a, snap, i, x, _y| {
+        s.wave_up(x, &snap, i);
+    });
+    on_setup!(win, me, on_wave_double, |s, a, snap, i, x| {
+        s.wave_double(x, &snap, i);
+    });
+    on_setup!(
+        win,
+        me,
+        on_wave_scroll,
+        |s, a, _snap, _i, dx, dy, zoom, shift| {
+            s.wave_scroll(dx, dy, zoom, shift);
+        }
+    );
+    on_setup!(keep_typing, win, me, on_wave_resized, |s, a, _snap, _i| {});
+
+    // The close button: edits not kept are asked about (OK and Cancel never ask).
+    let me2 = me.clone();
+    win.window().on_close_requested(move || {
+        let Some(app) = me2.upgrade() else {
+            return slint::CloseRequestResponse::HideWindow;
+        };
+        let Ok(mut a) = app.try_borrow_mut() else {
+            return slint::CloseRequestResponse::KeepWindowShown;
+        };
+        if a.setup.as_ref().is_some_and(|s| s.changed()) {
+            a.setup_close_ask = true;
+            a.tick();
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            let mut intents = Vec::new();
+            a.close_setup(false, &mut intents);
+            a.apply_intents(intents);
+            a.tick();
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+
+    // Pinch: a trackpad (macOS) and two fingers on a touch screen. While Learn
+    // waits, keys go to the controller as they do from the main window.
+    let me3 = me.clone();
+    let pinch_refresh = Rc::new(Cell::new(false));
+    win.window().on_winit_window_event(move |_w, ev| {
+        let Some(app) = me3.upgrade() else {
+            return EventResult::Propagate;
+        };
+        if let WindowEvent::Resized(_) = ev {
+            window::note_fill("Cart Setup", _w);
+        }
+        republish_typing(ev, &me3);
+        match ev {
+            WindowEvent::Focused(true) => {
+                window::restore_menu();
+                EventResult::Propagate
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let m = m.state();
+                with(&app, move |a| a.mods = m);
+                EventResult::Propagate
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let learning = with(&app, |a| a.lock().learning().is_some()).unwrap_or(false);
+                if !learning {
+                    // Hot keys still fire behind Cart Setup, but for the keys it uses
+                    // itself and what is typed in its fields.
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        let (pressed, repeat) =
+                            (event.state == ElementState::Pressed, event.repeat);
+                        act(&app, move |a, i| a.setup_hotkey(code, pressed, repeat, i));
+                    }
+                    return EventResult::Propagate;
+                }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    let (pressed, repeat) = (event.state == ElementState::Pressed, event.repeat);
+                    act(&app, move |a, i| a.key(code, pressed, repeat, i));
+                }
+                EventResult::PreventDefault
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                let d = *delta;
+                act(&app, move |a, _| {
+                    if let Some(s) = &mut a.setup {
+                        s.pinch(d);
+                    }
+                });
+                EventResult::PreventDefault
+            }
+            WindowEvent::Touch(t) => {
+                use slint::winit_030::winit::event::TouchPhase;
+                let down = matches!(t.phase, TouchPhase::Started | TouchPhase::Moved);
+                let (id, x, y) = (t.id, t.location.x, t.location.y);
+                let pinching = with(&app, move |a| {
+                    a.setup.as_mut().is_some_and(|s| s.touch(id, x, y, down))
+                })
+                .unwrap_or(false);
+                if pinching {
+                    // Two fingers send many moves a frame. A refresh for each one redrew
+                    // the waveform image each time, and on a large window that fell a
+                    // second or more behind the fingers. One refresh once the waiting
+                    // moves are taken in (the timer runs after them).
+                    if !pinch_refresh.replace(true) {
+                        let (me, pending) = (me3.clone(), pinch_refresh.clone());
+                        slint::Timer::single_shot(Duration::ZERO, move || {
+                            pending.set(false);
+                            if let Some(app) = me.upgrade() {
+                                act(&app, |_, _| {});
+                            }
+                        });
+                    }
+                    EventResult::PreventDefault
+                } else {
+                    EventResult::Propagate
+                }
+            }
+            _ => EventResult::Propagate,
+        }
+    });
+}
+
+/// The text command an Edit menu command becomes while a field has the keyboard ("" =
+/// a cart command, which does nothing then).
+fn edit_text(cmd: &Cmd) -> Option<&'static str> {
+    match cmd {
+        Cmd::Cut => Some("cut"),
+        Cmd::Copy => Some("copy"),
+        Cmd::Paste => Some("paste"),
+        Cmd::Undo => Some("undo"),
+        Cmd::Redo => Some("redo"),
+        Cmd::PasteAttributes(_) | Cmd::DuplicateCart | Cmd::ClearCart => Some(""),
+        _ => None,
+    }
+}
+
+/// A tool window's callbacks act on its state (`settings`, `session_settings`), taken
+/// out of the app while they run.
+macro_rules! on_tool {
+    ($win:expr, $me:expr, $field:ident, $method:ident, |$s:ident, $a:ident, $i:ident $(, $arg:ident)*| $body:block) => {{
+        let me = $me.clone();
+        $win.$method(move |$($arg),*| {
+            if let Some(app) = me.upgrade() {
+                act(&app, move |$a, $i| {
+                    if let Some(taken) = $a.$field.take() {
+                        #[allow(unused_mut)]
+                        let mut $s = taken;
+                        $body
+                        if $a.$field.is_none() {
+                            $a.$field = Some($s);
+                        }
+                    }
+                });
+            }
+        });
+    }};
+}
+
+/// What both settings windows do the same way: Ctrl+W or the close button closes them,
+/// and the main menu bar stays (a Mac has one; Slint would swap in an empty one).
+fn wire_tool_window(w: &slint::Window, me: &std::rc::Weak<RefCell<App>>, session: bool) {
+    let (window, typing): (&'static str, fn(&App) -> bool) = if session {
+        ("Session Settings", |a| {
+            a.session_settings
+                .as_ref()
+                .is_some_and(|s| s.win.global::<TextCommand>().get_typing())
+        })
+    } else {
+        ("Settings", |a| {
+            a.settings
+                .as_ref()
+                .is_some_and(|s| s.win.global::<TextCommand>().get_typing())
+        })
+    };
+    let me2 = me.clone();
+    w.on_close_requested(move || {
+        if let Some(app) = me2.upgrade() {
+            act(&app, move |a, _| a.close_tool(session));
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    let me3 = me.clone();
+    w.on_winit_window_event(move |_w, ev| {
+        if let WindowEvent::Resized(_) = ev {
+            window::note_fill(window, _w);
+        }
+        republish_typing(ev, &me3);
+        tool_keys(ev, &me3, window, typing, MenuKeys::None);
+        if let WindowEvent::Focused(true) = ev {
+            window::restore_menu();
+        }
+        EventResult::Propagate
+    });
+}
+
+/// Keys and modifiers in the Playout Log, a Speed Bar, Settings or Session Settings,
+/// for the hot keys (see `App::tool_key_event`). `typing` says whether a field in the
+/// window has the keyboard. Learn is not served here, as before: it waits for a key in
+/// the main window or Cart Setup.
+fn tool_keys(
+    ev: &WindowEvent,
+    me: &std::rc::Weak<RefCell<App>>,
+    window: &'static str,
+    typing: fn(&App) -> bool,
+    menu: MenuKeys,
+) {
+    let Some(app) = me.upgrade() else { return };
+    match ev {
+        WindowEvent::ModifiersChanged(m) => {
+            let m = m.state();
+            with(&app, move |a| a.mods = m);
+        }
+        WindowEvent::KeyboardInput { event, .. } => {
+            if let PhysicalKey::Code(code) = event.physical_key {
+                let (pressed, repeat) = (event.state == ElementState::Pressed, event.repeat);
+                // The menu's shortcuts (Ctrl+S, Ctrl+L …), as in the main window: Bubble
+                // runs them itself on Windows, and only the main window used to, so a
+                // Speed Bar in front passed none on. Never while typing, nor a key the
+                // window keeps for itself (the Playout Log's Ctrl+C).
+                // The hot keys below never take a menu shortcut, so both can be asked.
+                if pressed
+                    && !repeat
+                    && !cfg!(target_os = "macos")
+                    && let MenuKeys::Run(keeps) = menu
+                {
+                    with(&app, move |a| {
+                        if !typing(a)
+                            && !keeps(code, a.mods)
+                            && let Some(cmd) = a.shortcuts.find(code, a.mods)
+                        {
+                            a.last_input = Instant::now();
+                            let mut intents = Vec::new();
+                            a.command(cmd, &mut intents);
+                            a.apply_intents(intents);
+                            a.tick();
+                        }
+                    });
+                }
+                // A full update only when a key goes on (not for every letter typed).
+                with(&app, move |a| {
+                    let typing = typing(a);
+                    if let Some(ev) = a.tool_key_event(window, code, pressed, repeat, typing) {
+                        a.last_input = Instant::now();
+                        a.apply_intents(vec![Intent::Input(ev)]);
+                        a.tick();
+                    }
+                });
+            }
+        }
+        WindowEvent::Focused(false) => {
+            // As for the main window: a release cannot be seen once Bubble is in the
+            // background, so a hold-to-play cart started from here would never stop.
+            act(&app, |a, i| {
+                i.push(Intent::ReleaseHolds);
+                a.mods = ModifiersState::empty();
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Whether a tool window runs the menu's shortcuts (see `tool_keys`), and the keys it
+/// keeps for itself.
+#[derive(Clone, Copy)]
+enum MenuKeys {
+    /// Settings windows: they have their own (Ctrl+W closes them).
+    None,
+    Run(fn(KeyCode, ModifiersState) -> bool),
+}
+
+/// After a click, touch or key in a tool window, tells the hot key thread again whether
+/// it is typing: a field may just have taken or lost the keyboard, and the next update
+/// may be a second away (letters typed into a field must not play carts, and a hot key
+/// after leaving one must not be kept from them). Asked a moment later, once Slint has
+/// moved the focus and the fields have said so.
+fn republish_typing(ev: &WindowEvent, me: &std::rc::Weak<RefCell<App>>) {
+    if !matches!(
+        ev,
+        WindowEvent::MouseInput { .. } | WindowEvent::Touch(_) | WindowEvent::KeyboardInput { .. }
+    ) {
+        return;
+    }
+    let me = me.clone();
+    slint::Timer::single_shot(Duration::from_millis(30), move || {
+        if let Some(app) = me.upgrade() {
+            with(&app, |a| a.publish_tools());
+        }
+    });
+}
+
+/// The Playout Log's callbacks.
+fn wire_playout_log(win: &crate::PlayoutLogWindow, me: &std::rc::Weak<RefCell<App>>) {
+    let close = {
+        let me = me.clone();
+        move || {
+            if let Some(app) = me.upgrade() {
+                act(&app, |a, _| a.close_playout_log());
+            }
+        }
+    };
+    let close2 = close.clone();
+    win.window().on_close_requested(move || {
+        close2();
+        slint::CloseRequestResponse::HideWindow
+    });
+    let me_keys = me.clone();
+    win.window().on_winit_window_event(move |_w, ev| {
+        if let WindowEvent::Resized(_) = ev {
+            window::note_fill("Playout Log", _w);
+        }
+        // Ctrl+C copies the chosen rows (the window's own).
+        tool_keys(
+            ev,
+            &me_keys,
+            "Playout Log",
+            |_| false,
+            MenuKeys::Run(|k, m| k == KeyCode::KeyC && keys::command(m)),
+        );
+        if let WindowEvent::Focused(true) = ev {
+            window::restore_menu();
+        }
+        EventResult::Propagate
+    });
+    let me2 = me.clone();
+    win.on_row_pressed(move |i, shift, toggle| {
+        if let Some(app) = me2.upgrade() {
+            act(&app, move |a, _| {
+                let snap = a.core.snapshot();
+                if let Some(l) = &mut a.playout_log {
+                    l.row_pressed(i.max(0) as usize, shift, toggle, &a.core, &snap);
+                }
+            });
+        }
+    });
+    let me2 = me.clone();
+    win.on_action(move |what| {
+        let Some(app) = me2.upgrade() else { return };
+        act(&app, move |a, _| {
+            let snap = a.core.snapshot();
+            let Some(l) = &mut a.playout_log else { return };
+            match what.as_str() {
+                "all" | "problems" => l.set_filter(what.as_str() == "problems", &a.core, &snap),
+                "copy" => l.copy(),
+                "clear" => a.clear_log = true,
+                "export" => {
+                    let csv = l.csv();
+                    let name = format!(
+                        "Playout Log {}.csv",
+                        jiff::Zoned::now().strftime("%Y-%m-%d %H-%M")
+                    );
+                    // Beside new sessions (Settings ▸ General ▸ Default save location).
+                    let location = a.core.session_root();
+                    savepanel::show(
+                        savepanel::Request {
+                            title: if cfg!(target_os = "macos") {
+                                "Export Playout Log".into()
+                            } else {
+                                "Export playout log".into()
+                            },
+                            button: "Export".into(),
+                            name,
+                            location,
+                            ask_audio: false,
+                        },
+                        l.win.window(),
+                        Box::new(move |c| {
+                            if let Some(c) = c
+                                && let Err(e) = std::fs::write(&c.path, csv)
+                            {
+                                bubble_core::log::info(&format!(
+                                    "could not export the playout log: {e}"
+                                ));
+                            }
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        });
+    });
+}
+
+/// A Speed Bar's callbacks act on its `SpeedBar` (found by its cart).
+fn wire_speed_bar(win: &crate::SpeedBarWindow, me: &std::rc::Weak<RefCell<App>>, id: Uuid) {
+    fn with(
+        me: &std::rc::Weak<RefCell<App>>,
+        id: Uuid,
+        f: impl FnOnce(&mut speedbar::SpeedBar, &Snapshot, &mut Vec<Intent>) + 'static,
+    ) {
+        if let Some(app) = me.upgrade() {
+            act(&app, move |a, i| {
+                let snap = a.core.snapshot();
+                if let Some(b) = a.speed_bars.iter_mut().find(|b| b.id == id) {
+                    f(b, &snap, i);
+                }
+            });
+        }
+    }
+    let close = {
+        let me = me.clone();
+        move || {
+            if let Some(app) = me.upgrade() {
+                act(&app, move |a, _| {
+                    if let Some(i) = a.speed_bars.iter().position(|b| b.id == id) {
+                        let b = a.speed_bars.remove(i);
+                        let _ = b.win.hide();
+                    }
+                });
+            }
+        }
+    };
+    let close2 = close.clone();
+    win.window().on_close_requested(move || {
+        close2();
+        slint::CloseRequestResponse::HideWindow
+    });
+    let me_keys = me.clone();
+    win.window().on_winit_window_event(move |_w, ev| {
+        if let WindowEvent::Resized(_) = ev {
+            window::note_fill("Speed Bar", _w);
+        }
+        tool_keys(ev, &me_keys, "Speed Bar", |_| false, MenuKeys::Run(|_, _| false));
+        if let WindowEvent::Focused(true) = ev {
+            window::restore_menu();
+        }
+        EventResult::Propagate
+    });
+    let me2 = me.clone();
+    win.on_speed_changed(move |v| with(&me2, id, move |b, snap, i| b.speed(v, snap, i)));
+    let me2 = me.clone();
+    win.on_action(move |what| {
+        with(&me2, id, move |b, snap, i| b.action(what.as_str(), snap, i));
+    });
+    let me2 = me.clone();
+    win.on_time_chosen(move |t| with(&me2, id, move |b, snap, i| b.time_chosen(t, snap, i)));
+}
+
+fn wire_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell<App>>) {
+    wire_tool_window(win.window(), me, false);
+    // Ctrl+W / ⌘W closes it (Escape does not).
+    let me2 = me.clone();
+    win.on_key(move |_| {
+        if let Some(app) = me2.upgrade() {
+            act(&app, |a, _| {
+                if let Some(s) = &a.settings {
+                    let _ = s.win.hide();
+                }
+                a.close_tool(false);
+            });
+        }
+    });
+    on_tool!(
+        win,
+        me,
+        settings,
+        on_choice_menu,
+        |s, a, _i, field, row, x, y| {
+            s.choices(field.as_str(), row.max(0) as usize, &a.core);
+            s.win.set_popup_x(x);
+            s.win.set_popup_y(y);
+            settings::open_menu(&s.win, x, y, |w| w.invoke_open_popup());
+        }
+    );
+    on_tool!(win, me, settings, on_popup_chosen, |s, a, i, id| {
+        if let Some(cmd) = s.chosen(id, &a.core) {
+            a.command(cmd, i);
+        }
+    });
+    on_tool!(win, me, settings, on_level_changed, |s, a, _i, v| {
+        s.level(v, &mut a.core);
+    });
+    on_tool!(win, me, settings, on_level_reset, |s, a, _i| {
+        s.level(bubble_project::DEFAULT_MASTER_GAIN_DB, &mut a.core);
+        s.win.set_level(bubble_project::DEFAULT_MASTER_GAIN_DB);
+    });
+    on_tool!(win, me, settings, on_toggle, |s, a, i, what, row| {
+        match s.toggle(what.as_str(), row.max(0) as usize, &a.core) {
+            Some(cmd) => a.command(cmd, i),
+            None if what.as_str() == "all-ports" => {
+                settings::Settings::ports_one_by_one(&mut a.core)
+            }
+            None => {}
+        }
+    });
+    on_tool!(win, me, settings, on_alias_edited, |s, a, _i, row, t| {
+        s.alias(row.max(0) as usize, t.as_str(), &mut a.core);
+    });
+    on_tool!(win, me, settings, on_action, |s, a, i, what, row| {
+        if what.as_str() == "choose-folder" {
+            a.core.files.request(Purpose::ChooseFolder);
+        } else if let Some(cmd) = s.action(what.as_str(), row.max(0) as usize, &mut a.core) {
+            a.command(cmd, i);
+        }
+    });
+}
+
+fn wire_session_settings(win: &crate::SessionSettingsWindow, me: &std::rc::Weak<RefCell<App>>) {
+    wire_tool_window(win.window(), me, true);
+    let me2 = me.clone();
+    win.on_key(move |_| {
+        if let Some(app) = me2.upgrade() {
+            act(&app, |a, _| {
+                if let Some(s) = &a.session_settings {
+                    let _ = s.win.hide();
+                }
+                a.close_tool(true);
+            });
+        }
+    });
+    on_tool!(
+        win,
+        me,
+        session_settings,
+        on_choice_menu,
+        |s, a, _i, field, row, x, y| {
+            let snap = a.core.snapshot();
+            s.choices(field.as_str(), row.max(0) as usize, &snap);
+            s.win.set_popup_x(x);
+            s.win.set_popup_y(y);
+            settings::open_menu(&s.win, x, y, |w| w.invoke_open_popup());
+        }
+    );
+    on_tool!(win, me, session_settings, on_popup_chosen, |s, a, i, id| {
+        let snap = a.core.snapshot();
+        s.chosen(id, &snap, i);
+    });
+    on_tool!(
+        win,
+        me,
+        session_settings,
+        on_edited,
+        |s, a, i, field, row, text| {
+            let snap = a.core.snapshot();
+            s.edited(field.as_str(), row.max(0) as usize, text.as_str(), &snap, i);
+        }
+    );
+    on_tool!(win, me, session_settings, on_slider, |s, a, i, field, v| {
+        let snap = a.core.snapshot();
+        s.slider(field.as_str(), v, &snap, i);
+    });
+    on_tool!(win, me, session_settings, on_reset, |s, a, i, field| {
+        let snap = a.core.snapshot();
+        s.reset(field.as_str(), &snap, i);
+    });
+    on_tool!(win, me, session_settings, on_chose, |s, a, i, field, v| {
+        let snap = a.core.snapshot();
+        s.chose(field.as_str(), v, &snap, i);
+    });
+    on_tool!(
+        win,
+        me,
+        session_settings,
+        on_action,
+        |s, a, i, what, row| {
+            let snap = a.core.snapshot();
+            if what.as_str() == "delete-page" {
+                // Asks first, as the tab's Delete Page… does.
+                if snap.project.pages.len() > 1 {
+                    a.delete_page = Some(row.max(0) as usize);
+                }
+            } else {
+                s.action(what.as_str(), row.max(0) as usize, &snap, i);
+            }
+        }
+    );
+}
+
+fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
+    on!(ui, app, on_menu_activated, |a, i, id| {
+        if let Some(cmd) = usize::try_from(id)
+            .ok()
+            .and_then(|id| a.menu_cmds.get(id).cloned())
+        {
+            a.command(cmd, i);
+        }
+        // A checkable item flips its own mark; rebuild so the marks follow the state.
+        a.menu_sig = 0;
+    });
+    on!(
+        ui,
+        app,
+        on_cell_down,
+        |a, i, idx, right, touch, shift, alt, ctrl| {
+            a.cell_down(idx, right, touch, shift, alt, ctrl, i);
+        }
+    );
+    on!(ui, app, on_cell_up, |a, i, _idx, _touch| {
+        if let Some(c) = a.pressed.take() {
+            i.push(Intent::PointerUp(c));
+        }
+    });
+    on!(ui, app, on_cell_tap, |a, i, idx| {
+        a.cell_tap(idx, i);
+    });
+    on!(ui, app, on_cell_hold, |a, _i, idx| {
+        a.cell_secondary(idx);
+    });
+    on!(ui, app, on_cell_double, |a, _i, idx| {
+        if a.edit_mode
+            && let Some((p, r, c)) = a.cell_pos(idx)
+            && a.cart_at(idx).is_none()
+        {
+            a.files.request(Purpose::Assign {
+                page: p,
+                row: r,
+                col: c,
+                many: true,
+            });
+        }
+    });
+    on!(ui, app, on_cell_drop, |a, i, from, to, copy| {
+        a.cell_drop(from, to, copy, i);
+    });
+    on!(ui, app, on_cancel_job, |a, _i| {
+        if a.core.session_loading() {
+            a.core.cancel_load();
+        } else {
+            a.core.cancel_job();
+        }
+    });
+    on!(ui, app, on_toggle_mode, |a, _i| {
+        a.edit_mode = !a.edit_mode;
+        // EDIT seemed slower to a mouse than to a finger on the Surface: measure it.
+        if let Some((at, by)) = LAST_PRESS.get() {
+            log_info(&format!(
+                "EDIT {} by {by}, {} ms after the press",
+                if a.edit_mode { "on" } else { "off" },
+                at.elapsed().as_millis()
+            ));
+        }
+    });
+    on!(ui, app, on_select_page, |a, i, p| {
+        i.push(Intent::SetPage(p as usize));
+        // The second click of a double-click (rename) selects the same page again.
+        if a.renaming.is_some_and(|r| r != p as usize) {
+            a.renaming = None;
+            a.not_typing();
+        }
+    });
+    on!(ui, app, on_start_rename, |a, _i, p| {
+        // Show mode locks the page names and order too.
+        if a.edit_mode {
+            a.start_rename(p as usize);
+        }
+    });
+    on!(ui, app, on_renamed, |a, i, p, text| {
+        if a.renaming == Some(p as usize) {
+            let name = text.trim().to_string();
+            if !name.is_empty() {
+                i.push(Intent::RenamePage(p as usize, name));
+            }
+            a.renaming = None;
+            a.not_typing();
+        }
+    });
+    on!(ui, app, on_page_menu, |a, _i, p, x, y| {
+        a.page_menu(p as usize, x, y);
+    });
+    on!(ui, app, on_move_page, |a, i, from, to| {
+        // For the report of a tab moving by itself after its menu.
+        let since = MENU_CLOSED
+            .get()
+            .map_or("no menu yet".to_string(), |t| format!("{} ms after a menu closed", t.elapsed().as_millis()));
+        log_info(&format!("page moved by dragging: {from} to {to}, {since}"));
+        if from != to && a.edit_mode {
+            i.push(Intent::MovePage(from as usize, to as usize));
+        }
+    });
+    on!(ui, app, on_add_page, |_a, i| {
+        i.push(Intent::AddPage);
+    });
+    on!(ui, app, on_stop_page, |a, i| {
+        let p = a.page_shown;
+        i.push(Intent::StopPage(p));
+    });
+    on!(ui, app, on_stop_all, |_a, i| {
+        i.push(Intent::StopAll(false));
+    });
+    on!(ui, app, on_status_clicked, |a, _i| {
+        a.relink = true;
+    });
+    on!(ui, app, on_popup_chosen, |a, i, idx| {
+        a.popup_chosen(idx as usize, i);
+    });
+    // Quick edit.
+    on!(ui, app, on_qe_close, |a, _i| {
+        a.close_quick_edit();
+    });
+    on!(ui, app, on_qe_label, |a, i, text| {
+        a.qe_edit(i, move |c| c.label = text.to_string());
+    });
+    on!(ui, app, on_qe_colour, |a, i, idx| {
+        if let Some(sw) = model::SWATCHES.get(idx as usize).copied() {
+            a.qe_edit(i, move |c| {
+                c.color = (sw != model::DEFAULT_CART_COLOR).then(|| model::hex(sw))
+            });
+            a.qe_refresh();
+        }
+    });
+    on!(ui, app, on_qe_gain, |a, i, v| {
+        // 0 dB is easy to hit.
+        let db = if v.abs() < 0.25 {
+            0.0
+        } else {
+            (v * 10.0).round() / 10.0
+        };
+        a.qe_edit(i, move |c| c.gain_db = db);
+    });
+    on!(ui, app, on_qe_choice_menu, |a, _i, field, x, y| {
+        a.choice_menu(field.as_str(), x, y);
+    });
+    on!(ui, app, on_qe_flag, |a, i, field, on| {
+        let field = field.to_string();
+        a.qe_edit(i, move |c| match field.as_str() {
+            "loop" => c.looping = on,
+            "next" => c.play_next = on.then(|| "next_cell".to_string()),
+            "stop-all" => c.on_play.stop = if on { StopScope::All } else { StopScope::None },
+            _ => {}
+        });
+        a.qe_refresh();
+    });
+    on!(ui, app, on_qe_action, |a, i, action| {
+        a.qe_action(action.as_str(), i);
+    });
+    on!(ui, app, on_blocked_click, |a, _i| {
+        if let Some(s) = &a.setup {
+            window::focus(s.win.window());
+        }
+    });
+    // Closing with unsaved changes asks first.
+    let a = app.clone();
+    ui.window().on_close_requested(move || {
+        let keep = with(&a, |app| {
+            // Edits still on their way in (a slow folder being checked) count as unsaved.
+            let dirty = app.lock().is_dirty() || app.core.has_unapplied_work();
+            if dirty && !app.allow_close {
+                log_info("close requested: asking about unsaved changes");
+                app.confirm_close = true;
+                app.tick();
+                true
+            } else if !app.allow_close {
+                // Nothing to save, but quitting is still asked: a show may be on.
+                log_info("close requested: asking whether to quit");
+                app.confirm_quit = true;
+                app.tick();
+                true
+            } else {
+                app.on_exit();
+                false
+            }
+        });
+        if keep.unwrap_or(true) {
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+}
+
+/// "1.2 of 3.4 GB" or "3 of 12 files".
+fn progress_text(c: &bubble_core::app::JobControl) -> Option<String> {
+    let (done, total) = c.progress();
+    if total == 0 {
+        return None;
+    }
+    Some(if c.in_bytes {
+        const GB: f64 = 1e9;
+        const MB: f64 = 1e6;
+        // A package is gone through twice (checked, then copied out), so the count runs to
+        // twice its size: shown as the package's own size.
+        let (done, total) = (done as f64 / 2.0, total as f64 / 2.0);
+        if total < GB {
+            format!("{:.0} of {:.0} MB", done / MB, total / MB)
+        } else {
+            format!("{:.1} of {:.1} GB", done / GB, total / GB)
+        }
+    } else {
+        format!("{done} of {total} files")
+    })
+}
+
+/// Where the time goes when the page changes, for the log (backlog B-018).
+struct PageTiming {
+    /// The input that asked for the page (or, with none just before, the start of show).
+    input: Instant,
+    /// `App::show` began, and its work on the cart wall's model: building the tiles for
+    /// the page, then handing them to the window.
+    began: Instant,
+    build: Duration,
+    sync: Duration,
+    /// `App::show` ended: everything Bubble's own code does is over.
+    rust_done: Instant,
+    /// The renderer started the next frame of the main window.
+    before: Option<Instant>,
+    tiles: usize,
+    labelled: usize,
+    long: usize,
+}
+
+thread_local! {
+    static PAGE_TIMING: RefCell<Option<PageTiming>> = const { RefCell::new(None) };
+}
+
+/// A page change has been handed to the window; its next frame is timed.
+fn page_change_shown(t: PageTiming) {
+    PAGE_TIMING.with(|p| *p.borrow_mut() = Some(t));
+}
+
+/// The main window's next frame starts: Slint has had its turn on the properties, and
+/// drawing (lazy property and text layout work included) follows.
+fn page_change_frame_starts() {
+    PAGE_TIMING.with(|p| {
+        if let Some(t) = p.borrow_mut().as_mut()
+            && t.before.is_none()
+        {
+            t.before = Some(Instant::now());
+        }
+    });
+}
+
+/// The main window's frame is drawn (commands issued; the buffer swap, which may wait
+/// for the screen, is not in it). Logged when a page change took over two frames, or
+/// always during the graphics audit.
+fn page_change_drawn() {
+    let Some(t) = PAGE_TIMING.with(|p| p.borrow_mut().take()) else {
+        return;
+    };
+    let now = Instant::now();
+    let total = now - t.input;
+    // No frame followed (nothing on screen changed): a later frame is not this change's.
+    let Some(before) = t.before else { return };
+    if total > Duration::from_secs(1) {
+        return;
+    }
+    // (Not during the soak, which changes pages all night.)
+    if total > Duration::from_millis(33) || (crate::audit::folder().is_some() && !crate::audit::soak()) {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        log_info(&format!(
+            "page change: rust {:.1} ms (core {:.1}, tiles built {:.1}, handed over {:.1}, \
+             rest {:.1}), until frame {:.1} ms, drawing {:.1} ms, until drawn {:.1} ms \
+             [{} tiles, {} labelled, {} long labels]",
+            ms(t.rust_done - t.input),
+            ms(t.began - t.input),
+            ms(t.build),
+            ms(t.sync),
+            ms((t.rust_done - t.began).saturating_sub(t.build + t.sync)),
+            ms(before - t.rust_done),
+            ms(now - before),
+            ms(total),
+            t.tiles,
+            t.labelled,
+            t.long,
+        ));
+    }
+}
+
+thread_local! {
+    /// When the main window last saw a press, and from what (for the EDIT timing log).
+    static LAST_PRESS: Cell<Option<(Instant, &'static str)>> = const { Cell::new(None) };
+}
+
+/// A press anywhere but the page name being typed ends the rename, keeping the name.
+fn end_rename_outside(ui: &MainWindow, x: f32, y: f32) {
+    if ui.get_renaming() < 0 {
+        return;
+    }
+    let (rx, ry) = (ui.get_rename_x(), ui.get_rename_y());
+    let inside = x >= rx && x < rx + ui.get_rename_w() && y >= ry && y < ry + ui.get_rename_h();
+    if !inside {
+        ui.set_end_rename(ui.get_end_rename().wrapping_add(1));
+    }
+}
+
+/// Window events Slint does not report: physical keys (hot keys), modifiers, focus,
+/// the window's place, OS file drops, theme and scale changes.
+fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
+    let app = app.clone();
+    // One full repaint after a minimise/restore (see `App::full_redraw`).
+    let restored = Rc::new(Cell::new(false));
+    let ui_for_press = ui.as_weak();
+    ui.window().on_winit_window_event(move |_w, ev| {
+        match ev {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                LAST_PRESS.set(Some((Instant::now(), "mouse")));
+                if let Some(ui) = ui_for_press.upgrade() {
+                    window::sync_pointer(&ui);
+                    if let Some((x, y)) = window::pointer_in_window(&ui) {
+                        end_rename_outside(&ui, x, y);
+                    }
+                }
+            }
+            WindowEvent::Touch(t)
+                if t.phase == slint::winit_030::winit::event::TouchPhase::Started =>
+            {
+                LAST_PRESS.set(Some((Instant::now(), "touch")));
+                if let Some(ui) = ui_for_press.upgrade() {
+                    let s = ui.window().scale_factor() as f64;
+                    end_rename_outside(&ui, (t.location.x / s) as f32, (t.location.y / s) as f32);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                // While Learn waits, the key is the trigger: it must not also type into
+                // the field that has the keyboard (quick edit's Label).
+                let learning = app
+                    .try_borrow()
+                    .is_ok_and(|a| a.lock().learning().is_some());
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    let (pressed, repeat) = (event.state == ElementState::Pressed, event.repeat);
+                    act(&app, move |a, i| a.key(code, pressed, repeat, i));
+                }
+                if learning {
+                    return EventResult::PreventDefault;
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let m = m.state();
+                with(&app, move |a| a.mods = m);
+            }
+            WindowEvent::Focused(false) => {
+                // Key releases cannot be seen while Bubble is in the background, so a
+                // held hold-to-play cart would never stop: release them now.
+                act(&app, |a, i| {
+                    i.push(Intent::ReleaseHolds);
+                    a.mods = ModifiersState::empty();
+                });
+            }
+            WindowEvent::Focused(true) | WindowEvent::Occluded(false) => {
+                with(&app, |a| a.full_redraw());
+            }
+            WindowEvent::Moved(_) => {
+                with(&app, |a| a.track_place());
+            }
+            WindowEvent::Resized(size) => {
+                // Minimised windows report a zero size on Windows.
+                if size.width == 0 || size.height == 0 {
+                    restored.set(true);
+                } else if restored.replace(false) {
+                    with(&app, |a| a.full_redraw());
+                }
+                with(&app, |a| a.track_place());
+            }
+            WindowEvent::HoveredFile(_) => {
+                act(&app, |a, _| a.drag_hover = true);
+            }
+            WindowEvent::HoveredFileCancelled => {
+                act(&app, |a, _| a.drag_hover = false);
+            }
+            WindowEvent::DroppedFile(p) => {
+                // One event per file; take them all together once they have arrived.
+                let p = p.clone();
+                with(&app, move |a| a.drops.push(p));
+                let a2 = app.clone();
+                slint::Timer::single_shot(Duration::from_millis(10), move || {
+                    act(&a2, |a, i| a.finish_drop(i));
+                });
+            }
+            WindowEvent::ThemeChanged(t) => {
+                let dark = *t == slint::winit_030::winit::window::Theme::Dark;
+                with(&app, move |a| {
+                    if let Some(ui) = a.ui.upgrade() {
+                        ui.global::<Theme>().set_system_dark(dark);
+                    }
+                });
+            }
+            WindowEvent::Destroyed => {
+                // The system is quitting Bubble (e.g. ⌘Q from the app menu): keep
+                // unsaved work for recovery.
+                with(&app, |a| a.on_exit());
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+impl App {
+    fn new(core: Core, ui: &MainWindow) -> Self {
+        let tiles = Rc::new(VecModel::default());
+        let pages = Rc::new(VecModel::default());
+        let status = Rc::new(VecModel::default());
+        let busy = Rc::new(VecModel::default());
+        ui.set_busy(ModelRc::from(busy.clone()));
+        ui.set_tiles(ModelRc::from(tiles.clone()));
+        let lives = Rc::new(VecModel::default());
+        ui.set_lives(ModelRc::from(lives.clone()));
+        ui.set_pages(ModelRc::from(pages.clone()));
+        ui.set_status(ModelRc::from(status.clone()));
+        let (save_tx, save_rx) = std::sync::mpsc::channel();
+        App {
+            core,
+            ui: ui.as_weak(),
+            edit_mode: true,
+            selected: None,
+            cursor_empty: None,
+            pressed: None,
+            ids: Vec::new(),
+            page_shown: 0,
+            tiles,
+            lives,
+            pages,
+            status,
+            busy,
+            menu_sig: 0,
+            menu_cmds: Vec::new(),
+            shortcuts: menu::Shortcuts::new(&Default::default()),
+            popup: Vec::new(),
+            quick_edit: None,
+            qe_cart: None,
+            qe_seen: None,
+            qe_soft: false,
+            qe_gen: 0,
+            qe_keys: Default::default(),
+            renaming: None,
+            dialog: None,
+            alerts: Alerts::new(),
+            alert_for: None,
+            picker: colour::Picker::new(),
+            picker_setup: false,
+            close_qe_after_setup: false,
+            setup_seq: 0,
+            setup: None,
+            setup_close_ask: false,
+            setup_guard: None,
+            key_gate: Arc::default(),
+            settings: None,
+            session_settings: None,
+            speed_bars: Vec::new(),
+            playout_log: None,
+            log_place: None,
+            log_columns: None,
+            clear_log: false,
+            me: std::rc::Weak::new(),
+            save_open: false,
+            save_tx,
+            save_rx,
+            ask_audio: false,
+            confirm_close: false,
+            confirm_quit: false,
+            about: false,
+            shutdown_held: false,
+            allow_close: false,
+            relink: false,
+            start_answered: false,
+            start_idle: None,
+            delete_page: None,
+            place: Default::default(),
+            mods: ModifiersState::empty(),
+            hook_miss_logged: false,
+            gate_shut_logged: false,
+            refusals_logged: 0,
+            drag_hover: false,
+            drops: Vec::new(),
+            last_title: String::new(),
+            exited: false,
+            first_tick: true,
+            started: false,
+            started_at: None,
+            startup_over: false,
+            accent: None,
+            accent_read: None,
+            interval: IDLE,
+            last_tick: Instant::now(),
+            stall_expected_until: None,
+            load_since: None,
+            reloading: None,
+            timer: std::rc::Weak::new(),
+            last_input: Instant::now(),
+            refresh_due: false,
+            last_playing: Instant::now(),
+        }
+    }
+
+    fn apply_intents(&mut self, intents: Vec<Intent>) {
+        if !intents.is_empty() {
+            self.core.apply(intents);
+            self.take_selection();
+        }
+    }
+
+    /// Applies a selection the core asked for (a cart just created, pasted or
+    /// assigned; none after opening a session).
+    fn take_selection(&mut self) {
+        if let Some(s) = self.core.select.take() {
+            self.selected = s;
+            self.cursor_empty = None;
+        }
+    }
+
+    /// The system accent colour, read every two seconds and passed to the windows.
+    fn follow_accent(&mut self, ui: &MainWindow) {
+        if self
+            .accent_read
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.accent_read = Some(Instant::now());
+        let a = window::system_accent();
+        if a == self.accent {
+            return;
+        }
+        self.accent = a;
+        if let Some([base, light, deep]) = a {
+            let c = |v: [u8; 3]| slint::Color::from_rgb_u8(v[0], v[1], v[2]);
+            let t = ui.global::<Theme>();
+            t.set_accent_base(c(base));
+            t.set_accent_light(c(light));
+            t.set_accent_deep(c(deep));
+        }
+    }
+
+    /// Starts audio, MIDI, recovery and the session, once (after the first frame).
+    fn begin(&mut self) {
+        if self.started {
+            return;
+        }
+        let t = Instant::now();
+        if let Some(ui) = self.ui.upgrade() {
+            window::finish_restore(&ui);
+            window::link_session_files(!self.core.prefs.no_file_link);
+            window::on_session_end(
+                &ui,
+                self.core.saver_for_session_end(),
+                self.core.holder_for_session_end(),
+            );
+            window::keep_menus_out_of_the_way(&ui);
+            window::keep_updating_while_moved(ui.window(), false);
+            crate::stall::start();
+            self.key_gate.window.store(
+                window::hwnd(ui.window()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            hotkeys::start(
+                self.key_gate.clone(),
+                self.core.ctrl.clone(),
+                self.core.repaint.clone(),
+            );
+            window::round_corners(ui.window());
+            window::set_icon(ui.window());
+        }
+        log_info("first frame drawn; starting audio, MIDI and the session");
+        self.core.start();
+        self.started = true;
+        self.started_at = Some(Instant::now());
+        log_info(&format!(
+            "start-up: core started in {:.2} s",
+            t.elapsed().as_secs_f32()
+        ));
+        self.tick();
+    }
+
+    /// One refresh: the core's per-frame work, then everything shown.
+    fn tick(&mut self) {
+        let _phase = crate::stall::enter(crate::stall::Phase::Update);
+        let Some(ui) = self.ui.upgrade() else { return };
+        if self.exited {
+            return;
+        }
+        self.core.crash_test();
+        // A session coming in replaces the carts these were showing.
+        if self.core.session_loading() {
+            if self.quick_edit.is_some() {
+                self.close_quick_edit();
+            }
+            if self.setup.is_some() {
+                let mut none = Vec::new();
+                self.close_setup(false, &mut none);
+                self.core.apply(none);
+            }
+        }
+        // Windows wants to shut down with unsaved work: it has been held back, so ask.
+        if self.core.session_end_held() {
+            window::bring_to_front(&ui);
+            if self.lock().is_dirty() || self.core.has_unapplied_work() {
+                self.confirm_close = true;
+            } else {
+                self.confirm_quit = true;
+            }
+            self.shutdown_held = true;
+        }
+        if self.shutdown_held && !self.confirm_close && !self.confirm_quit {
+            self.shutdown_held = false;
+            window::release_shutdown(&ui);
+        }
+        // A trigger from the keyboard or the screen waits for the same thread.
+        let gap = self.last_tick.elapsed();
+        // Expected stalls are still logged, but tagged, so a real stall in those windows
+        // is not hidden: a session coming in (the loading dialog is up and nothing can
+        // be pressed), or Cart Setup being made (its opening is logged with its own
+        // times). An untagged line is a press that would have waited.
+        let why = if crate::stall::pc_paused_within(gap + Duration::from_secs(1)) {
+            " (the PC was paused)"
+        } else if self.core.session_loading() {
+            " (session loading)"
+        } else if self.stall_expected_until.is_some_and(|t| Instant::now() < t) {
+            " (Cart Setup opening)"
+        } else {
+            ""
+        };
+        if self.started && gap > self.interval + STALL_LOGGED {
+            log_info(&format!(
+                "interface stalled{why}: {} ms since the last update, {} ms expected",
+                gap.as_millis(),
+                self.interval.as_millis()
+            ));
+        }
+        self.last_tick = Instant::now();
+        if self.first_tick {
+            self.first_tick = false;
+            log_info("first frame shown");
+            window::keep_on_screen(&ui);
+            if let Some(dark) = window::system_dark(&ui) {
+                ui.global::<Theme>().set_system_dark(dark);
+            }
+            window::set_title_bar_theme(&ui, self.prefs.appearance);
+        }
+        self.follow_accent(&ui);
+        if cfg!(target_os = "macos")
+            && let Some(dark) = window::system_dark(&ui)
+            && ui.global::<Theme>().get_system_dark() != dark
+        {
+            ui.global::<Theme>().set_system_dark(dark);
+        }
+        let audio_wake = self.core.watch_audio();
+        self.core.poll_midi();
+        self.core.poll_devices();
+        self.core.poll_open();
+        // Files looked at on a helper thread (a slow folder): applied when back.
+        self.core.poll_prepared();
+        self.take_selection();
+        self.core.check_cloud();
+        let mut snap = self.core.snapshot();
+        self.core.note_loaded(&snap);
+
+        let mut intents = Vec::new();
+        if let Some(p) = self.core.open_at_start.take() {
+            self.core.open_any(p, &snap, &mut intents);
+        }
+        // Later launches hand over here: come to the front, and open their file.
+        let requests: Vec<_> = self.core.requests.try_iter().collect();
+        for r in requests {
+            window::bring_to_front(&ui);
+            log_info(&format!("another launch asked to show Bubble ({r:?})"));
+            if let Some(p) = r {
+                self.core.open_any(p, &snap, &mut intents);
+            }
+        }
+        // Before poll_job, so audio a finished job adds is in the project by now.
+        self.core.wav_check_when_idle();
+        self.core.poll_job(&mut intents);
+        self.core.collect_when_idle();
+        self.core.file_results(&snap, &mut intents);
+        if let Some(i) = self.alerts.poll()
+            && let Some(d) = self.alert_for.take()
+        {
+            self.alert_answer(d, i, &mut intents);
+        }
+        // The system colour picker: the quick edit cart, or Cart Setup's draft, follows it.
+        let picked = self.picker.poll();
+        // The colour dialog took the mouse while it was open, and the press that opened
+        // it was never let go in the window: Slint kept the swatch holding the mouse, so
+        // every later click anywhere went to the swatch and opened the dialog again
+        // (Cart Setup could not be left). The pointer leaving cancels that press.
+        if picked.is_some_and(|p| p.closed) {
+            if let Some(s) = &self.setup {
+                s.win
+                    .window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
+            if let Some(ui) = self.ui.upgrade() {
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
+        }
+        if let Some(p) = picked
+            && let Some((r, g, b)) = p.rgb
+        {
+            let rgb = [r, g, b];
+            if self.picker_setup {
+                if let Some(s) = &mut self.setup {
+                    s.set_colour(Some(rgb));
+                }
+            } else if self.quick_edit.is_some() {
+                self.qe_edit(&mut intents, |c| {
+                    c.color = (rgb != model::DEFAULT_CART_COLOR).then(|| model::hex(rgb))
+                });
+                self.qe_refresh();
+            }
+        }
+        // A handle dragged into Cart Setup's edge scrolls the waveform.
+        if let Some(s) = &mut self.setup {
+            s.auto_scroll(&snap, &mut intents);
+        }
+        if let Ok(choice) = self.save_rx.try_recv() {
+            self.save_open = false;
+            self.save_chosen(choice, &mut intents);
+        }
+        if !intents.is_empty() {
+            self.apply_intents(intents);
+            snap = self.core.snapshot();
+        }
+        if let Some(s) = &mut self.settings {
+            s.poll_save(&mut self.core);
+        }
+        // File panels hang on Cart Setup while it is open (it stays in front), or on
+        // Settings when it asked (Choose… for the new-session folder).
+        let parent = if let Some(s) = &self.setup {
+            s.win.window().window_handle()
+        } else if let Some(s) = self
+            .settings
+            .as_ref()
+            .filter(|s| window::is_key(s.win.window()))
+        {
+            s.win.window().window_handle()
+        } else {
+            ui.window().window_handle()
+        };
+        self.core.files.launch(&parent);
+        self.core.autosave();
+        if std::mem::take(&mut self.core.quit_after_save) {
+            self.quit_after_apply();
+        }
+        if self.place.due() {
+            self.core.save_prefs();
+        }
+
+        self.show(&ui, &snap);
+        self.publish_key_gate(&ui, &snap);
+
+        let playing = snap
+            .runtime
+            .values()
+            .any(|r| matches!(r.state, Cs::Playing | Cs::Stopping));
+        if playing {
+            self.last_playing = Instant::now();
+        }
+        self.interval = if self.drag_hover || self.setup.as_ref().is_some_and(|s| s.is_dragging()) {
+            DRAGGING
+        } else if self.last_playing.elapsed() < Duration::from_secs(2)
+            || self.last_input.elapsed() < Duration::from_millis(600)
+            // Cart Setup's meter falls, and its view follows scrolling, for a while after.
+            || (self.setup.is_some() && self.last_input.elapsed() < Duration::from_secs(2))
+        {
+            PLAYING
+        } else if snap.pending > 0
+            || self.core.job.is_some()
+            || self.core.is_preparing()
+            || self.core.opening.is_some()
+            || self.picker.is_open()
+        {
+            BUSY
+        } else if self.core.midi.active_recently(150) {
+            // Clears the MIDI activity light.
+            Duration::from_millis(200)
+        } else if self.place.pending() {
+            Duration::from_millis(500)
+        } else {
+            IDLE
+        };
+        if let Some(d) = audio_wake {
+            self.interval = self.interval.min(d);
+        }
+        if let Some(t) = self.timer.upgrade() {
+            t.restart_with(self.interval);
+        }
+        crate::stall::ticked(self.interval);
+    }
+
+    /// Tells the hot key thread what the keyboard is wanted for now.
+    fn publish_key_gate(&self, ui: &MainWindow, snap: &Snapshot) {
+        let g = &self.key_gate;
+        let typing = ui.global::<TextCommand>().get_typing();
+        let learning = self.lock().learning().is_some();
+        let live = self.started
+            && !self.core.session_loading()
+            && !typing
+            && !learning
+            && self.quick_edit.is_none()
+            && self.renaming.is_none()
+            && self.dialog.is_none()
+            && !self.confirm_close
+            && !self.confirm_quit
+            && self.setup.is_none();
+        g.live.store(live, Ordering::Relaxed);
+        // The other windows: as above, but typing is asked of each window itself, and
+        // quick edit (the main window's) does not count; see `KeyGate::tools_live`.
+        g.tools_live.store(self.tools_live(learning), Ordering::Relaxed);
+        self.publish_tools();
+        g.edit_mode.store(self.edit_mode, Ordering::Relaxed);
+        g.set_bound(
+            snap.project
+                .bindings
+                .iter()
+                .filter_map(|b| match &b.source {
+                    bubble_project::BindingSource::Key { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .collect(),
+        );
+        let plain = self.shortcuts.plain();
+        if let Ok(mut s) = g.shortcuts.lock()
+            && *s != plain
+        {
+            *s = plain;
+        }
+    }
+
+    /// The clipboard's cart for one paste. A cut cart's triggers go with its first
+    /// paste only; later pastes are copies, so a hot key never ends up on two carts.
+    fn paste_clip(&mut self) -> Option<bubble_control::CartClip> {
+        let clip = self.clipboard.clone()?;
+        if let Some(c) = &mut self.clipboard {
+            c.bindings.clear();
+        }
+        Some(clip)
+    }
+
+    /// Keys may trigger with a tool window in front: see `KeyGate::tools_live`.
+    fn tools_live(&self, learning: bool) -> bool {
+        self.started
+            && !self.core.session_loading()
+            && !learning
+            && self.renaming.is_none()
+            && self.dialog.is_none()
+            && !self.setup_close_ask
+            && !self.confirm_close
+            && !self.confirm_quit
+    }
+
+    /// Logs a bound key the main window kept from the hot keys, and why (see
+    /// `refusals_logged`).
+    fn note_refused(&mut self, code: KeyCode, repeat: bool, why: &str) {
+        const REFUSALS_LOGGED: u32 = 20;
+        if repeat || self.refusals_logged >= REFUSALS_LOGGED {
+            return;
+        }
+        if let Some(name) = keys::code_name(code)
+            && self.key_bound(&name)
+        {
+            self.refusals_logged += 1;
+            log_info(&format!("hot keys: {name} refused in the main window: {why}"));
+        }
+    }
+
+    /// Whether `name` is bound to a key trigger in the session (the hook's own list).
+    fn key_bound(&self, name: &str) -> bool {
+        self.key_gate.bound.load().is_some_and(|b| b.iter().any(|k| k == name))
+    }
+
+    /// A key that reached the Playout Log, a Speed Bar, Settings or Session Settings,
+    /// for the hot keys, as Cart Setup's `setup_hotkey` does: the event to send on, if
+    /// any. On Windows the hook takes a bound key first and the window never sees it
+    /// (press, repeats or release), so nothing plays twice; this is for macOS, and for a
+    /// key the hook left to the window. Without it such a key did nothing at all in these
+    /// windows. Typing in a field and shortcuts with Ctrl/⌘, Alt or the Windows key stay
+    /// with the window; releases always go on, so a hold-to-play cart never sticks.
+    fn tool_key_event(
+        &mut self,
+        window: &str,
+        code: KeyCode,
+        pressed: bool,
+        repeat: bool,
+        typing: bool,
+    ) -> Option<InputEvent> {
+        let name = keys::code_name(code)?;
+        if pressed {
+            let learning = self.lock().learning().is_some();
+            let shift = self.mods.shift_key();
+            if typing
+                || keys::command(self.mods)
+                || self.mods.alt_key()
+                || self.mods.super_key()
+                || self.shortcuts.plain().contains(&(shift, code))
+            {
+                return None;
+            }
+            if !self.tools_live(learning) {
+                if cfg!(windows) && !repeat && !self.gate_shut_logged && self.key_bound(&name) {
+                    self.gate_shut_logged = true;
+                    log_info(&format!(
+                        "hot keys: {name} refused in the {window} window: keys cannot \
+                         trigger now (started {}, loading {}, learning {learning}, \
+                         renaming {}, dialog {}, closing Cart Setup {}, closing {}, \
+                         quitting {})",
+                        self.started,
+                        self.core.session_loading(),
+                        self.renaming.is_some(),
+                        self.dialog.is_some(),
+                        self.setup_close_ask,
+                        self.confirm_close,
+                        self.confirm_quit
+                    ));
+                }
+                return None;
+            }
+            // With the hook alive, a bound key rarely gets here on Windows: only when the
+            // window's typing state reached the hook a moment late.
+            if cfg!(windows) && !repeat && self.key_bound(&name) {
+                hotkeys::WINDOW_PRESSES.fetch_add(1, Ordering::Relaxed);
+            }
+            if cfg!(windows) && !repeat && !self.hook_miss_logged && self.key_bound(&name) {
+                self.hook_miss_logged = true;
+                log_info(&format!(
+                    "hot keys: {name} reached the {window} window instead of the keyboard \
+                     hook (played from the window; the hook may be missing keys, or the \
+                     window had just stopped typing)"
+                ));
+            }
+        }
+        Some(InputEvent::Key {
+            code: name,
+            modifiers: keys::modifier_names(self.mods),
+            pressed,
+            repeat,
+        })
+    }
+
+    /// Tells the hot key thread which tool windows are open and which are typing.
+    /// Kept in a fixed order, so a slot changes only when a window opens or closes.
+    fn publish_tools(&self) {
+        let flag = |typing: bool| if typing { hotkeys::TYPING } else { 0 };
+        let mut list = Vec::new();
+        if let Some(s) = &self.setup {
+            let typing = s.win.invoke_typing();
+            list.push((window::hwnd(s.win.window()), hotkeys::CART_SETUP | flag(typing)));
+        }
+        if let Some(s) = &self.settings {
+            let typing = s.win.global::<TextCommand>().get_typing();
+            list.push((window::hwnd(s.win.window()), flag(typing)));
+        }
+        if let Some(s) = &self.session_settings {
+            let typing = s.win.global::<TextCommand>().get_typing();
+            list.push((window::hwnd(s.win.window()), flag(typing)));
+        }
+        if let Some(l) = &self.playout_log {
+            list.push((window::hwnd(l.win.window()), 0));
+        }
+        for b in &self.speed_bars {
+            list.push((window::hwnd(b.win.window()), 0));
+        }
+        self.key_gate.set_tools(&list);
+    }
+
+    /// Everything the window shows, from a snapshot. Models are only touched where
+    /// something changed, so Slint redraws only that.
+    fn show(&mut self, ui: &MainWindow, snap: &Snapshot) {
+        let began = Instant::now();
+        let mut page_changed = false;
+        // A selection that no longer exists (cart cleared, session changed) goes.
+        if self
+            .selected
+            .is_some_and(|id| snap.project.cart(id).is_none())
+        {
+            self.selected = None;
+        }
+        if self.page_shown != snap.page {
+            page_changed = true;
+            self.page_shown = snap.page;
+            self.cursor_empty = None;
+            if self.renaming.take().is_some() {
+                self.not_typing();
+            }
+        }
+        let title = self.core.window_title(snap);
+        if title != self.last_title {
+            ui.set_window_title(title.as_str().into());
+            self.last_title = title;
+        }
+
+        // One busy popover for everything Bubble is doing (opening, copying,
+        // importing, converting, loading audio); the tiles only get quiet cues.
+        let rows = self.busy_rows(snap);
+        let copying = self.core.job.as_ref().and_then(|j| j.cell);
+
+        // Cart wall.
+        let built = Instant::now();
+        let view = model::page_view(
+            &self.core,
+            snap,
+            &Selection {
+                cart: self.selected,
+                empty: self.cursor_empty,
+                copying,
+            },
+        );
+        let built_done = Instant::now();
+        // For the page change timing: how many labels the new page has, and how many
+        // are long (those may be measured at several sizes by tile.slint).
+        let label_counts = page_changed.then(|| {
+            let labelled = view.tiles.iter().filter(|t| !t.label.is_empty()).count();
+            let long = view
+                .tiles
+                .iter()
+                .filter(|t| t.label.chars().count() >= 20 || t.label.contains('\n'))
+                .count();
+            (view.tiles.len(), labelled, long)
+        });
+        ui.set_rows(view.rows as i32);
+        ui.set_cols(view.cols as i32);
+        self.ids = view.ids;
+        sync(&self.tiles, view.tiles);
+        sync(&self.lives, view.lives);
+        let synced = Instant::now();
+        let style = model::label_style(&snap.project.settings.display);
+        if ui.get_label_style() != style {
+            ui.set_label_style(style);
+        }
+        ui.set_edit_mode(self.edit_mode);
+        // No session yet (a first launch): the mark with New Session and Open.
+        let drop = if self.drag_hover {
+            window::pointer_in_window(ui).map_or(-1, |(x, y)| ui.invoke_cell_at(x, y))
+        } else {
+            -1
+        };
+        ui.set_drop_index(drop);
+
+        // Bottom bar.
+        sync(&self.pages, model::page_tabs(snap));
+        ui.set_current_page(snap.page as i32);
+        ui.set_renaming(self.renaming.map_or(-1, |i| i as i32));
+        ui.set_bar_height(bar_height(self.prefs.bar_size));
+        if ui.get_bar_size() != self.prefs.bar_size.min(2) as i32 {
+            ui.set_bar_size(self.prefs.bar_size.min(2) as i32);
+            ui.set_plus_dashes(dashed_square(tab_height(self.prefs.bar_size)).into());
+        }
+        ui.set_bar_top(self.prefs.bar_top);
+        ui.set_tile_progress(i32::from(self.prefs.tile_progress.min(2)));
+        let scale = ui.window().scale_factor();
+        if ui.get_scale() != scale {
+            ui.set_scale(scale);
+        }
+        sync(&self.status, model::status(&self.core, snap, None));
+        ui.set_status_clickable(!snap.missing.is_empty());
+        sync(&self.busy, rows);
+
+        self.show_menus(ui, snap);
+        window::patch_app_menu();
+        self.show_quick_edit(ui, snap);
+        self.show_dialog(ui, snap);
+        self.show_setup(ui, snap);
+        // Cart Setup needs OK or Cancel before anything else in the main window. Again
+        // each time: a closed message box turns its owner back on.
+        self.setup_guard = self.setup_guard.filter(|t| Instant::now() < *t);
+        let blocked = self.setup.is_some() || self.setup_guard.is_some();
+        if ui.get_blocked() != blocked {
+            ui.set_blocked(blocked);
+        }
+        if self.setup.is_some() && !self.alerts.is_open() {
+            window::set_enabled(ui.window(), false);
+        }
+        let edited = self.setup.as_ref().map(|s| s.id).or(self.quick_edit);
+        let ring = edited
+            .and_then(|id| self.ids.iter().position(|c| *c == Some(id)))
+            .map_or(-1, |i| i as i32);
+        if ui.get_ring_cell() != ring {
+            ui.set_ring_cell(ring);
+        }
+        if let Some(s) = &mut self.settings {
+            settings::share_theme!(ui, s.win);
+            s.show(&self.core);
+        }
+        if let Some(s) = &mut self.session_settings {
+            settings::share_theme!(ui, s.win);
+            s.set_outputs(self.core.prefs.effective_outputs());
+            s.show(snap);
+        }
+        if let Some(l) = &mut self.playout_log {
+            settings::share_theme!(ui, l.win);
+            l.show(&self.core, snap);
+        }
+        // A Speed Bar whose cart has gone closes.
+        self.speed_bars.retain_mut(|b| {
+            settings::share_theme!(ui, b.win);
+            let keep = b.show(snap);
+            if !keep {
+                let _ = b.win.hide();
+            }
+            keep
+        });
+        if let Some((tiles, labelled, long)) = label_counts {
+            page_change_shown(PageTiming {
+                input: if self.last_input <= began && began - self.last_input < Duration::from_millis(250) {
+                    self.last_input
+                } else {
+                    began
+                },
+                began,
+                build: built_done - built,
+                sync: synced - built_done,
+                rust_done: Instant::now(),
+                before: None,
+                tiles,
+                labelled,
+                long,
+            });
+        }
+    }
+
+    /// What the busy popover lists: the running job or the session being opened, then
+    /// audio still loading (with a count).
+    /// A test aid: with `BUBBLE_SNAPSHOT=file.bmp`, once start-up is over a window is
+    /// saved as a picture there and Bubble quits (a check of the layout without a
+    /// screen). `BUBBLE_SNAPSHOT_SCENE=quickedit` or `cartsetup` first opens that for
+    /// the first cart on the page (`quickedit-last`: for the last); `settings:N` or `session:N` opens Settings or
+    /// Session Settings at section N.
+    fn snapshot_and_quit(&mut self) {
+        let Some(path) = std::env::var_os("BUBBLE_SNAPSHOT") else {
+            return;
+        };
+        let scene = std::env::var("BUBBLE_SNAPSHOT_SCENE").unwrap_or_default();
+        let me = self.me.clone();
+        // Once the session's carts are shown: open the scene, then give it a moment.
+        let wait = std::env::var("BUBBLE_SNAPSHOT_WAIT")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(500);
+        slint::Timer::single_shot(Duration::from_millis(wait), move || {
+            let Some(app) = me.upgrade() else { return };
+            if let Ok(mut a) = app.try_borrow_mut() {
+                let mut carts = a
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| id.map(|id| (i as i32, id)));
+                let first = if scene == "quickedit-last" {
+                    carts.next_back()
+                } else {
+                    carts.next()
+                };
+                if let Some((idx, id)) = first {
+                    match scene.as_str() {
+                        "quickedit" | "quickedit-last" => {
+                            a.edit_mode = true;
+                            a.selected = Some(id);
+                            a.open_quick_edit(id, idx);
+                        }
+                        "cartsetup" => a.open_setup(id),
+                        // Closed and opened again: the kept window, used twice.
+                        "cartsetup-again" => {
+                            a.open_setup(id);
+                            let me = me.clone();
+                            slint::Timer::single_shot(Duration::from_millis(300), move || {
+                                let Some(app) = me.upgrade() else { return };
+                                act(&app, |a, i| a.close_setup(false, i));
+                                slint::Timer::single_shot(Duration::from_millis(500), move || {
+                                    act(&app, move |a, _| a.open_setup(id));
+                                });
+                            });
+                        }
+                        // `speedbar`, `speedbar:play` or `speedbar:pick-x1`: the first
+                        // cart's Speed Bar (playing, or with a time chooser open).
+                        _ if scene.starts_with("speedbar") => {
+                            a.open_speed_bar(id);
+                            let step = scene.split(':').nth(1).unwrap_or("").to_string();
+                            let me = me.clone();
+                            slint::Timer::single_shot(Duration::from_millis(10), move || {
+                                if let Some(app) = me.upgrade() {
+                                    act(&app, move |a, i| match step.as_str() {
+                                        "play" => i.push(Intent::Trigger(id)),
+                                        "" => {}
+                                        other => {
+                                            let snap = a.core.snapshot();
+                                            if let Some(b) = a.speed_bars.first_mut() {
+                                                b.action(other, &snap, i);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        // The Playout Log after the first cart has played, stopped and
+                        // played again.
+                        "log" => {
+                            let me = me.clone();
+                            slint::Timer::single_shot(Duration::from_millis(10), move || {
+                                if let Some(app) = me.upgrade() {
+                                    act(&app, move |_, i| {
+                                        i.push(Intent::Trigger(id));
+                                        i.push(Intent::KillCart(id));
+                                        i.push(Intent::Trigger(id));
+                                    });
+                                    act(&app, |a, _| a.open_playout_log());
+                                }
+                            });
+                        }
+                        // Every cart playing (`play-all`), or the first N (`play-all:N`), the
+                        // first selected in Edit mode.
+                        _ if scene.starts_with("play-all") => {
+                            a.edit_mode = true;
+                            a.selected = Some(id);
+                            let n = scene
+                                .split(':')
+                                .nth(1)
+                                .and_then(|n| n.parse().ok())
+                                .unwrap_or(usize::MAX);
+                            let all: Vec<Uuid> = a.ids.iter().flatten().copied().take(n).collect();
+                            let me = me.clone();
+                            slint::Timer::single_shot(Duration::from_millis(10), move || {
+                                if let Some(app) = me.upgrade() {
+                                    act(&app, move |_, i| {
+                                        i.extend(all.into_iter().map(Intent::Trigger))
+                                    });
+                                }
+                            });
+                        }
+                        // The first cart playing.
+                        "play" => {
+                            let me = me.clone();
+                            slint::Timer::single_shot(Duration::from_millis(10), move || {
+                                if let Some(app) = me.upgrade() {
+                                    act(&app, move |_, i| i.push(Intent::Trigger(id)));
+                                }
+                            });
+                        }
+                        // `cartsetup:a,b`: Cart Setup, then its buttons a and b
+                        // ("menu" opens Main's options).
+                        _ if scene.starts_with("cartsetup:") => {
+                            a.open_setup(id);
+                            let steps: Vec<String> =
+                                scene[10..].split(',').map(str::to_string).collect();
+                            let me = me.clone();
+                            slint::Timer::single_shot(Duration::from_millis(300), move || {
+                                let Some(app) = me.upgrade() else { return };
+                                let Some(win) =
+                                    app.borrow().setup.as_ref().map(|s| s.win.clone_strong())
+                                else {
+                                    return;
+                                };
+                                for step in steps {
+                                    if step == "menu" {
+                                        // Under Main's chip, as near as the layout allows.
+                                        let w = win
+                                            .window()
+                                            .size()
+                                            .to_logical(win.window().scale_factor());
+                                        let y = 16.0
+                                            + 32.0
+                                            + 12.0
+                                            + 24.0
+                                            + win.get_wave_height()
+                                            + 12.0
+                                            + 32.0;
+                                        win.invoke_open_main_menu(w.width / 2.0 - 25.0, y);
+                                    } else {
+                                        win.invoke_action(step.into());
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                // `session:N` or `session:N:action:row` (a button in that section).
+                let section = |p: &str| {
+                    scene
+                        .strip_prefix(p)
+                        .and_then(|n| n.split(':').next())
+                        .and_then(|n| n.parse().ok())
+                };
+                if let Some(n) = section("settings:") {
+                    a.open_settings(Some(n));
+                } else if let Some(n) = section("session:") {
+                    a.open_session_settings(Some(n));
+                    let parts: Vec<&str> = scene.split(':').collect();
+                    if let [_, _, what, row] = parts[..]
+                        && let Some(s) = &a.session_settings
+                    {
+                        s.win.invoke_action(what.into(), row.parse().unwrap_or(0));
+                    }
+                }
+                a.tick();
+            }
+            let me = me.clone();
+            // `BUBBLE_SNAPSHOT_SETTLE` (ms) holds the scene longer, e.g. for screenshots.
+            let settle = std::env::var("BUBBLE_SNAPSHOT_SETTLE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if scene == "cartsetup-again" {
+                    1800
+                } else {
+                    900
+                });
+            slint::Timer::single_shot(Duration::from_millis(settle), move || {
+                let Some(app) = me.upgrade() else { return };
+                if let Ok(a) = app.try_borrow() {
+                    match (&a.setup, a.ui.upgrade()) {
+                        (Some(s), _) if scene.starts_with("cartsetup") => {
+                            save_bmp(s.win.window(), &path)
+                        }
+                        _ if scene == "log" && a.playout_log.is_some() => {
+                            save_bmp(a.playout_log.as_ref().unwrap().win.window(), &path)
+                        }
+                        _ if scene.starts_with("speedbar") && !a.speed_bars.is_empty() => {
+                            save_bmp(a.speed_bars[0].win.window(), &path)
+                        }
+                        _ if scene.starts_with("settings:") && a.settings.is_some() => {
+                            save_bmp(a.settings.as_ref().unwrap().win.window(), &path)
+                        }
+                        _ if scene.starts_with("session:") && a.session_settings.is_some() => {
+                            save_bmp(a.session_settings.as_ref().unwrap().win.window(), &path)
+                        }
+                        (_, Some(ui)) => save_bmp(ui.window(), &path),
+                        _ => {}
+                    }
+                }
+                let _ = slint::quit_event_loop();
+            });
+        });
+    }
+
+    /// Notes when start-up is over.
+    fn startup(&mut self, snap: &Snapshot) {
+        if self.startup_over {
+            return;
+        }
+        let loading = snap.pending > 0
+            && self
+                .started_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if self.started
+            && !self.core.audio_opening()
+            && self.core.opening.is_none()
+            && self.core.open_at_start.is_none()
+            && !loading
+        {
+            self.startup_over = true;
+            log_info("start-up over: the session is shown");
+            self.snapshot_and_quit();
+            self.audit_start();
+        }
+    }
+
+    /// The loading dialog's contents.
+    fn load_info(&mut self, snap: &Snapshot) -> LoadInfo {
+        // The test aid's picture of it.
+        if std::env::var("BUBBLE_SNAPSHOT_SCENE").is_ok_and(|s| s == "loading") {
+            return LoadInfo {
+                modal: true,
+                shown: true,
+                title: "Loading audio…".into(),
+                detail: "35 of 136 files".into(),
+                file: "Rizzle Kicks - Always Late - RizzleKicksVEVO.wav".into(),
+                progress: 35.0 / 136.0,
+                done: 35,
+                total: 136,
+                can_cancel: true,
+                ..Default::default()
+            };
+        }
+        // Reload All Audio: the same dialog until every file is back.
+        if let Some((most, since)) = self.reloading {
+            // Done, or nothing ever pending (all loaded before this saw it).
+            if snap.pending == 0 && (most > 0 || since.elapsed() > Duration::from_secs(2)) {
+                self.reloading = None;
+            } else {
+                self.reloading = Some((most.max(snap.pending), since));
+            }
+        }
+        let reloading = self
+            .reloading
+            .map(|(most, _)| most)
+            .filter(|_| snap.pending > 0);
+        let modal = !self.started || self.core.session_loading() || reloading.is_some();
+        if !modal {
+            self.load_since = None;
+            return LoadInfo::default();
+        }
+        let since = *self.load_since.get_or_insert_with(Instant::now);
+        let file_name = |p: &std::path::Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let mut info = LoadInfo {
+            modal: true,
+            shown: since.elapsed() >= LOAD_SHOWN_AFTER,
+            progress: -1.0,
+            touch: LAST_PRESS.get().is_some_and(|(_, by)| by == "touch"),
+            cancelling: self.core.reverting,
+            can_cancel: self.started,
+            ..Default::default()
+        };
+        if let Some(j) = self.core.job.as_ref().filter(|j| j.control.in_bytes) {
+            info.title = "Importing…".into();
+            info.detail = progress_text(&j.control).unwrap_or_default().into();
+            let (done, total) = j.control.progress();
+            if total > 0 {
+                info.progress = done as f32 / total as f32;
+            }
+            info.file = j
+                .control
+                .import
+                .current
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .into();
+            if j.control.cancelled() {
+                info.cancelling = true;
+            }
+        } else if let Some((p, _, _)) = &self.core.opening {
+            info.title = "Opening session…".into();
+            info.file = file_name(p).into();
+        } else if !self.started {
+            info.title = "Starting BubbleWorks…".into();
+        } else if let Some(most) = reloading {
+            let total = most.max(snap.pending).max(1);
+            let done = total - snap.pending.min(total);
+            info.title = "Reloading audio…".into();
+            info.detail = format!("{done} of {total} files").into();
+            info.progress = done as f32 / total as f32;
+            info.done = done as i32;
+            info.total = total as i32;
+            // Nothing to go back to: the files simply load again.
+            info.can_cancel = false;
+            info.file = self
+                .lock()
+                .last_loaded_file()
+                .map(|p| file_name(&p))
+                .unwrap_or_default()
+                .into();
+        } else {
+            let total = self.core.loading_total.max(snap.pending).max(1);
+            let done = total - snap.pending.min(total);
+            info.title = "Loading audio…".into();
+            info.detail = format!("{done} of {total} files").into();
+            info.progress = done as f32 / total as f32;
+            info.done = done as i32;
+            info.total = total as i32;
+            info.file = self
+                .lock()
+                .last_loaded_file()
+                .map(|p| file_name(&p))
+                .unwrap_or_default()
+                .into();
+        }
+        info
+    }
+
+    fn busy_rows(&mut self, snap: &Snapshot) -> Vec<BusyRow> {
+        // Keeps the core's "n of total" count going.
+        let _ = self.core.busy(snap);
+        let mut rows = Vec::new();
+        // Until a session is there to show, the wall stays blank under the dialog.
+        self.startup(snap);
+        let blank =
+            !self.started || self.core.opening.is_some() || self.core.open_at_start.is_some();
+        let load = self.load_info(snap);
+        if let Some(ui) = self.ui.upgrade() {
+            if ui.get_starting() != blank {
+                ui.set_starting(blank);
+            }
+            if ui.get_load() != load {
+                ui.set_load(load.clone());
+            }
+        }
+        if let Some(j) = self.core.job.as_ref().filter(|j| !j.control.in_bytes) {
+            let detail = j
+                .cell
+                .map(|(p, r, c)| format!("to cell {}", snap.project.cell_number(p, r, c)));
+            rows.push(BusyRow {
+                text: if j.control.cancelled() {
+                    "Cancelling…".to_string()
+                } else {
+                    j.label.trim_end_matches('…').to_string()
+                }
+                .into(),
+                detail: progress_text(&j.control)
+                    .or(detail)
+                    .unwrap_or_default()
+                    .into(),
+                copy: j.cell.is_some(),
+                progress: match j.control.progress() {
+                    (_, 0) => -1.0,
+                    (done, total) => done as f32 / total as f32,
+                },
+                can_cancel: !j.control.cancelled(),
+            });
+        }
+        // A slow or network folder being looked at: said, so the wait is not a freeze.
+        if let Some(label) = self.core.preparing_label() {
+            rows.push(BusyRow {
+                text: label.into(),
+                detail: Default::default(),
+                copy: false,
+                progress: -1.0,
+                can_cancel: false,
+            });
+        }
+        if snap.pending > 0 && !load.modal {
+            let total = self.core.loading_total.max(snap.pending).max(1);
+            let done = total - snap.pending.min(total);
+            rows.push(BusyRow {
+                text: "Loading audio…".into(),
+                detail: format!("{done} of {total} files").into(),
+                progress: done as f32 / total as f32,
+                copy: false,
+                can_cancel: false,
+            });
+        }
+        rows
+    }
+
+    fn selection(&self, snap: &Snapshot) -> Option<Uuid> {
+        self.selected.filter(|id| snap.project.cart(*id).is_some())
+    }
+
+    fn show_menus(&mut self, ui: &MainWindow, snap: &Snapshot) {
+        let mut model = bubble_core::menu::build(
+            &self.core,
+            snap,
+            &MenuState {
+                edit_mode: self.edit_mode,
+                selected: self.selection(snap),
+                paste_target: self.paste_target(snap),
+            },
+        );
+        // The loading dialog blocks the menu bar too: it cannot cover it, being the system's.
+        if !self.started || self.core.session_loading() {
+            fn off(items: &mut [bubble_core::menu::Item]) {
+                for it in items {
+                    match it {
+                        bubble_core::menu::Item::Action { enabled, .. } => *enabled = false,
+                        bubble_core::menu::Item::Sub { items, .. } => off(items),
+                        _ => {}
+                    }
+                }
+            }
+            for top in &mut model.tops {
+                off(&mut top.items);
+            }
+        }
+        let sig = model.signature();
+        if sig == self.menu_sig {
+            return;
+        }
+        self.menu_sig = sig;
+        let built = menu::build(&model);
+        self.menu_cmds = built.cmds;
+        self.shortcuts = menu::Shortcuts::new(&model);
+        // A new model rebuilds the menus, so check marks start from the state again.
+        ui.set_menus(ModelRc::new(VecModel::from(built.tops)));
+    }
+
+    // ---- the cart wall ----
+
+    fn cell_pos(&self, idx: i32) -> Option<(usize, u16, u16)> {
+        let ui = self.ui.upgrade()?;
+        let cols = ui.get_cols().max(1);
+        (idx >= 0 && (idx as usize) < self.ids.len())
+            .then(|| (self.page_shown, (idx / cols) as u16, (idx % cols) as u16))
+    }
+
+    fn cart_at(&self, idx: i32) -> Option<Uuid> {
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| self.ids.get(i).copied().flatten())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cell_down(
+        &mut self,
+        idx: i32,
+        right: bool,
+        touch: bool,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+        intents: &mut Vec<Intent>,
+    ) {
+        // macOS: Control-click is a right-click.
+        let right = right || (cfg!(target_os = "macos") && ctrl && !touch);
+        match self.cart_at(idx) {
+            Some(cart) if right => {
+                if self.edit_mode {
+                    self.selected = Some(cart);
+                    self.cursor_empty = None;
+                    self.open_quick_edit(cart, idx);
+                } else {
+                    intents.push(Intent::PointerDown(cart, MouseButton::Secondary));
+                }
+            }
+            // Shift-drag moves and Option-drag copies (handled on release).
+            Some(_) if shift || alt => {}
+            Some(cart) => {
+                // Trigger on press, not on release.
+                intents.push(Intent::PointerDown(cart, MouseButton::Primary));
+                self.pressed = Some(cart);
+                self.selected = Some(cart);
+                self.cursor_empty = None;
+            }
+            None if right => self.cell_secondary(idx),
+            None => {
+                if let Some(pos) = self.cell_pos(idx)
+                    && self.edit_mode
+                {
+                    self.selected = None;
+                    self.cursor_empty = Some(pos);
+                }
+            }
+        }
+    }
+
+    /// Touch in Edit mode: a tap selects and plays on release.
+    fn cell_tap(&mut self, idx: i32, intents: &mut Vec<Intent>) {
+        match self.cart_at(idx) {
+            Some(cart) => {
+                intents.push(Intent::PointerDown(cart, MouseButton::Primary));
+                intents.push(Intent::PointerUp(cart));
+                self.selected = Some(cart);
+                self.cursor_empty = None;
+            }
+            None => {
+                self.selected = None;
+                self.cursor_empty = self.cell_pos(idx);
+            }
+        }
+    }
+
+    /// Right-click or press-and-hold in Edit mode: quick edit for a cart, the cell
+    /// menu for an empty cell.
+    fn cell_secondary(&mut self, idx: i32) {
+        if !self.edit_mode {
+            return;
+        }
+        match self.cart_at(idx) {
+            Some(cart) => {
+                self.selected = Some(cart);
+                self.cursor_empty = None;
+                self.open_quick_edit(cart, idx);
+            }
+            None => self.empty_cell_menu(idx),
+        }
+    }
+
+    fn cell_drop(&mut self, from: i32, to: i32, copy: bool, intents: &mut Vec<Intent>) {
+        if !self.edit_mode {
+            return;
+        }
+        let (Some(a), Some(b)) = (self.cell_pos(from), self.cell_pos(to)) else {
+            return;
+        };
+        if copy {
+            if let Some(clip) = self.cart_at(from).and_then(|id| self.lock().copy_cart(id)) {
+                intents.push(Intent::Paste(b.0, b.1, b.2, clip));
+            }
+        } else {
+            intents.push(Intent::MoveCell(a, b));
+        }
+    }
+
+    fn empty_cell_menu(&mut self, idx: i32) {
+        let Some((p, r, c)) = self.cell_pos(idx) else {
+            return;
+        };
+        let groups: Vec<(Uuid, String)> = {
+            let ctrl = self.lock();
+            ctrl.project()
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.id, g.display_name(i)))
+                .collect()
+        };
+        use bubble_project::Control as K;
+        let head = vec![
+            (
+                Popup::Assign(p, r, c),
+                name("Assign Audio Files…", "Assign audio files…"),
+                true,
+            ),
+            (
+                Popup::PasteCart(p, r, c),
+                name("Paste Cart", "Paste cart"),
+                self.clipboard.is_some(),
+            ),
+            (Popup::Separator, String::new(), false),
+        ];
+        let mut sub: Vec<PopupItem> = groups
+            .into_iter()
+            .map(|(id, label)| {
+                let text = format!("Stop {label}");
+                (Popup::Control(p, r, c, K::StopGroup, Some(id)), text, true)
+            })
+            .collect();
+        if !sub.is_empty() {
+            sub.push((Popup::Separator, String::new(), false));
+        }
+        sub.push((
+            Popup::Control(p, r, c, K::StopPage, None),
+            name("Stop Page", "Stop page"),
+            true,
+        ));
+        sub.push((
+            Popup::Control(p, r, c, K::StopAll, None),
+            name("Stop All", "Stop all"),
+            true,
+        ));
+        let Some(ui) = self.ui.upgrade() else { return };
+        // At the pointer, or by touch where the finger is held.
+        let (mut x, mut y) = (ui.get_press_x(), ui.get_press_y());
+        let by_mouse = LAST_PRESS.get().is_none_or(|(_, by)| by == "mouse");
+        if by_mouse && let Some((px, py)) = window::pointer_in_window(&ui) {
+            if (px - x).abs() > 4.0 || (py - y).abs() > 4.0 {
+                log_info(&format!(
+                    "cell menu: pressed at {x:.0},{y:.0} but the pointer is at {px:.0},{py:.0}"
+                ));
+            }
+            (x, y) = (px, py);
+        }
+        let sub_title = name("Add Control Button", "Add control button");
+        self.show_popup(head, Some((sub_title, sub)), Vec::new(), x, y);
+    }
+
+    /// The page tab's menu: concise, one submenu (Grid Size), Delete set apart.
+    fn page_menu(&mut self, page: usize, x: f32, y: f32) {
+        // Show mode: no menu at all, since everything in it but Copy page and Stop page
+        // changes the session (the bar's STOP PAGE covers stopping).
+        if !self.edit_mode {
+            return;
+        }
+        let snap = self.core.snapshot();
+        let edit = true;
+        let multi = snap.project.pages.len() > 1;
+        let (rows, cols) = snap
+            .project
+            .pages
+            .get(page)
+            .map_or((4, 6), |p| (p.rows, p.cols));
+        let mut sizes = bubble_core::menu::GRID_SIZES.to_vec();
+        if !sizes.contains(&(rows, cols)) {
+            sizes.push((rows, cols));
+            sizes.sort();
+        }
+        let mut grid: Vec<PopupItem> = sizes
+            .into_iter()
+            .map(|(r, c)| {
+                (
+                    Popup::Grid(page, r, c, (r, c) == (rows, cols)),
+                    bubble_core::menu::grid_label(r, c),
+                    edit && bubble_core::menu::grid_fits(&snap, page, r, c),
+                )
+            })
+            .collect();
+        grid.extend([
+            (Popup::Separator, String::new(), false),
+            (Popup::PageSettings, name("Other…", "Other…"), edit),
+        ]);
+        // Rename and Grid Size nearest the tab, Delete farthest from it: the menu
+        // opens away from the bar, so with the bar at the bottom the order is reversed
+        // and Delete is never under the finger that opened it.
+        let rename = (Popup::Rename(page), name("Rename…", "Rename…"), edit);
+        let mut rest = vec![
+            (Popup::Separator, String::new(), false),
+            (Popup::CopyPage(page), name("Copy Page", "Copy page"), true),
+            (
+                Popup::PastePage(page),
+                name("Paste Page (Replace)", "Paste page (replace)"),
+                edit && self.page_clip.is_some(),
+            ),
+            (Popup::Separator, String::new(), false),
+            (
+                Popup::ClearPage(page),
+                name("Clear Page", "Clear page"),
+                edit && snap.project.pages.get(page).is_some_and(|p| !p.cells.is_empty()),
+            ),
+            (Popup::Separator, String::new(), false),
+            (
+                Popup::RemovePage(page),
+                name("Delete Page…", "Delete page…"),
+                edit && multi,
+            ),
+        ];
+        let grid = Some((name("Grid Size", "Grid size"), grid));
+        if self.prefs.bar_top {
+            self.show_popup(vec![rename], grid, rest, x, y);
+        } else {
+            rest.reverse();
+            self.show_popup(rest, grid, vec![rename], x, y);
+        }
+    }
+
+    /// Shows a native context menu at (x, y): `head`, then an optional submenu, then
+    /// `tail`.
+    fn show_popup(
+        &mut self,
+        head: Vec<PopupItem>,
+        sub: Option<(String, Vec<PopupItem>)>,
+        tail: Vec<PopupItem>,
+        x: f32,
+        y: f32,
+    ) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        // A menu replaces quick edit.
+        if self.quick_edit.is_some() {
+            self.close_quick_edit();
+        }
+        self.popup.clear();
+        let rows = |items: Vec<PopupItem>, all: &mut Vec<Popup>| {
+            let rows: Vec<PopupRow> = items
+                .into_iter()
+                .map(|(p, text, enabled)| {
+                    let separator = matches!(p, Popup::Separator);
+                    let checked = matches!(p, Popup::Grid(.., true));
+                    all.push(p);
+                    PopupRow {
+                        id: all.len() as i32 - 1,
+                        text: if separator {
+                            menu::SEPARATOR.into()
+                        } else {
+                            text.into()
+                        },
+                        enabled: enabled && !separator,
+                        checked,
+                    }
+                })
+                .collect();
+            ModelRc::new(VecModel::from(rows))
+        };
+        let mut all = Vec::new();
+        ui.set_popup_rows(rows(head, &mut all));
+        let (title, sub) = sub.unwrap_or_default();
+        ui.set_popup_sub_title(title.into());
+        ui.set_popup_sub(rows(sub, &mut all));
+        ui.set_popup_tail(rows(tail, &mut all));
+        self.popup = all;
+        self.open_popup(&ui, x, y);
+    }
+
+    /// A quick edit pop-up button's choices as a native menu below it, the current
+    /// one checked.
+    fn choice_menu(&mut self, field: &str, x: f32, y: f32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let qe = ui.get_qe();
+        let (field, list, current): (&'static str, _, _) = match field {
+            "output" => ("output", qe.outputs, qe.output),
+            "fade" => ("fade", qe.fades, qe.fade),
+            _ => ("group", qe.groups, qe.group),
+        };
+        self.popup = (0..list.row_count())
+            .map(|i| Popup::Choice(field, i))
+            .collect();
+        let rows: Vec<PopupRow> = list
+            .iter()
+            .enumerate()
+            .map(|(i, text)| PopupRow {
+                id: i as i32,
+                text,
+                enabled: true,
+                checked: i as i32 == current,
+            })
+            .collect();
+        ui.set_popup_rows(ModelRc::new(VecModel::from(rows)));
+        ui.set_popup_sub_title("".into());
+        ui.set_popup_sub(ModelRc::default());
+        ui.set_popup_tail(ModelRc::default());
+        self.open_popup(&ui, x, y);
+    }
+
+    fn open_popup(&self, ui: &MainWindow, x: f32, y: f32) {
+        ui.set_popup_x(x);
+        ui.set_popup_y(y);
+        // The system menu takes the mouse until it closes, so the button that opened
+        // it is never released in the window, and the next click would go to the tab
+        // or cell that opened it. End that press first, then open the menu, both
+        // outside this handler: the menu's tracking loop runs Slint's timers, which
+        // must not happen inside one (a timer opened menus before; with a cart playing
+        // that panicked); and a release sent from inside the press's own handler was
+        // undone when that handler finished, which left the tab holding the mouse, so
+        // the click that closed the menu dragged the tab there.
+        let w = self.ui.clone();
+        window::on_main(move || {
+            let Some(ui) = w.upgrade() else { return };
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                    position: slint::LogicalPosition::new(x, y),
+                    button: slint::platform::PointerEventButton::Right,
+                });
+            let opened = Instant::now();
+            // Forget the right-click that opened the menu.
+            let _ = window::right_button_down();
+            window::run_menu(x, y, || ui.invoke_open_popup());
+            // The menu kept the mouse while it was open, so whatever Slint thinks is
+            // pressed or held may be stale (with a mouse on Windows a tab could still
+            // drag to the click that closed the menu). The pointer leaving and coming
+            // back cancels every press and grab.
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            if let Some((px, py)) = window::pointer_in_window(&ui) {
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                        position: slint::LogicalPosition::new(px, py),
+                    });
+            }
+            // Windows: a right-click on another cell or tab closed the menu, and Windows
+            // kept that click from the window. Pass it on, so it opens the menu (or quick
+            // edit) there. The menu waits until it closes, so a button still down is the
+            // one that closed it (and not the press that opened it); so is one pressed
+            // and let go meanwhile (a quick right-click).
+            MENU_CLOSED.set(Some(Instant::now()));
+            if window::right_button_down()
+                && opened.elapsed() > Duration::from_millis(150)
+                && let Some((x, y)) = window::pointer_in_window(&ui)
+            {
+                let size = ui.window().size().to_logical(ui.window().scale_factor());
+                if x >= 0.0 && y >= 0.0 && x < size.width && y < size.height {
+                    ui.window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                            position: slint::LogicalPosition::new(x, y),
+                            button: slint::platform::PointerEventButton::Right,
+                        });
+                    return;
+                }
+            }
+            // The tap or click that closed the menu only closes it. A finger's tap
+            // (and on some machines a click) still reaches the window after the menu
+            // has gone, and selected or moved the tab, or played the cart, under it:
+            // a shield over the window takes presses for a moment.
+            ui.set_menu_shield(true);
+            let w = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(350), move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.set_menu_shield(false);
+                }
+            });
+        });
+    }
+
+    fn popup_chosen(&mut self, idx: usize, intents: &mut Vec<Intent>) {
+        let Some(p) = self.popup.get(idx).cloned() else {
+            return;
+        };
+        match p {
+            Popup::Separator => {}
+            Popup::Grid(page, r, c, _) => intents.push(Intent::ResizePage(page, r, c)),
+            Popup::PageSettings => {
+                self.open_session_settings(Some(3));
+            }
+            Popup::Choice(field, i) => {
+                self.qe_choice(field, i as i32, intents);
+                self.qe_refresh();
+            }
+            Popup::Assign(page, row, col) => self.files.request(Purpose::Assign {
+                page,
+                row,
+                col,
+                many: true,
+            }),
+            Popup::PasteCart(p, r, c) => {
+                if let Some(clip) = self.paste_clip() {
+                    intents.push(Intent::Paste(p, r, c, clip));
+                }
+            }
+            Popup::Control(p, r, c, k, g) => intents.push(Intent::CreateControl(p, r, c, k, g)),
+            Popup::Rename(p) => self.start_rename(p),
+            Popup::CopyPage(p) => {
+                let clip = self.lock().copy_page(p);
+                self.page_clip = clip;
+            }
+            Popup::PastePage(p) => {
+                if let Some(clip) = self.page_clip.clone() {
+                    intents.push(Intent::PastePage(p, clip));
+                }
+            }
+            Popup::ClearPage(p) => intents.push(Intent::ClearPage(p)),
+            Popup::RemovePage(p) => self.delete_page = Some(p),
+        }
+    }
+
+    fn start_rename(&mut self, page: usize) {
+        let name = self
+            .lock()
+            .project()
+            .pages
+            .get(page)
+            .map(|p| p.name.clone());
+        if let (Some(name), Some(ui)) = (name, self.ui.upgrade()) {
+            ui.set_rename_text(name.into());
+            self.renaming = Some(page);
+        }
+    }
+
+    /// Moves the keyboard cursor one cell (wrapping across rows).
+    fn move_cursor(&mut self, snap: &Snapshot, dr: i32, dc: i32) {
+        let Some(page) = snap.project.pages.get(snap.page) else {
+            return;
+        };
+        let at = self
+            .selected
+            .and_then(|id| snap.project.cart_position(id))
+            .filter(|(p, _, _)| *p == snap.page)
+            .or(self.cursor_empty.filter(|(p, _, _)| *p == snap.page));
+        let (r, c) = match at {
+            Some((_, r, c)) => step_cell(page.rows, page.cols, (r, c), dr, dc),
+            None => (0, 0),
+        };
+        match page.cell(r, c) {
+            Some(cell) => {
+                self.selected = Some(cell.cart.id);
+                self.cursor_empty = None;
+            }
+            None => {
+                self.selected = None;
+                self.cursor_empty = Some((snap.page, r, c));
+            }
+        }
+    }
+
+    /// Where Paste goes: the selected cart's cell, the cursor, or the first empty cell.
+    fn paste_target(&self, snap: &Snapshot) -> Option<(usize, u16, u16)> {
+        if let Some(pos) = self.selected.and_then(|id| snap.project.cart_position(id)) {
+            return Some(pos);
+        }
+        if let Some(pos) = self.cursor_empty.filter(|(p, _, _)| *p == snap.page) {
+            return Some(pos);
+        }
+        first_empty_cell(&snap.project, snap.page)
+    }
+
+    // ---- keyboard ----
+
+    fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool, intents: &mut Vec<Intent>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        // The loading dialog has the keyboard: Enter presses Cancel, and nothing else
+        // gets through, Escape included (a release does, or a held cart would never let go).
+        if self.core.session_loading() && pressed {
+            self.note_refused(code, repeat, "a session is loading");
+            if !repeat && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+                self.core.cancel_load();
+            }
+            return;
+        }
+        let learning = self.lock().learning().is_some();
+        let typing = ui.global::<TextCommand>().get_typing() && !learning;
+        let command = keys::command(self.mods);
+        // Menu shortcuts (the macOS menu handles its own), never while typing.
+        if pressed
+            && !typing
+            && !cfg!(target_os = "macos")
+            && let Some(cmd) = self.shortcuts.find(code, self.mods)
+        {
+            if self.mods.is_empty() {
+                self.note_refused(code, repeat, "it is also a menu shortcut");
+            }
+            if !repeat {
+                self.command(cmd, intents);
+            }
+            return;
+        }
+        // Escape is an ordinary key, except that it cancels a page rename being typed
+        // (a text edit), and then goes no further.
+        if code == KeyCode::Escape && pressed && self.renaming.is_some() {
+            self.renaming = None;
+            self.not_typing();
+            return;
+        }
+        // A text field keeps its key presses, Escape included. Releases always go on,
+        // so a hold-to-play cart never sticks.
+        if typing && pressed {
+            self.note_refused(code, repeat, "a text field has the keyboard");
+            return;
+        }
+        // Edit mode: arrows move the cart cursor, Return opens quick edit. They are
+        // not passed to triggers there.
+        if self.edit_mode
+            && self.quick_edit.is_none()
+            && self.dialog.is_none()
+            && !command
+            && !typing
+        {
+            let step = match code {
+                KeyCode::ArrowLeft => Some((0, -1)),
+                KeyCode::ArrowRight => Some((0, 1)),
+                KeyCode::ArrowUp => Some((-1, 0)),
+                KeyCode::ArrowDown => Some((1, 0)),
+                _ => None,
+            };
+            if let Some((dr, dc)) = step {
+                if pressed {
+                    let snap = self.core.snapshot();
+                    self.move_cursor(&snap, dr, dc);
+                }
+                return;
+            }
+            if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) && !learning {
+                if pressed
+                    && let Some(id) = self.selected
+                    && let Some(idx) = self.ids.iter().position(|c| *c == Some(id))
+                {
+                    self.open_quick_edit(id, idx as i32);
+                }
+                return;
+            }
+        }
+        // App shortcuts with ⌘/Ctrl belong to the menus.
+        if command && keys::menu_key(code) {
+            return;
+        }
+        let Some(name) = keys::code_name(code) else {
+            return;
+        };
+        // With the hook alive, a bound key pressed while keys can trigger never reaches
+        // the window on Windows: logged once a run, as a clue that the hook is missing keys.
+        if cfg!(windows)
+            && pressed
+            && !repeat
+            && !self.hook_miss_logged
+            && self.key_gate.live.load(Ordering::Relaxed)
+            && !command
+            && !self.mods.alt_key()
+            && !self.mods.super_key()
+            && self.key_bound(&name)
+        {
+            self.hook_miss_logged = true;
+            log_info(&format!(
+                "hot keys: {name} reached the main window instead of the keyboard hook \
+                 (played from the window)"
+            ));
+        }
+        if cfg!(windows)
+            && pressed
+            && !repeat
+            && self.key_gate.live.load(Ordering::Relaxed)
+            && !command
+            && !self.mods.alt_key()
+            && !self.mods.super_key()
+            && self.key_bound(&name)
+        {
+            hotkeys::WINDOW_PRESSES.fetch_add(1, Ordering::Relaxed);
+        }
+        intents.push(Intent::Input(InputEvent::Key {
+            code: name,
+            modifiers: keys::modifier_names(self.mods),
+            pressed,
+            repeat,
+        }));
+    }
+
+    // ---- menu commands ----
+
+    fn command(&mut self, cmd: Cmd, intents: &mut Vec<Intent>) {
+        if self.core.session_loading() {
+            return;
+        }
+        // ⌘W / Ctrl+W closes the tool window in front (Cart Setup, Settings, Session
+        // Settings) rather than the session.
+        if cmd == Cmd::CloseSession {
+            if let Some(s) = self
+                .setup
+                .as_ref()
+                .filter(|s| window::is_key(s.win.window()))
+            {
+                // As its close button: edits not kept are asked about.
+                if s.changed() {
+                    self.setup_close_ask = true;
+                } else {
+                    self.close_setup(false, intents);
+                }
+                return;
+            }
+            if let Some(s) = self
+                .settings
+                .as_ref()
+                .filter(|s| window::is_key(s.win.window()))
+            {
+                let _ = s.win.hide();
+                self.close_tool(false);
+                return;
+            }
+            if let Some(s) = self
+                .session_settings
+                .as_ref()
+                .filter(|s| window::is_key(s.win.window()))
+            {
+                let _ = s.win.hide();
+                self.close_tool(true);
+                return;
+            }
+            // The Playout Log and a Speed Bar pass the menu's shortcuts on (see
+            // `tool_keys`): Ctrl+W there closes that window, never the session.
+            if self
+                .playout_log
+                .as_ref()
+                .is_some_and(|l| window::is_key(l.win.window()))
+            {
+                self.close_playout_log();
+                return;
+            }
+            if let Some(i) = self
+                .speed_bars
+                .iter()
+                .position(|b| window::is_key(b.win.window()))
+            {
+                let b = self.speed_bars.remove(i);
+                let _ = b.win.hide();
+                return;
+            }
+        }
+        // ⌘. is Cancel in a dialog: with Cart Setup in front it closes that, not
+        // Stop All Immediately.
+        if cmd == Cmd::StopAllNow
+            && self
+                .setup
+                .as_ref()
+                .is_some_and(|s| window::is_key(s.win.window()))
+        {
+            self.close_setup(false, intents);
+            return;
+        }
+        let snap = self.core.snapshot();
+        if bubble_core::menu::apply_common(&mut self.core, &cmd, &snap, intents) {
+            return;
+        }
+        // While typing, the edit commands act on the text field of the window that has
+        // the keyboard: Settings, Session Settings or Cart Setup.
+        if let Some(t) = edit_text(&cmd) {
+            let tool = |w: &slint::Window, typing: bool| window::is_key(w) && typing;
+            if let Some(s) = self
+                .settings
+                .as_ref()
+                .filter(|s| tool(s.win.window(), s.win.global::<TextCommand>().get_typing()))
+            {
+                if !t.is_empty() {
+                    s.win.invoke_text_command(t.into());
+                }
+                return;
+            }
+            if let Some(s) = self
+                .session_settings
+                .as_ref()
+                .filter(|s| tool(s.win.window(), s.win.global::<TextCommand>().get_typing()))
+            {
+                if !t.is_empty() {
+                    s.win.invoke_text_command(t.into());
+                }
+                return;
+            }
+        }
+        let setup_typing = self.setup.as_ref().filter(|s| {
+            window::is_key(s.win.window()) && s.win.invoke_typing()
+        });
+        if let Some(s) = setup_typing {
+            let text = match cmd {
+                Cmd::Cut => Some("cut"),
+                Cmd::Copy => Some("copy"),
+                Cmd::Paste => Some("paste"),
+                Cmd::Undo => Some("undo"),
+                Cmd::Redo => Some("redo"),
+                Cmd::PasteAttributes(_) | Cmd::DuplicateCart | Cmd::ClearCart => Some(""),
+                _ => None,
+            };
+            if let Some(t) = text {
+                if !t.is_empty() {
+                    s.win.invoke_text_command(t.into());
+                }
+                return;
+            }
+        }
+        let typing = self
+            .ui
+            .upgrade()
+            .is_some_and(|ui| ui.global::<TextCommand>().get_typing());
+        if typing {
+            let text = match cmd {
+                Cmd::Cut => Some("cut"),
+                Cmd::Copy => Some("copy"),
+                Cmd::Paste => Some("paste"),
+                Cmd::Undo => Some("undo"),
+                Cmd::Redo => Some("redo"),
+                Cmd::PasteAttributes(_) | Cmd::DuplicateCart | Cmd::ClearCart => Some(""),
+                _ => None,
+            };
+            if let Some(t) = text {
+                if let (Some(ui), false) = (self.ui.upgrade(), t.is_empty()) {
+                    ui.invoke_text_command(t.into());
+                }
+                return;
+            }
+        }
+        // Show mode locks editing: a shortcut or menu item that would change a cart
+        // does nothing (text fields have had their Cut and Paste above).
+        if !self.edit_mode
+            && matches!(
+                cmd,
+                Cmd::Cut
+                    | Cmd::Paste
+                    | Cmd::PasteAttributes(_)
+                    | Cmd::DuplicateCart
+                    | Cmd::ClearCart
+                    | Cmd::ClearPage
+                    | Cmd::RenamePage
+                    | Cmd::PastePage
+                    | Cmd::AddPage
+                    | Cmd::RemovePage
+                    | Cmd::AudioSetup
+            )
+        {
+            return;
+        }
+        let sel = self.selection(&snap);
+        match cmd {
+            Cmd::New => self.request_from_ui(PendingAction::New, intents),
+            Cmd::CloseSession => self.request_from_ui(PendingAction::Close, intents),
+            Cmd::Open => self.request_from_ui(PendingAction::Browse, intents),
+            Cmd::OpenRecent(i) => {
+                if let Some(p) = self.prefs.recent_projects.get(i).cloned() {
+                    self.request_from_ui(PendingAction::Open(p), intents);
+                }
+            }
+            Cmd::Save => self.core.save_or_save_as(&snap, intents),
+            Cmd::SaveAs => self.core.begin_new_session(
+                format!("{} copy", bubble_core::view::session_name(&snap)),
+                AfterCreate::SaveAs,
+            ),
+            Cmd::Relink => self.relink = true,
+            Cmd::ReloadAudio => {
+                intents.push(Intent::Refresh);
+                self.reloading = Some((0, Instant::now()));
+            }
+            Cmd::Quit => {
+                if let Some(ui) = self.ui.upgrade() {
+                    let w = ui.as_weak();
+                    // After this callback: closing re-enters the app.
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(ui) = w.upgrade() {
+                            ui.window()
+                                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                        }
+                    });
+                }
+            }
+            Cmd::Undo => intents.push(Intent::Undo),
+            Cmd::Redo => intents.push(Intent::Redo),
+            Cmd::Copy | Cmd::Cut => {
+                if let Some(id) = sel {
+                    let clip = if cmd == Cmd::Cut {
+                        self.lock().cut_cart(id)
+                    } else {
+                        self.lock().copy_cart(id)
+                    };
+                    self.clipboard = clip;
+                    if cmd == Cmd::Cut
+                        && let Some((p, r, c)) = snap.project.cart_position(id)
+                    {
+                        intents.push(Intent::ClearCell(p, r, c));
+                        self.selected = None;
+                    }
+                }
+            }
+            Cmd::Paste => {
+                if let Some((p, r, c)) = self.paste_target(&snap)
+                    && let Some(clip) = self.paste_clip()
+                {
+                    intents.push(Intent::Paste(p, r, c, clip));
+                }
+            }
+            Cmd::PasteAttributes(what) => {
+                if let (Some(clip), Some(sel)) = (self.clipboard.clone(), sel) {
+                    intents.push(Intent::PasteAttrs(clip.cart, vec![sel], what.set()));
+                }
+            }
+            Cmd::ClearCart => {
+                if let Some((p, r, c)) = sel.and_then(|id| snap.project.cart_position(id)) {
+                    intents.push(Intent::ClearCell(p, r, c));
+                    self.selected = None;
+                }
+            }
+            Cmd::DuplicateCart => {
+                if let Some(id) = sel {
+                    let free = free_cell_after(&snap.project, id);
+                    let clip = self.lock().copy_cart(id);
+                    match (free, clip) {
+                        (Some((p, r, c)), Some(clip)) => intents.push(Intent::Paste(p, r, c, clip)),
+                        (None, _) => self.prompts.error = Some("This page is full.".into()),
+                        _ => {}
+                    }
+                }
+            }
+            Cmd::ToggleEditMode => self.edit_mode = !self.edit_mode,
+            Cmd::AddPage => intents.push(Intent::AddPage),
+            // Delete Page… asks first.
+            Cmd::RemovePage => self.delete_page = Some(snap.page),
+            Cmd::ClearPage => intents.push(Intent::ClearPage(snap.page)),
+            Cmd::RenamePage => self.start_rename(snap.page),
+            Cmd::PlaySelected => {
+                if let Some(id) = sel {
+                    intents.push(Intent::Trigger(id));
+                }
+            }
+            Cmd::StopAll => intents.push(Intent::StopAll(true)),
+            Cmd::StopPage => intents.push(Intent::StopPage(snap.page)),
+            Cmd::StopAllNow => intents.push(Intent::StopAll(false)),
+            Cmd::UserGuide => bubble_core::dialogs::open(USER_GUIDE),
+            Cmd::Acknowledgements => open_acknowledgements(),
+            Cmd::About => self.about = true,
+            Cmd::ShowLogs => {
+                if let Some(d) = bubble_core::log::dir() {
+                    bubble_core::dialogs::reveal(&d.join("bubble.log"));
+                }
+            }
+            Cmd::RestoreBackup(i) => {
+                if let Some((file, _)) = self.core.backup_versions.get(i).cloned() {
+                    self.request_from_ui(PendingAction::Restore(file), intents);
+                }
+            }
+            Cmd::OpenBubbleFiles => {
+                self.core.prefs.no_file_link = !self.core.prefs.no_file_link;
+                self.core.save_prefs();
+                window::link_session_files(!self.core.prefs.no_file_link);
+            }
+            Cmd::RevealSession => {
+                if let Some(p) = &snap.path {
+                    bubble_core::dialogs::reveal(p);
+                }
+            }
+            Cmd::CopyPage => {
+                let clip = self.lock().copy_page(snap.page);
+                self.page_clip = clip;
+            }
+            Cmd::PastePage => {
+                if let Some(clip) = self.page_clip.clone() {
+                    intents.push(Intent::PastePage(snap.page, clip));
+                }
+            }
+            Cmd::Appearance(a) => {
+                self.prefs.appearance = a;
+                self.core.save_prefs();
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<Theme>().set_appearance(appearance_index(a));
+                    window::set_title_bar_theme(&ui, a);
+                    if let Some(dark) = window::system_dark(&ui).filter(|_| a == Appearance::System)
+                    {
+                        ui.global::<Theme>().set_system_dark(dark);
+                    }
+                }
+            }
+            Cmd::AudioSetup => {
+                if let Some(id) = sel {
+                    self.open_setup(id);
+                }
+            }
+            // Windows not in this interface yet (their menu items are disabled).
+            Cmd::Settings => self.open_settings(None),
+            Cmd::Outputs => self.open_settings(Some(1)),
+            Cmd::ProjectSettings => self.open_session_settings(None),
+            Cmd::PageSettings => self.open_session_settings(Some(3)),
+            Cmd::SpeedBar => {
+                if let Some(id) = sel {
+                    self.open_speed_bar(id);
+                }
+            }
+            Cmd::ShowLog => self.open_playout_log(),
+            Cmd::ReassignOutputs => self.open_session_settings(Some(4)),
+            // Handled by `apply_common`.
+            _ => {}
+        }
+    }
+
+    /// New/Open: asks about unsaved changes first.
+    fn request_from_ui(&mut self, a: PendingAction, intents: &mut Vec<Intent>) {
+        let snap = self.core.snapshot();
+        self.core.request(a, &snap, intents);
+    }
+
+    // ---- quick edit ----
+
+    fn open_quick_edit(&mut self, cart: Uuid, idx: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        self.quick_edit = Some(cart);
+        self.qe_cart = None;
+        self.qe_seen = None;
+        self.qe_soft = false;
+        // Beside the cart (right of it, or left when there is no room).
+        let width = ui
+            .window()
+            .size()
+            .to_logical(ui.window().scale_factor())
+            .width;
+        let (x, w) = (ui.invoke_cell_x(idx), ui.invoke_cell_w());
+        // The panel's width: keep in step with `width` in quickedit.slint (QuickEditPanel).
+        let panel = 296.0;
+        // The arrow's tip (12 px out from the panel) meets the cart's selection ring,
+        // which stands 4 px outside the cart.
+        let right = x + w + 16.0;
+        let fits_right = right + panel <= width - 8.0;
+        ui.set_qe_x(if fits_right { right } else { x - panel - 16.0 });
+        ui.set_qe_arrow_left(fits_right);
+        let y = ui.invoke_cell_y(idx);
+        ui.set_qe_y(y);
+        ui.set_qe_point_y(y + ui.invoke_cell_h() / 2.0);
+    }
+
+    // ---- Cart Setup ----
+
+    /// Opens Cart Setup for a cart (a control button has none). Another cart's setup
+    /// with edits not kept stays as it is and comes to the front.
+    fn open_setup(&mut self, id: Uuid) {
+        let Some(cart) = self
+            .lock()
+            .project()
+            .cart(id)
+            .cloned()
+            .filter(|c| c.control.is_none())
+        else {
+            return;
+        };
+        if let Some(s) = &self.setup {
+            if s.id == id || s.changed() {
+                let _ = s.win.show();
+                return;
+            }
+            let _ = s.win.hide();
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        let began = Instant::now();
+        self.stall_expected_until = Some(began + Duration::from_millis(1500));
+        let undo_mark = self.lock().undo_len();
+        window::set_enabled(ui.window(), false);
+        // Whatever goes wrong from here until Cart Setup is up (an error, a panic), the
+        // main window is turned back on when this goes out of scope.
+        let mut main_off = EnableOnDrop { ui: ui.as_weak(), armed: true };
+        window::remember_menu();
+        // Test aid: "1" makes the window fail to open, "hang" makes it never draw.
+        let test_fail = std::env::var("BUBBLE_TEST_FAIL_TOOL_OPEN").unwrap_or_default();
+        let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if test_fail == "1" {
+                return None;
+            }
+            crate::CartSetupWindow::new().ok()
+        }))
+        .ok()
+        .flatten();
+        let Some(win) = created else {
+            log_info("Cart Setup could not be created; main window re-enabled");
+            self.core.hold_error(
+                "Cart Setup could not be opened",
+                "Cart Setup could not be opened. The main window is available as usual.".into(),
+            );
+            return;
+        };
+        settings::share_theme!(ui, win);
+        win.set_window_icon(window::icon());
+        wire_setup(&win, &self.me);
+        // Every opening at the default size, settings shown (the window is made new each
+        // time, so nothing carries over): 860 × 652 dp.
+        win.window().set_size(slint::LogicalSize::new(860.0, 652.0));
+        window::place_over(win.window(), ui.window(), 860.0, 652.0);
+        if win.show().is_err() {
+            log_info("Cart Setup could not be shown; main window re-enabled");
+            self.core.hold_error(
+                "Cart Setup could not be opened",
+                "Cart Setup could not be opened. The main window is available as usual.".into(),
+            );
+            return;
+        }
+        // The hot keys take bound keys from it at once: it has the keyboard from now,
+        // while still hidden and before the app has it as `self.setup` (the main
+        // window is already disabled), and a key pressed then must not wait or be lost.
+        self.key_gate
+            .add_tool(window::hwnd(win.window()), hotkeys::CART_SETUP);
+        // Hidden from the screen until its first frame is drawn: no white window first.
+        window::cloak(win.window(), true);
+        window::finish_fixed_tool(&win, &ui);
+        let mut stage = 0;
+        let close_qe = std::mem::take(&mut self.close_qe_after_setup);
+        let (me, weak) = (self.me.clone(), win.as_weak());
+        let drawn = Rc::new(std::cell::Cell::new(false));
+        let seen = drawn.clone();
+        // Under the "hang" test aid there is no notifier: the window exists and never
+        // counts as drawn.
+        let frames = REPORTS_FRAMES.load(Ordering::Relaxed);
+        if test_fail != "hang" {
+            let _ = win.window().set_rendering_notifier(move |state, _| {
+                if matches!(state, slint::RenderingState::AfterRendering) {
+                    seen.set(true);
+                }
+                if matches!(state, slint::RenderingState::AfterRendering) && stage == 2 {
+                    let (me, weak) = (me.clone(), weak.clone());
+                    slint::Timer::single_shot(Duration::from_millis(0), move || {
+                        if let Some(w) = weak.upgrade() {
+                            window::cloak(w.window(), false);
+                        }
+                        if close_qe && let Some(app) = me.upgrade() {
+                            act(&app, |a, _| {
+                                if a.setup.is_some() {
+                                    a.close_quick_edit();
+                                }
+                            });
+                        }
+                    });
+                }
+                let name = match state {
+                    slint::RenderingState::RenderingSetup => "graphics ready",
+                    slint::RenderingState::BeforeRendering if stage < 2 => "first draw starts",
+                    slint::RenderingState::AfterRendering if stage < 3 => "first draw done",
+                    _ => return,
+                };
+                stage += 1;
+                log_info(&format!(
+                    "Cart Setup opening: {name} at {} ms",
+                    began.elapsed().as_millis()
+                ));
+            });
+        }
+        // Shown anyway after a moment: the software renderer reports no frames, and a
+        // window must never stay hidden.
+        let weak = win.as_weak();
+        let me = self.me.clone();
+        let seen = drawn.clone();
+        slint::Timer::single_shot(Duration::from_millis(600), move || {
+            let mut shown = false;
+            if let Some(w) = weak.upgrade() {
+                window::cloak(w.window(), false);
+                // Quick edit stays open until Cart Setup is really there: drawn, or (a
+                // renderer that reports no frames) a window that exists.
+                shown = seen.get() || (!frames && w.window().with_winit_window(|_| ()).is_some());
+            }
+            if close_qe && shown && let Some(app) = me.upgrade() {
+                act(&app, |a, _| {
+                    if a.setup.is_some() && a.quick_edit.is_some() {
+                        a.close_quick_edit();
+                    }
+                });
+            }
+        });
+        // Watchdog: Cart Setup is given up (main window turned back on) if it has not
+        // drawn, or has no window at all, when checked at 3 s and again 1 s later. A
+        // renderer that reports no frames (the software one) is only given up while there
+        // is no window; the second check covers a stall right after `show`, before the
+        // window had its turn to be created.
+        self.setup_seq += 1;
+        let seq = self.setup_seq;
+        let (weak, me) = (win.as_weak(), self.me.clone());
+        let stuck = move || {
+            weak.upgrade().is_some_and(|w| {
+                !drawn.get() && (frames || w.window().with_winit_window(|_| ()).is_none())
+            })
+        };
+        slint::Timer::single_shot(Duration::from_secs(3), move || {
+            if !stuck() {
+                return;
+            }
+            slint::Timer::single_shot(Duration::from_secs(1), move || {
+                if stuck() && let Some(app) = me.upgrade() {
+                    let _ = with(&app, move |a| a.give_up_setup(seq));
+                }
+            });
+        });
+        let mut setup = cartsetup::Setup::new(win, cart);
+        setup.undo_mark = undo_mark;
+        self.setup = Some(setup);
+        main_off.armed = false;
+    }
+
+    /// Cart Setup did not open in time: drops it, turns the main window back on, clears
+    /// its slot for the hot keys and holds a note for the next quiet moment.
+    fn give_up_setup(&mut self, seq: u64) {
+        // Only the window the watchdog was armed for, not a newer one.
+        if self.setup_seq != seq || self.setup.is_none() {
+            return;
+        }
+        let Some(s) = self.setup.take() else { return };
+        log_info("Cart Setup didn't open in 4 s; main window re-enabled");
+        self.lock().edit_in_memory(None);
+        self.setup_close_ask = false;
+        let _ = s.win.hide();
+        drop(s);
+        if let Some(ui) = self.ui.upgrade() {
+            window::set_enabled(ui.window(), true);
+            window::focus(ui.window());
+            ui.set_blocked(false);
+            window::sync_pointer(&ui);
+        }
+        self.publish_tools();
+        self.core.hold_error(
+            "Cart Setup did not open",
+            "Cart Setup did not open in time. The main window is available as usual.".into(),
+        );
+    }
+
+    /// A key pressed while Cart Setup has the keyboard, for the hot keys: all but its
+    /// own keys and typing in its fields. Releases always go on, so a hold-to-play cart
+    /// never sticks. On Windows the hook takes a bound key first, and then Cart Setup
+    /// never sees it (press or release), so it is not played twice; this is for macOS,
+    /// and for a key the hook left to the window (one moment's gate out of date).
+    fn setup_hotkey(
+        &mut self,
+        code: KeyCode,
+        pressed: bool,
+        repeat: bool,
+        intents: &mut Vec<Intent>,
+    ) {
+        let Some(s) = &self.setup else { return };
+        let own = hotkeys::setup_own_key(code);
+        let typing = s.win.invoke_typing();
+        let command = keys::command(self.mods);
+        if own || (pressed && (typing || command)) {
+            return;
+        }
+        let Some(name) = keys::code_name(code) else {
+            return;
+        };
+        // A bound key the hook left to Cart Setup (B-033's count).
+        if cfg!(windows)
+            && pressed
+            && !repeat
+            && !self.mods.alt_key()
+            && !self.mods.super_key()
+            && self.key_bound(&name)
+        {
+            hotkeys::WINDOW_PRESSES.fetch_add(1, Ordering::Relaxed);
+        }
+        intents.push(Intent::Input(InputEvent::Key {
+            code: name,
+            modifiers: keys::modifier_names(self.mods),
+            pressed,
+            repeat,
+        }));
+    }
+
+    /// Closes Cart Setup: `keep` replaces the cart with the draft (one undo step),
+    /// otherwise the draft is dropped and an audition stops.
+    fn close_setup(&mut self, keep: bool, intents: &mut Vec<Intent>) {
+        // OK with a play delay that cannot be used: Cart Setup stays, showing why.
+        if keep && self.setup.as_ref().is_some_and(|s| s.delay_error.is_some()) {
+            if let Some(s) = &self.setup {
+                s.win.invoke_focus_delay();
+            }
+            return;
+        }
+        let Some(s) = self.setup.take() else { return };
+        self.lock().edit_in_memory(None);
+        let snap = self.core.snapshot();
+        let playing = snap
+            .runtime
+            .get(&s.id)
+            .is_some_and(|r| matches!(r.state, Cs::Playing | Cs::Stopping));
+        // A playing cart carries on as if triggered from the wall. Only one held paused
+        // here stops: nothing else could set it going again.
+        let paused = playing && snap.runtime.get(&s.id).is_some_and(|r| r.speed < 0.005);
+        if keep && s.changed() {
+            intents.push(Intent::ReplaceCart(s.draft.clone()));
+        }
+        if !keep && s.replaced {
+            // The old file back; what played was the new one.
+            if playing {
+                intents.push(Intent::KillCart(s.id));
+            }
+            let mut c = self.lock();
+            while c.undo_len() > s.undo_mark {
+                c.undo();
+            }
+        } else if paused {
+            intents.push(Intent::KillCart(s.id));
+        } else if !keep {
+            s.restore_live(&snap, intents);
+        }
+        if snap.learning.is_some_and(|l| l.cart == s.id) {
+            intents.push(Intent::CancelLearn);
+        }
+        if self.picker_setup {
+            self.picker.close();
+            self.picker_setup = false;
+        }
+        self.setup_close_ask = false;
+        let Some(ui) = self.ui.upgrade() else {
+            let _ = s.win.hide();
+            return;
+        };
+        // Back to the main window first: Windows would otherwise bring forward whatever
+        // was behind Bubble.
+        window::set_enabled(ui.window(), true);
+        window::focus(ui.window());
+        let win = s.win;
+        let _ = win.hide();
+        self.setup_guard = Some(Instant::now() + Duration::from_millis(250));
+        // Kept a moment: this may be running inside one of its own callbacks.
+        let w = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(250), move || {
+            drop(win);
+            if let Some(ui) = w.upgrade() {
+                ui.set_blocked(false);
+                window::sync_pointer(&ui);
+            }
+        });
+    }
+
+    fn show_setup(&mut self, ui: &MainWindow, snap: &Snapshot) {
+        let Some(mut s) = self.setup.take() else {
+            return;
+        };
+        settings::share_theme!(ui, s.win);
+        s.show(&mut self.core, snap);
+        self.setup = Some(s);
+    }
+
+    // ---- Settings and Session Settings ----
+
+    /// Opens Settings (this computer), at a section if given, or brings it to the front.
+    fn open_settings(&mut self, section: Option<i32>) {
+        if let Some(s) = &self.settings {
+            if let Some(i) = section {
+                s.win.set_section(i);
+            }
+            let _ = s.win.show();
+            return;
+        }
+        let (Ok(win), Some(ui)) = (crate::SettingsWindow::new(), self.ui.upgrade()) else {
+            return;
+        };
+        settings::share_theme!(ui, win);
+        win.set_window_icon(window::icon());
+        if let Some(i) = section {
+            win.set_section(i);
+        }
+        window::remember_menu();
+        wire_settings(&win, &self.me);
+        self.core.scan_devices();
+        let mut s = settings::Settings::new(win, &self.core);
+        s.show(&self.core);
+        // As tall as the General page (which fits the others, Audio with one output
+        // included); a taller page scrolls. Centred on the screen every time; nothing
+        // about its size or place is kept (owner, 2026-11-28).
+        // Measured at its own width, so wrapped notes count their lines.
+        s.win.window().set_size(slint::LogicalSize::new(640.0, 500.0));
+        let was = s.win.get_section();
+        s.win.set_section(0);
+        let general = s.win.get_wanted();
+        s.win.set_section(was);
+        let h = window::settings_height(ui.window(), general, 500.0);
+        s.win.window().set_size(slint::LogicalSize::new(640.0, h));
+        window::centre_on_screen(s.win.window(), ui.window(), 640.0, h);
+        let _ = s.win.show();
+        window::finish_fixed_tool(&s.win, &ui);
+        self.settings = Some(s);
+    }
+
+    /// Opens the Playout Log, or brings it to the front.
+    /// Closes the Playout Log, remembering where it was and how big.
+    fn close_playout_log(&mut self) {
+        if let Some(l) = self.playout_log.take() {
+            let w = l.win.window();
+            self.log_place = Some((w.position(), w.size().to_logical(w.scale_factor())));
+            let v = &l.win;
+            self.log_columns = Some([
+                v.get_col_cart(),
+                v.get_col_started(),
+                v.get_col_duration(),
+                v.get_col_source(),
+                v.get_col_result(),
+            ]);
+            let _ = l.win.hide();
+        }
+    }
+
+    fn open_playout_log(&mut self) {
+        if let Some(l) = &self.playout_log {
+            let _ = l.win.show();
+            return;
+        }
+        let (Ok(win), Some(ui)) = (crate::PlayoutLogWindow::new(), self.ui.upgrade()) else {
+            return;
+        };
+        settings::share_theme!(ui, win);
+        win.set_window_icon(window::icon());
+        window::remember_menu();
+        wire_playout_log(&win, &self.me);
+        if let Some([cart, started, duration, source, result]) = self.log_columns {
+            win.set_col_cart(cart);
+            win.set_col_started(started);
+            win.set_col_duration(duration);
+            win.set_col_source(source);
+            win.set_col_result(result);
+            // Drawn at those widths now: their total may equal the defaults', when the
+            // change handler that fits them would not run.
+            win.invoke_fit_columns();
+        }
+        let mut l = playoutlog::PlayoutLog::new(win);
+        l.show(&self.core, &self.core.snapshot());
+        // Where it was last closed, if that is still on a screen; else over the window.
+        match self.log_place.filter(|(p, _)| window::on_a_screen(ui.window(), *p)) {
+            Some((p, z)) => {
+                // Placed first, then sized: on a screen of another scale Windows
+                // rescales a window as it moves there.
+                l.win.window().set_position(p);
+                l.win.window().set_size(z);
+            }
+            None => window::place_over(l.win.window(), ui.window(), 640.0, 480.0),
+        }
+        let _ = l.win.show();
+        window::finish_tool(&l.win, &ui);
+        self.playout_log = Some(l);
+    }
+
+    /// Opens a cart's Speed Bar, or brings it to the front. With four open, the oldest
+    /// closes first.
+    fn open_speed_bar(&mut self, id: Uuid) {
+        if let Some(b) = self.speed_bars.iter().find(|b| b.id == id) {
+            let _ = b.win.show();
+            return;
+        }
+        let (Ok(win), Some(ui)) = (crate::SpeedBarWindow::new(), self.ui.upgrade()) else {
+            return;
+        };
+        if self.speed_bars.len() >= speedbar::MAX_OPEN {
+            let old = self.speed_bars.remove(0);
+            let _ = old.win.hide();
+        }
+        settings::share_theme!(ui, win);
+        win.set_window_icon(window::icon());
+        window::remember_menu();
+        wire_speed_bar(&win, &self.me, id);
+        let mut b = speedbar::SpeedBar::new(win, id);
+        b.show(&self.core.snapshot());
+        // Side by side across the main window's lower part, one place per bar.
+        let n = self.speed_bars.len() as f32;
+        let s = ui.window().scale_factor();
+        let (pos, size) = (ui.window().position(), ui.window().size());
+        let x = pos.x as f32 / s + 24.0 + n * 380.0;
+        let y = (pos.y as f32 + size.height as f32) / s - 200.0 - 120.0;
+        b.win
+            .window()
+            .set_position(slint::LogicalPosition::new(x, y.max(0.0)));
+        let _ = b.win.show();
+        window::finish_fixed_tool(&b.win, &ui);
+        self.speed_bars.push(b);
+    }
+
+    /// Opens Session Settings, at a section if given, or brings it to the front.
+    fn open_session_settings(&mut self, section: Option<i32>) {
+        if let Some(s) = &self.session_settings {
+            if let Some(i) = section {
+                s.win.set_section(i);
+            }
+            let _ = s.win.show();
+            return;
+        }
+        let (Ok(win), Some(ui)) = (crate::SessionSettingsWindow::new(), self.ui.upgrade()) else {
+            return;
+        };
+        settings::share_theme!(ui, win);
+        win.set_window_icon(window::icon());
+        if let Some(i) = section {
+            win.set_section(i);
+        }
+        window::remember_menu();
+        wire_session_settings(&win, &self.me);
+        let mut s = settings::SessionSettings::new(win);
+        s.set_outputs(self.core.prefs.effective_outputs());
+        s.show(&self.core.snapshot());
+        // As Settings: as tall as its first page, the rest scroll, centred each time.
+        s.win.window().set_size(slint::LogicalSize::new(660.0, 556.0));
+        let was = s.win.get_section();
+        s.win.set_section(0);
+        let general = s.win.get_wanted();
+        s.win.set_section(was);
+        let h = window::settings_height(ui.window(), general, 556.0);
+        s.win.window().set_size(slint::LogicalSize::new(660.0, h));
+        window::centre_on_screen(s.win.window(), ui.window(), 660.0, h);
+        let _ = s.win.show();
+        window::finish_fixed_tool(&s.win, &ui);
+        self.session_settings = Some(s);
+    }
+
+    /// The close button of Settings (`session` false) or Session Settings. Outputs not
+    /// applied are dropped.
+    fn close_tool(&mut self, session: bool) {
+        if session {
+            self.session_settings = None;
+        } else if self.settings.take().is_some() {
+            self.core.save_prefs();
+        }
+        self.not_typing();
+    }
+
+    fn close_quick_edit(&mut self) {
+        // Learn started from quick edit ends with it.
+        if let Some(id) = self.quick_edit {
+            let mut c = self.lock();
+            if c.learning().is_some_and(|l| l.cart == id) {
+                c.cancel_learn();
+            }
+        }
+        self.picker.close();
+        self.quick_edit = None;
+        self.qe_cart = None;
+        self.qe_seen = None;
+        self.qe_soft = false;
+        self.not_typing();
+    }
+
+    /// A text field that had the keyboard is gone (its panel closed), and it reports no
+    /// focus loss when it is removed: hot keys and arrows work again.
+    fn not_typing(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<TextCommand>().set_typing(false);
+        }
+    }
+
+    /// Shows the panel again from the cart's current settings (after a change made
+    /// outside the panel's own fields, e.g. a reset or undo).
+    /// Show the panel's own edit (a colour, a toggle) once it lands, without rebuilding
+    /// the panel, so it does not fade in again.
+    fn qe_refresh(&mut self) {
+        self.qe_soft = true;
+    }
+
+    fn show_quick_edit(&mut self, ui: &MainWindow, snap: &Snapshot) {
+        let cart = self
+            .quick_edit
+            .filter(|_| self.edit_mode)
+            .and_then(|id| snap.project.cart(id).cloned());
+        let Some(cart) = cart else {
+            if self.quick_edit.take().is_some() || ui.get_qe_gen().row_count() > 0 {
+                self.close_quick_edit();
+                ui.set_qe_gen(ModelRc::default());
+            }
+            return;
+        };
+        // The hotkey, MIDI note and Learn: shown as they change, without rebuilding the panel.
+        let (k, m) = bubble_core::view::key_and_midi_names(&cart, &snap.project);
+        let keys = (
+            k.join("  "),
+            m.join("  "),
+            snap.learning.is_some_and(|l| l.cart == cart.id),
+        );
+        if keys != self.qe_keys {
+            self.qe_keys = keys.clone();
+            let mut q = ui.get_qe();
+            q.hotkey = keys.0.into();
+            q.midi = keys.1.into();
+            q.learning = keys.2;
+            ui.set_qe(q);
+        }
+        if self.qe_soft && self.qe_cart.as_ref() == Some(&cart) {
+            self.qe_soft = false;
+            self.qe_seen = Some(cart.clone());
+            ui.set_qe(model::quick_edit(&self.core, snap, &cart));
+            return;
+        }
+        // Rebuild the panel only when the cart changed from outside it, so typing in
+        // it is never interrupted.
+        if self.qe_seen.as_ref() == Some(&cart) {
+            return;
+        }
+        self.qe_seen = Some(cart.clone());
+        if self.qe_cart.as_ref() == Some(&cart) {
+            return;
+        }
+        self.qe_cart = Some(cart.clone());
+        ui.set_qe(model::quick_edit(&self.core, snap, &cart));
+        self.qe_gen += 1;
+        ui.set_qe_gen(ModelRc::new(VecModel::from(vec![self.qe_gen])));
+    }
+
+    fn qe_edit(&mut self, intents: &mut Vec<Intent>, f: impl FnOnce(&mut Cart)) {
+        let Some(cart) = self.qe_cart.clone() else {
+            return;
+        };
+        let mut c = cart.clone();
+        f(&mut c);
+        if c != cart {
+            self.qe_cart = Some(c.clone());
+            intents.push(Intent::ReplaceCart(c));
+        }
+    }
+
+    fn qe_choice(&mut self, field: &str, idx: i32, intents: &mut Vec<Intent>) {
+        let Some(cart) = self.qe_cart.clone() else {
+            return;
+        };
+        let idx = idx.max(0) as usize;
+        match field {
+            "output" => self.qe_edit(intents, |c| c.output = bubble_project::output_letter(idx)),
+            "fade" => {
+                let default = self.lock().project().settings.default_fade_out_ms;
+                let (_, values, _) = model::fade_choices(&cart, default);
+                if let Some(v) = values.get(idx).copied() {
+                    let curve = cart.fade_out.map(|f| f.curve).unwrap_or_default();
+                    self.qe_edit(intents, |c| {
+                        c.fade_out = v.map(|ms| FadeSpec {
+                            curve,
+                            ..FadeSpec::ms(ms)
+                        })
+                    });
+                }
+            }
+            "group" => {
+                let group = (idx > 0)
+                    .then(|| self.lock().project().groups.get(idx - 1).map(|g| g.id))
+                    .flatten();
+                self.qe_edit(intents, |c| c.group = group);
+            }
+            _ => {}
+        }
+    }
+
+    fn qe_action(&mut self, action: &str, intents: &mut Vec<Intent>) {
+        let Some(id) = self.quick_edit else { return };
+        let at = self.lock().project().cart_position(id);
+        match action {
+            "done" => self.close_quick_edit(),
+            // Quick edit closes once Cart Setup is on screen (see `open_setup`), so
+            // nothing disappears before it appears.
+            "setup" => {
+                self.close_qe_after_setup = true;
+                self.open_setup(id);
+                if self.setup.as_ref().is_none_or(|s| s.id != id) {
+                    self.close_qe_after_setup = false;
+                    self.close_quick_edit();
+                }
+            }
+            // Quick edit stays open: the key or note learned shows in it.
+            "learn" => {
+                let learning = self.lock().learning().is_some_and(|l| l.cart == id);
+                intents.push(if learning {
+                    Intent::CancelLearn
+                } else {
+                    Intent::LearnDefault(id)
+                });
+            }
+            "clear-key" => intents.push(Intent::ClearBindings(id, Some(true))),
+            "clear-midi" => intents.push(Intent::ClearBindings(id, Some(false))),
+            "replace" => {
+                if let Some((page, row, col)) = at {
+                    self.files.request(Purpose::Assign {
+                        page,
+                        row,
+                        col,
+                        many: false,
+                    });
+                }
+                self.close_quick_edit();
+            }
+            "copy" => {
+                let clip = self.lock().copy_cart(id);
+                self.clipboard = clip;
+                self.close_quick_edit();
+            }
+            // As the Edit menu's Cut: the cart is kept for Paste and its cell is cleared.
+            "cut" => {
+                let clip = self.lock().cut_cart(id);
+                self.clipboard = clip;
+                if let Some((p, r, c)) = at {
+                    intents.push(Intent::ClearCell(p, r, c));
+                    self.selected = None;
+                }
+                self.close_quick_edit();
+            }
+            "paste" => {
+                if let Some((p, r, c)) = at
+                    && let Some(clip) = self.paste_clip()
+                {
+                    intents.push(Intent::Paste(p, r, c, clip));
+                }
+                self.close_quick_edit();
+            }
+            "delete" => {
+                if let Some((p, r, c)) = at {
+                    intents.push(Intent::ClearCell(p, r, c));
+                    self.selected = None;
+                }
+                self.close_quick_edit();
+            }
+            "gain-reset" => {
+                self.qe_edit(intents, |c| c.gain_db = 0.0);
+                self.qe_refresh();
+            }
+            "pick-colour" => {
+                if let (Some(ui), Some(cart)) = (self.ui.upgrade(), self.qe_cart.as_ref()) {
+                    let [r, g, b] = model::parse_rgb(cart.color.as_deref())
+                        .unwrap_or(model::DEFAULT_CART_COLOR);
+                    self.picker.open((r, g, b), ui.window());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- dialogs ----
+
+    fn current_dialog(&self, quiet: bool) -> Option<Dialog> {
+        let p = &self.core.prompts;
+        if p.error.is_some() {
+            Some(Dialog::Error)
+        } else if self.setup_close_ask {
+            Some(Dialog::SetupClose)
+        } else if self.confirm_close {
+            Some(Dialog::ConfirmClose)
+        } else if self.confirm_quit {
+            Some(Dialog::ConfirmQuit)
+        } else if !p.recover.is_empty() {
+            Some(Dialog::Recover)
+        } else if p.confirm_discard.is_some() {
+            Some(Dialog::ConfirmDiscard)
+        } else if p.confirm_change.is_some() {
+            Some(Dialog::ConfirmChange)
+        } else if p.import_choice.is_some() {
+            Some(Dialog::ImportChoice)
+        } else if p.volume_low.is_some() && quiet {
+            Some(Dialog::VolumeLow)
+        } else if self.ask_audio && p.new_session.is_some() {
+            Some(Dialog::AudioFiles)
+        } else if p.new_session.is_some() {
+            Some(Dialog::NewSession)
+        } else if self.delete_page.is_some() {
+            Some(Dialog::DeletePage)
+        } else if self.clear_log {
+            Some(Dialog::ClearLog)
+        } else if self.about {
+            Some(Dialog::About)
+        } else if self.relink {
+            Some(Dialog::Relink)
+        } else if self.needs_session() {
+            Some(Dialog::Start)
+        } else {
+            None
+        }
+    }
+
+    /// Nothing open, being opened or imported, and nothing on the grid.
+    fn needs_session(&self) -> bool {
+        if self.first_tick
+            || !self.started
+            || self.start_answered
+            || self.start_in_progress()
+        {
+            return false;
+        }
+        !self.session_open()
+    }
+
+    /// A session is open, or something is on the grid.
+    fn session_open(&self) -> bool {
+        let c = self.lock();
+        c.path().is_some() || c.project().carts().next().is_some()
+    }
+
+    /// Something chosen from the Start box (or the menus) is under way: a file panel, a
+    /// session opening or coming in, an import, New Session being filled in.
+    fn start_in_progress(&self) -> bool {
+        self.core.opening.is_some()
+            || self.core.open_at_start.is_some()
+            || self.core.job.is_some()
+            || self.core.session_loading()
+            || self.core.files.in_progress()
+            || self.core.prompts.new_session.is_some()
+    }
+
+    /// After the Start box was answered: it may come back once a session has opened and
+    /// closed again, or when what was chosen came to nothing (a panel cancelled), after
+    /// 1 s with nothing in progress (a file panel's answer is taken in on the next frame,
+    /// so the only gap is one frame). It used to come back at once, behind the Open panel,
+    /// and the session then loaded behind it (2026-11-29, Surface Pro 7).
+    fn rearm_start(&mut self) {
+        if !self.start_answered {
+            return;
+        }
+        if self.start_in_progress() {
+            self.start_idle = None;
+        } else if self.session_open() {
+            self.start_answered = false;
+            self.start_idle = None;
+        } else if self
+            .start_idle
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            >= Duration::from_secs(1)
+        {
+            self.start_answered = false;
+            self.start_idle = None;
+        }
+    }
+
+    fn show_dialog(&mut self, ui: &MainWindow, snap: &Snapshot) {
+        self.rearm_start();
+        // A session set to Convert to WAV converts without asking (chosen with it).
+        if let Some(files) = self.core.prompts.convert_offer.take() {
+            self.core.start_conversion(files);
+        }
+        // Alerts nobody asked for (low volume after a device came back, a background
+        // check's warning) wait until nothing has played for a couple of seconds and no
+        // session is loading: a modal then would lock the tiles mid-show. Meanwhile the
+        // status line carries them.
+        let playing = snap
+            .runtime
+            .values()
+            .any(|r| matches!(r.state, Cs::Playing | Cs::Stopping));
+        let quiet = !playing
+            && self.last_playing.elapsed() >= Duration::from_secs(2)
+            && !self.core.session_loading();
+        if quiet {
+            self.core.release_held();
+        }
+        let d = self.current_dialog(quiet);
+        self.dialog = d;
+        let busy = self.alerts.is_open() || self.save_open || self.core.files.is_open();
+        // New Session, Save As, Import: the system Save panel.
+        if d == Some(Dialog::NewSession) {
+            if !busy && let Some(ns) = &self.core.prompts.new_session {
+                let (title, button) = match ns.then {
+                    AfterCreate::Import(_) => ("Import into a New Session", "Import"),
+                    AfterCreate::SaveAs => ("Save Session As", "Save"),
+                    _ => ("New Session", "Create"),
+                };
+                let req = savepanel::Request {
+                    title: title.into(),
+                    button: button.into(),
+                    name: ns.name.clone(),
+                    location: ns.location.clone(),
+                    ask_audio: !matches!(ns.then, AfterCreate::SaveAs),
+                };
+                self.save_open = true;
+                let tx = self.save_tx.clone();
+                let wake = self.core.repaint.clone();
+                savepanel::show(
+                    req,
+                    ui.window(),
+                    Box::new(move |c| {
+                        let _ = tx.send(c);
+                        wake();
+                    }),
+                );
+            }
+            return;
+        }
+        // The system's own alert; one at a time, never over a file dialog.
+        if let Some(d) = d
+            && !busy
+        {
+            let alert = self.native_alert(d, snap);
+            self.alert_for = Some(d);
+            self.alerts
+                .show(alert, ui.window(), self.core.repaint.clone());
+        }
+    }
+
+    /// The prompt as a native alert. Buttons keep `dialog_button`'s order: the system
+    /// puts Cancel last itself (NSAlert, TaskDialog).
+    fn native_alert(&self, d: Dialog, snap: &Snapshot) -> Alert {
+        let p = &self.core.prompts;
+        let session = || {
+            snap.path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .map_or("Untitled".to_string(), |n| n.to_string_lossy().to_string())
+        };
+        let buttons = |v: &[String]| v.to_vec();
+        match d {
+            Dialog::Error => {
+                let (title, info) = headline(p.error.as_deref().unwrap_or_default());
+                Alert {
+                    title,
+                    info,
+                    buttons: buttons(&["OK".into(), name("Copy Details", "Copy details")]),
+                    error: true,
+                    ..Default::default()
+                }
+            }
+            Dialog::ConfirmQuit => {
+                let playing = snap
+                    .runtime
+                    .values()
+                    .filter(|r| {
+                        matches!(
+                            r.state,
+                            bubble_control::CartState::Playing
+                                | bubble_control::CartState::Stopping
+                        )
+                    })
+                    .count();
+                // "Quit" on a Mac, "Exit" on Windows, as each names closing an app.
+                let quit = if cfg!(target_os = "macos") {
+                    "Quit"
+                } else {
+                    "Exit"
+                };
+                Alert {
+                    title: format!("{quit} BubbleWorks?"),
+                    info: match playing {
+                        0 => String::new(),
+                        1 => "1 cart is playing and will stop.".into(),
+                        n => format!("{n} carts are playing and will stop."),
+                    },
+                    buttons: buttons(&[quit.into(), "Cancel".into()]),
+                    // Nothing will be lost: Bubble's logo, not a warning sign. Carts
+                    // playing keep the warning (they will stop).
+                    logo: playing == 0,
+                    ..Default::default()
+                }
+            }
+            Dialog::ConfirmChange => {
+                let s = session();
+                // The question is always about this session (it closes first) and the
+                // button is the verb, so they agree.
+                let (title, button) = match p.confirm_change.as_ref() {
+                    Some(PendingAction::Restore(_)) => (
+                        format!("Replace \u{201c}{s}\u{201d} with the backup?"),
+                        "Restore".into(),
+                    ),
+                    _ => (format!("Close \u{201c}{s}\u{201d}?"), name("Close", "Close")),
+                };
+                let playing = snap
+                    .runtime
+                    .values()
+                    .filter(|r| {
+                        matches!(
+                            r.state,
+                            bubble_control::CartState::Playing
+                                | bubble_control::CartState::Stopping
+                        )
+                    })
+                    .count();
+                let playing = match playing {
+                    0 => String::new(),
+                    1 => "1 cart is playing and will stop.".into(),
+                    n => format!("{n} carts are playing and will stop."),
+                };
+                Alert {
+                    title,
+                    info: playing,
+                    buttons: buttons(&[button, "Cancel".into()]),
+                    ..Default::default()
+                }
+            }
+            Dialog::ConfirmClose | Dialog::ConfirmDiscard => Alert {
+                title: if cfg!(target_os = "macos") {
+                    format!(
+                        "Do you want to save the changes you made to \u{201c}{}\u{201d}?",
+                        session()
+                    )
+                } else {
+                    format!("Do you want to save changes to {}?", session())
+                },
+                info: name(
+                    "Your changes will be lost if you don\u{2019}t save them.",
+                    "",
+                ),
+                buttons: buttons(&[
+                    "Save".into(),
+                    "Cancel".into(),
+                    name("Don\u{2019}t Save", "Don\u{2019}t save"),
+                ]),
+                ..Default::default()
+            },
+            Dialog::Recover => {
+                let (file, project) = p.recover.first().cloned().unwrap_or_default();
+                let n = project
+                    .as_deref()
+                    .unwrap_or(file.as_path())
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                Alert {
+                    title: format!("Restore unsaved changes to \u{201c}{n}\u{201d}?"),
+                    info: "BubbleWorks closed before they were saved. Restoring doesn\u{2019}t change \
+                           the session file until you save."
+                        .into(),
+                    buttons: buttons(&[
+                        "Restore".into(),
+                        name("Discard Changes", "Discard changes"),
+                    ]),
+                    destructive: Some(1),
+                    ..Default::default()
+                }
+            }
+            Dialog::ImportChoice => {
+                let n = p
+                    .import_choice
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                Alert {
+                    title: format!("Import \u{201c}{n}\u{201d}?"),
+                    info: "Add its carts to the open session, or start a new session from it."
+                        .into(),
+                    buttons: buttons(&[
+                        name("Add to This Session", "Add to this session"),
+                        "Cancel".into(),
+                        name("New Session\u{2026}", "Start a new session\u{2026}"),
+                    ]),
+                    links: true,
+                    ..Default::default()
+                }
+            }
+            Dialog::AudioFiles => {
+                let n = p
+                    .new_session
+                    .as_ref()
+                    .map(|ns| ns.name.clone())
+                    .unwrap_or_default();
+                Alert {
+                    title: format!("How should \u{201c}{n}\u{201d} keep its audio files?"),
+                    info: "Convert to WAV converts each file once, when it is added, so the \
+                           session opens faster on slower computers. Playback is the same \
+                           either way."
+                        .into(),
+                    buttons: vec![
+                        name("Keep as Imported", "Keep as imported"),
+                        name("Convert to WAV", "Convert to WAV"),
+                    ],
+                    links: true,
+                    ..Default::default()
+                }
+            }
+            Dialog::Start => Alert {
+                title: "Start with a session".into(),
+                info: "BubbleWorks keeps its carts and audio in a session. Create a new one, or \
+                       open one you already have."
+                    .into(),
+                buttons: vec![
+                    name("New Session\u{2026}", "New session\u{2026}"),
+                    "Open\u{2026}".into(),
+                    name("Quit", "Exit"),
+                ],
+                links: true,
+                logo: true,
+                ..Default::default()
+            },
+            Dialog::SetupClose => {
+                let n = self
+                    .setup
+                    .as_ref()
+                    .map(|s| bubble_control::display_label(&s.draft, &snap.project))
+                    .unwrap_or_default();
+                Alert {
+                    title: format!("Keep the changes to \u{201c}{n}\u{201d}?"),
+                    info: "You changed this cart\u{2019}s setup and have not pressed OK.".into(),
+                    buttons: vec!["Keep".into(), "Cancel".into(), "Discard".into()],
+                    destructive: Some(2),
+                    ..Default::default()
+                }
+            }
+            Dialog::VolumeLow => {
+                let low = p.volume_low.clone().unwrap_or_default();
+                let list = low
+                    .iter()
+                    .map(|(n, d)| format!("{n}: {d}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let one = low.len() == 1;
+                Alert {
+                    title: if one {
+                        "Set the output\u{2019}s volume to full?".into()
+                    } else {
+                        "Set the outputs\u{2019} volume to full?".into()
+                    },
+                    info: list,
+                    buttons: buttons(&[
+                        name("Set to Full", "Set to full"),
+                        name("Leave It", "Leave it"),
+                        name("Don\u{2019}t Check", "Don\u{2019}t check"),
+                    ]),
+                    ..Default::default()
+                }
+            }
+            Dialog::About => Alert {
+                title: format!("BubbleWorks {}", env!("CARGO_PKG_VERSION")),
+                info: "A cart player for live playout.\n\n\
+                       Made with Slint (slint.dev), and built on open-source libraries: \
+                       Acknowledgements lists them with their licences.\n\n\
+                       BubbleWorks is free software under the GNU General Public License, \
+                       version 3 or later."
+                    .into(),
+                buttons: buttons(&["OK".into(), "Acknowledgements".into()]),
+                // Bubble's logo, not a warning sign: About is not a warning.
+                logo: true,
+                ..Default::default()
+            },
+            Dialog::ClearLog => Alert {
+                title: if cfg!(target_os = "macos") {
+                    "Clear the Playout Log?".into()
+                } else {
+                    "Clear the playout log?".into()
+                },
+                info: "Its entries are not kept anywhere else.".into(),
+                buttons: buttons(&["Clear".into(), "Cancel".into()]),
+                destructive: Some(0),
+                ..Default::default()
+            },
+            Dialog::DeletePage => {
+                let page = self.delete_page.unwrap_or(0);
+                let n = snap
+                    .project
+                    .pages
+                    .get(page)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                Alert {
+                    title: format!("Delete the page \u{201c}{n}\u{201d}?"),
+                    info: "Its carts are deleted with it. You can undo this.".into(),
+                    buttons: buttons(&["Delete".into(), "Cancel".into()]),
+                    destructive: Some(0),
+                    ..Default::default()
+                }
+            }
+            Dialog::Relink => {
+                let names: Vec<String> = snap
+                    .missing
+                    .iter()
+                    .filter_map(|a| snap.project.asset(*a))
+                    .map(|a| {
+                        let f = std::path::Path::new(&a.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| a.path.clone());
+                        format!("\u{201c}{f}\u{201d}")
+                    })
+                    .collect();
+                let n = names.len();
+                let list = match n {
+                    0 => String::new(),
+                    1 => names[0].clone(),
+                    2 => format!("{} and {}", names[0], names[1]),
+                    _ => format!("{}, {} and {} more", names[0], names[1], n - 2),
+                };
+                Alert {
+                    title: if n == 1 {
+                        "1 audio file is missing.".into()
+                    } else {
+                        format!("{n} audio files are missing.")
+                    },
+                    info: if n == 1 {
+                        format!("{list} was moved, renamed or deleted.")
+                    } else {
+                        format!(
+                            "{list}. Locate one and BubbleWorks also finds others that moved with it."
+                        )
+                    },
+                    buttons: buttons(&[name("Locate\u{2026}", "Locate\u{2026}"), "Later".into()]),
+                    ..Default::default()
+                }
+            }
+            _ => Alert::default(),
+        }
+    }
+
+    /// The Save panel closed: create the session there, or ask Audio files first.
+    fn save_chosen(&mut self, choice: Option<savepanel::Choice>, intents: &mut Vec<Intent>) {
+        let Some(c) = choice else {
+            self.core.prompts.new_session = None;
+            return;
+        };
+        let Some(dir) = c.path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        // The name as typed (a Mac panel may add no extension; drop one if it did).
+        let typed = c
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let name = typed.strip_suffix(".bubble").unwrap_or(&typed).to_string();
+        self.core.set_session_location(dir);
+        let Some(ns) = &mut self.core.prompts.new_session else {
+            return;
+        };
+        ns.name = name;
+        let ask = !matches!(ns.then, AfterCreate::SaveAs);
+        match c.convert {
+            Some(wav) => {
+                ns.convert_to_wav = wav;
+                self.create_new_session(intents);
+            }
+            None if ask => self.ask_audio = true,
+            None => self.create_new_session(intents),
+        }
+    }
+
+    /// Creates the session; if that fails (a session already there), says why.
+    fn create_new_session(&mut self, intents: &mut Vec<Intent>) {
+        self.core.create_session(intents);
+        if let Some(ns) = self.core.prompts.new_session.take() {
+            let why = ns.error.unwrap_or_default();
+            self.core.prompts.error = Some(format!(
+                "BubbleWorks couldn\u{2019}t create the session \u{201c}{}\u{201d}.\n{why}",
+                ns.name
+            ));
+        }
+    }
+
+    /// A native alert was answered: the same as pressing that button in the prompt.
+    fn alert_answer(&mut self, d: Dialog, i: usize, intents: &mut Vec<Intent>) {
+        self.dialog = Some(d);
+        match d {
+            Dialog::Error => {
+                if i == 1
+                    && let Some(text) = &self.core.prompts.error
+                    && let Ok(mut c) = arboard::Clipboard::new()
+                {
+                    let _ = c.set_text(text.clone());
+                }
+                self.core.prompts.error = None;
+            }
+            Dialog::Recover => self.dialog_row(0, i, intents),
+            Dialog::SetupClose => {
+                self.setup_close_ask = false;
+                match i {
+                    0 => self.close_setup(true, intents),
+                    2 => self.close_setup(false, intents),
+                    _ => {}
+                }
+            }
+            Dialog::Start => {
+                self.start_answered = true;
+                self.start_idle = None;
+                // A session came in while the box was up (opened from Explorer, say):
+                // the answer no longer applies, and the box just goes.
+                if self.session_open() || self.start_in_progress() {
+                    log_info("Start box answered while a session was opening or open: answer ignored");
+                } else {
+                    match i {
+                        0 => self
+                            .core
+                            .begin_new_session(String::new(), AfterCreate::Empty),
+                        1 => self.core.files.request(Purpose::Open),
+                        _ => self.quit_after_apply(),
+                    }
+                }
+            }
+            Dialog::AudioFiles => {
+                self.ask_audio = false;
+                if let Some(ns) = &mut self.core.prompts.new_session {
+                    ns.convert_to_wav = i == 1;
+                    self.create_new_session(intents);
+                }
+            }
+            Dialog::Relink => {
+                // Locate… opens the Open panel for the first missing file; whatever is
+                // still missing after it stays in the status line (click to come back).
+                self.relink = false;
+                let snap = self.core.snapshot();
+                if i == 0
+                    && let Some(a) = snap.missing.first()
+                {
+                    let file = snap
+                        .project
+                        .asset(*a)
+                        .map(|x| {
+                            std::path::Path::new(&x.path)
+                                .file_name()
+                                .map_or(x.path.clone(), |n| n.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_default();
+                    self.core.files.request_titled(
+                        Purpose::Relink(*a),
+                        format!("Locate \u{201c}{file}\u{201d}"),
+                    );
+                }
+            }
+            _ => self.dialog_button(i, intents),
+        }
+    }
+
+    fn dialog_button(&mut self, idx: usize, intents: &mut Vec<Intent>) {
+        let Some(d) = self.dialog else { return };
+        let snap = self.core.snapshot();
+        let p = &mut self.core.prompts;
+        match (d, idx) {
+            (Dialog::Error, _) => p.error = None,
+            (Dialog::ConfirmClose, 0) => {
+                self.confirm_close = false;
+                if snap.path.is_some() {
+                    // Quits once it is safely written (`tick`), and not if that fails.
+                    intents.push(Intent::Save);
+                    self.core.after_save = Some(AfterSave::Quit);
+                } else {
+                    // Untitled: Save As first; quitting is left to the operator.
+                    self.core.save_or_save_as(&snap, intents);
+                }
+            }
+            (Dialog::ConfirmClose, 2) => {
+                self.confirm_close = false;
+                self.core.discard_on_exit = true;
+                self.quit_after_apply();
+            }
+            (Dialog::ConfirmClose, _) => self.confirm_close = false,
+            (Dialog::ConfirmQuit, 0) => {
+                log_info("quit question answered: quit");
+                self.confirm_quit = false;
+                self.quit_after_apply();
+            }
+            (Dialog::ConfirmQuit, _) => {
+                log_info("quit question answered: stay");
+                self.confirm_quit = false;
+            }
+            (Dialog::ConfirmChange, i) => {
+                if let Some(action) = p.confirm_change.take()
+                    && i == 0
+                {
+                    self.core.perform(action, intents);
+                }
+            }
+            (Dialog::ConfirmDiscard, i) => {
+                let action = p.confirm_discard.take();
+                if let Some(action) = action {
+                    match i {
+                        0 => {
+                            // An untitled session goes to the Save panel first; it is
+                            // not closed meanwhile.
+                            let untitled = snap.path.is_none();
+                            self.core.save_or_save_as(&snap, intents);
+                            if !untitled {
+                                // Follows once it is safely written, and not if that
+                                // fails, so the changes are still there.
+                                self.core.after_save = Some(AfterSave::Perform(action));
+                            } else if !matches!(
+                                action,
+                                PendingAction::Close | PendingAction::Browse
+                            ) {
+                                self.core.perform(action, intents);
+                            }
+                        }
+                        2 => self.core.perform(action, intents),
+                        _ => {}
+                    }
+                }
+            }
+            (Dialog::ImportChoice, i) => {
+                if let Some(path) = p.import_choice.take() {
+                    match i {
+                        0 => {
+                            self.core.end_change();
+                            self.core.import_into_current(path);
+                        }
+                        2 => self.core.request_chosen(
+                            PendingAction::Import(path),
+                            &snap,
+                            intents,
+                        ),
+                        _ => self.core.end_change(),
+                    }
+                }
+            }
+            // The Save panel answers these (save_chosen, alert_answer).
+            (Dialog::NewSession | Dialog::AudioFiles | Dialog::Start | Dialog::SetupClose, _) => {}
+            (Dialog::Relink, _) => self.relink = false,
+            (Dialog::VolumeLow, i) => match i {
+                0 => self.core.set_full_volume(),
+                2 => {
+                    p.volume_low = None;
+                    self.core.prefs.skip_volume_check = true;
+                    self.core.save_prefs();
+                }
+                _ => p.volume_low = None,
+            },
+            (Dialog::About, i) => {
+                self.about = false;
+                if i == 1 {
+                    open_acknowledgements();
+                }
+            }
+            (Dialog::ClearLog, i) => {
+                self.clear_log = false;
+                if i == 0 {
+                    self.lock().clear_log();
+                    let snap = self.core.snapshot();
+                    if let Some(l) = &mut self.playout_log {
+                        l.cleared(&self.core, &snap);
+                    }
+                }
+            }
+            (Dialog::DeletePage, i) => {
+                if let Some(p) = self.delete_page.take()
+                    && i == 0
+                {
+                    intents.push(Intent::RemovePage(p));
+                }
+            }
+            (Dialog::Recover, _) => {}
+        }
+    }
+
+    fn dialog_row(&mut self, row: usize, action: usize, _intents: &mut Vec<Intent>) {
+        match self.dialog {
+            Some(Dialog::Recover) => {
+                let Some((file, project)) = self.core.prompts.recover.get(row).cloned() else {
+                    return;
+                };
+                if action == 0 {
+                    match bubble_project::io::load(file.as_path()) {
+                        Ok(p) => {
+                            let mut c = self.lock();
+                            c.replace_project(p, project.clone());
+                            c.set_dirty();
+                            drop(c);
+                            self.core.note_session();
+                        }
+                        Err(e) => self.core.prompts.error = Some(format!("Could not restore: {e}")),
+                    }
+                    self.selected = None;
+                } else {
+                    let _ = std::fs::remove_file(&file);
+                }
+                self.core.prompts.recover.remove(row);
+                // A restored untitled recovery file is no longer needed once loaded.
+                if action == 0 && project.is_none() {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+            Some(Dialog::Relink) => {
+                let snap = self.core.snapshot();
+                if let Some(a) = snap.missing.get(row) {
+                    self.files.request(Purpose::Relink(*a));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Quits once this callback's intents (a save) are applied.
+    fn quit_after_apply(&mut self) {
+        self.allow_close = true;
+        let w = self.ui.clone();
+        slint::Timer::single_shot(Duration::from_millis(1), move || {
+            if let Some(ui) = w.upgrade() {
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            }
+        });
+    }
+
+    // ---- the window ----
+
+    fn track_place(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        // Opening maximised (Windows): the place it opens at is not the one to keep.
+        if window::restore_pending() {
+            return;
+        }
+        if let Some(p) = window::place(&ui)
+            && self.place.update(&mut self.core, p)
+        {
+            self.core.save_prefs();
+        }
+    }
+
+    /// Repaints the whole window twice. After a minimise and restore the software
+    /// renderer otherwise kept stale areas (seen on Windows with the prototype).
+    fn full_redraw(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_redraw_nonce(ui.get_redraw_nonce() + 1);
+        let w = self.ui.clone();
+        slint::Timer::single_shot(Duration::from_millis(60), move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_redraw_nonce(ui.get_redraw_nonce() + 1);
+            }
+        });
+    }
+
+    /// Files dropped from Finder or Explorer: a session opens (or imports); audio is
+    /// assigned from the cell under the pointer, or the first empty cell.
+    fn finish_drop(&mut self, intents: &mut Vec<Intent>) {
+        self.drag_hover = false;
+        let dropped = std::mem::take(&mut self.drops);
+        if self.core.session_loading() {
+            return;
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        let snap = self.core.snapshot();
+        let ext_in = |p: &PathBuf, list: &[&str]| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| list.contains(&e.to_ascii_lowercase().as_str()))
+        };
+        if let Some(p) = dropped.iter().find(|p| ext_in(p, OPEN_EXTS)) {
+            self.core.open_any(p.clone(), &snap, intents);
+            return;
+        }
+        let mut files: Vec<PathBuf> = dropped
+            .into_iter()
+            .filter(|p| ext_in(p, AUDIO_EXTS))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            return;
+        }
+        let at = window::pointer_in_window(&ui);
+        let target = at
+            .map(|(x, y)| ui.invoke_cell_at(x, y))
+            .and_then(|idx| self.cell_pos(idx));
+        log_info(&format!(
+            "{} file(s) dropped at {at:?}: cell {target:?}",
+            files.len()
+        ));
+        match target.or_else(|| first_empty_cell(&snap.project, snap.page)) {
+            Some((p, r, c)) => self.core.assign_into_session(p, r, c, files),
+            None => self.core.prompts.error = Some("This page is full.".into()),
+        }
+    }
+
+    fn on_exit(&mut self) {
+        // Quitting may wait on edits being kept: not a stall.
+        crate::stall::stop();
+        // Slint runs until the last window has gone: every one of Bubble's closes too.
+        if let Some(s) = self.setup.take() {
+            let _ = s.win.hide();
+        }
+        if let Some(s) = self.settings.take() {
+            let _ = s.win.hide();
+        }
+        if let Some(s) = self.session_settings.take() {
+            let _ = s.win.hide();
+        }
+        if let Some(l) = self.playout_log.take() {
+            let _ = l.win.hide();
+        }
+        for b in self.speed_bars.drain(..) {
+            let _ = b.win.hide();
+        }
+        if self.exited {
+            return;
+        }
+        self.exited = true;
+        if let Some(ui) = self.ui.upgrade()
+            && let Some(p) = window::place(&ui)
+        {
+            self.place.update(&mut self.core, p);
+        }
+        if self.place.pending() {
+            self.core.save_prefs();
+        }
+        // Work still waiting on a slow folder gets a moment to land: edits, so they are
+        // in the autosave, and a New Session, so its folder is not left without its file.
+        // This holds for "Don't save" too. Whatever is left after that is logged. The
+        // main window goes first (the others closed above), so quitting does not look
+        // frozen while it waits (B-009).
+        if self.core.has_unapplied_work()
+            && let Some(ui) = self.ui.upgrade()
+        {
+            let _ = ui.hide();
+        }
+        self.core.settle(Duration::from_secs(4));
+        if self.core.discard_on_exit {
+            self.core.remove_autosave();
+        } else {
+            if self.core.has_unapplied_work() {
+                log_info("quitting with edits still waiting on the disk");
+            }
+            self.core.write_autosave();
+        }
+        self.core.finish_writes();
+    }
+}
+
+/// Replaces only the rows that changed (all of them if the length changed).
+fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    if model.row_count() != rows.len() {
+        model.set_vec(rows);
+        return;
+    }
+    for (i, r) in rows.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&r) {
+            model.set_row_data(i, r);
+        }
+    }
+}
+
+const USER_GUIDE: &str = "https://github.com/amsound/BubbleWorks/blob/main/docs/user-guide.md";
+
+/// The licences file that comes with every download, beside BubbleWorks.exe or BubbleWorks.app;
+/// the list on the web when it is not there (a build from source).
+fn open_acknowledgements() {
+    const FILE: &str = "THIRD-PARTY-LICENSES.txt";
+    let exe = std::env::current_exe().ok();
+    // BubbleWorks.exe's folder; BubbleWorks.app/Contents/MacOS/BubbleWorks → the app's folder.
+    let dir = exe.as_deref().and_then(|e| {
+        if cfg!(target_os = "macos") {
+            e.ancestors().nth(4)
+        } else {
+            e.parent()
+        }
+    });
+    match dir.map(|d| d.join(FILE)).filter(|f| f.is_file()) {
+        Some(f) => bubble_core::dialogs::open(&f.to_string_lossy()),
+        None => bubble_core::dialogs::open(
+            "https://github.com/amsound/BubbleWorks/blob/main/docs/acknowledgements.md",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod dashed_square_tests {
+    use super::dashed_square;
+
+    /// Each quarter of the outline holds the same whole number of dashes, so the corners
+    /// match and the pattern closes without a seam.
+    #[test]
+    fn dashes_divide_into_four_equal_quarters() {
+        for side in [44.0, 56.0, 68.0] {
+            let path = dashed_square(side);
+            let dashes = path.matches('M').count();
+            assert_eq!(dashes % 4, 0, "{side}: {dashes} dashes");
+            if let Ok(dir) = std::env::var("BUBBLE_DASH_SVG") {
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{w}' viewBox='0 0 {side} {side}'><rect width='100%' height='100%' fill='white'/><path d='{path}' stroke='black' stroke-width='1' fill='none'/></svg>",
+                    w = side * 8.0
+                );
+                std::fs::write(format!("{dir}/dash-{side}.svg"), svg).unwrap();
+            }
+        }
+    }
+}

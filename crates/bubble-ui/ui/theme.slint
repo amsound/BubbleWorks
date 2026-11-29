@@ -1,0 +1,634 @@
+// Colours, light and dark, and the small building blocks every part of the window uses.
+
+import { LineEdit } from "std-widgets.slint";
+// Cascadia Mono (SIL OFL 1.1), built in so every machine draws readouts alike.
+import "fonts/CascadiaMono.ttf";
+
+// A row of a native menu (context menus, pop-up buttons).
+export struct PopupRow {
+    id: int,
+    text: string,
+    enabled: bool,
+    // A pop-up button's current choice.
+    checked: bool,
+}
+
+export global Theme {
+    // 0 follow the system, 1 light, 2 dark (`Prefs.appearance`).
+    in-out property <int> appearance;
+    // Set from the window system's theme (winit), kept current while running.
+    in-out property <bool> system-dark: true;
+    out property <bool> dark: appearance == 2 || (appearance == 0 && system-dark);
+
+    // Windows: Cart Setup, Settings, Session Settings (and quick edit's card), from the
+    // window design pass of 2026-10-29. Contrast checked on the Surface at 150%.
+    out property <color> window-bg: dark ? #1f2125 : #f3f5f8;
+    out property <color> card: dark ? #2a2d33 : #ffffff;
+    out property <color> card-border: dark ? #3a3f48 : #d5dae2;
+    out property <color> control: dark ? #383c44 : #eef1f5;
+    out property <color> control-border: dark ? #838b99 : #7f8a9c;
+    out property <color> field: dark ? #15171a : #ffffff;
+    out property <color> danger-text: dark ? #ff8d86 : #b3202a;
+    out property <color> danger-border: dark ? #cf6a70 : #d99ba0;
+    out property <color> warning: dark ? #ffb340 : #9a5b00;
+    // Something going well (the Playout Log's "Playing"): Windows' success green.
+    out property <color> ok-text: dark ? #6ccb5f : #0f7b0f;
+    // The waveform: its background, the trim flags and the readouts (LCD panels stay
+    // dark in both appearances: they are instruments).
+    out property <color> wave-bg: dark ? #0c0d10 : #ffffff;
+    out property <color> trim-flag: dark ? #ffd60a : #8a5a00;
+    out property <color> lcd: #121417;
+    out property <color> bar-bg: dark ? #24272c : #dde1e6;
+    // The page bar (docs/pagebar-spec.md, colours revised 2026-10-28). The cart panel
+    // is the main window's background behind the carts; the page shown takes it too.
+    out property <color> strip: dark ? #07080a : #bcc4d1;
+    out property <color> cart-panel: dark ? #22252b : #f4f6f9;
+    out property <color> tab-on-text: dark ? #ffffff : #15171b;
+    // Dark: no fill, the bar shows through the outline.
+    out property <color> tab-off: dark ? transparent : #cdd4de;
+    out property <color> tab-off-border: dark ? #626a79 : #5f6b80;
+    out property <color> tab-off-text: dark ? #c3c9d4 : #141a24;
+    // Something plays on another page (board "Page bar final", 2026-11-27): green,
+    // 8.6:1 or better on dark, 3.6:1 or better on light.
+    out property <color> tab-dot: dark ? #3ddc84 : #157a38;
+    // Edit, Page and All: neutral buttons, Edit amber when on and a deeper amber while
+    // held (1.4:1 apart, shade only), All red; each with a 1 px line in the tab border
+    // colour (3.7:1 dark, 3.1:1 light against the bar).
+    out property <color> bar-button: dark ? #2b2f36 : #cdd4de;
+    out property <color> bar-button-text: dark ? #e8ebf0 : #15171b;
+    out property <color> bar-button-line: dark ? #626a79 : #5f6b80;
+    // Status warnings in the bar keep the amber they had as EDIT's label.
+    out property <color> edit-off-text: dark ? #f0a030 : #6b3c00;
+    out property <color> edit-on: #f0a030;
+    out property <color> edit-held: #d9820f;
+    out property <color> edit-on-text: #1a1200;
+    out property <color> all-stop: #b3202a;
+    out property <color> bar-divider: dark ? #3a3f48 : #8c97aa;
+    out property <color> empty-tile: dark ? #363a40 : #d5dae0;
+    out property <color> empty-mark: dark ? #6a7078 : #8a929c;
+    out property <color> button: control;
+    out property <color> button-hover: dark ? #42464f : #e4e8ee;
+    out property <color> text: dark ? #eceef2 : #1c1f23;
+    out property <color> weak-text: dark ? #a9afb9 : #566070;
+    out property <color> panel: card;
+    out property <color> panel-border: control-border;
+    out property <color> hover: button-hover;
+
+    // The system's accent colour, set from Rust and followed while Bubble runs: on a
+    // Mac the accent itself; on Windows its palette, a lighter shade in dark appearance
+    // and a deeper one in light, as Windows 11's own controls use them.
+    in-out property <color> accent-base: #0a84ff;
+    in-out property <color> accent-light: #4cc2ff;
+    in-out property <color> accent-deep: #0067c0;
+    // Buttons that are on, OK, sliders, switches, focus, text selection, the waveform.
+    out property <color> accent: mac ? accent-base : dark ? accent-light : accent-deep;
+    // Text and icons on the accent.
+    out property <color> on-accent: mac ? #ffffff : dark ? #000000 : #ffffff;
+    out property <color> current-tab: #2f5f9a;
+    out property <color> stop-all: #b02020;
+    out property <color> edit-mode: #f09a2a;
+    out property <color> show-mode: #3cb371;
+    out property <color> warn: #f09a2a;
+    out property <color> error: #e53935;
+    out property <color> select: #80c0ff;
+    out property <color> playing: #ffd82e;
+    out property <color> ending: #ff5a3c;
+    out property <color> fading: #a855f7;
+    out property <color> learning: #ff40ff;
+    out property <color> drop: #ffff00;
+    out property <color> rerouted: #ffb020;
+
+    // Running on macOS (set from Rust): Mac shapes and sizes, else Windows ones.
+    in-out property <bool> mac;
+    // The window's default font family (fonts.rs).
+    in-out property <string> ui-font;
+    // A monospaced face for readouts (Cart Setup's LCD): Cascadia Mono, else Consolas.
+    in-out property <string> mono-font: "Cascadia Mono";
+    // Quick edit and the busy popover. Dark: Cart Setup's background, so the same
+    // controls look the same in both.
+    out property <color> popover: card;
+    out property <color> popover-edge: dark ? #7b8391 : #8a929e;
+    // The double ring round the cart quick edit belongs to: the inner band parts it from
+    // the cart's colour, whatever that is.
+    out property <color> ring-inner: dark ? #000000 : #ffffff;
+    out property <color> ring-outer: dark ? #ffffff : #1c1f23;
+    // The ring's outer line: 2 dp on dark; 3 dp on light, where a dark line on a light
+    // ground reads lighter than the white one on dark (the same weight to the eye).
+    out property <length> ring-outer-width: dark ? 2px : 3px;
+    // Quick edit's Delete.
+    out property <color> danger-fill: dark ? #3d2326 : #fdecec;
+    out property <color> danger-edge: dark ? #cf6a70 : #d99ba0;
+    out property <color> danger-icon: dark ? #ff8d86 : #b3202a;
+}
+
+// Copy, cut, paste, undo, redo and select-all from the menus, for whichever text
+// field has the keyboard (the macOS menu takes ⌘C etc. before the field sees them).
+export global TextCommand {
+    in-out property <int> seq;
+    in-out property <string> name;
+    // A text field has the keyboard: hot keys and arrow keys leave it alone.
+    in-out property <bool> typing;
+}
+
+// A text field that tells the app when it has the keyboard.
+export component Field inherits LineEdit {
+    // The field gained or lost the keyboard.
+    callback focus-changed(bool);
+    property <int> seq: TextCommand.seq;
+    changed has-focus => {
+        TextCommand.typing = self.has-focus;
+        self.focus-changed(self.has-focus);
+    }
+    changed seq => {
+        if self.has-focus {
+            if TextCommand.name == "copy" {
+                self.copy();
+            } else if TextCommand.name == "cut" {
+                self.cut();
+            } else if TextCommand.name == "paste" {
+                self.paste();
+            } else if TextCommand.name == "undo" {
+                self.undo();
+            } else if TextCommand.name == "redo" {
+                self.redo();
+            } else if TextCommand.name == "select-all" {
+                self.select-all();
+            }
+        }
+    }
+}
+
+// A flat button sized for touch, never taking the keyboard (so Space and Return stay
+// hot keys).
+export component FlatButton inherits Rectangle {
+    in property <string> text;
+    in property <color> fill: Theme.button;
+    in property <color> text-color: Theme.text;
+    in property <length> font-size: 14px;
+    in property <bool> bold: true;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked;
+    border-radius: 5px;
+    preferred-width: label.preferred-width + 24px;
+    min-height: 28px;
+    background: !enabled ? fill.transparentize(50%) : ta.pressed ? fill.darker(25%) : ta.has-hover ? fill.brighter(12%) : fill;
+    label := Text {
+        text: root.text;
+        color: root.enabled ? root.text-color : root.text-color.transparentize(50%);
+        font-size: root.font-size;
+        // Semibold: the buttons read clearly without pulling the eye from the carts.
+        font-weight: root.bold ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        width: parent.width - 8px;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A dialog or panel frame.
+export component Panel inherits Rectangle {
+    background: Theme.panel;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.panel-border;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: #00000070;
+}
+
+export struct IconFiles {
+    f12: image,
+    f16: image,
+    f20: image,
+    f24: image,
+    // Files drawn on the pixel grid for 150 %: 12, 20 and 24 dp are 18, 30 and 36 px
+    // there (16 dp is 24 px, its own Fluent size). Only where a design has straight
+    // lines that would fall between pixels if scaled.
+    f18: image,
+    f30: image,
+    f36: image,
+}
+
+// An icon of a size class (`dp`: 12, 16, 20 or 24), drawn at exactly `dp` (rounded to
+// whole physical pixels), centred. Its box is `dp` square. The file, at 100, 150 and
+// 200 %: at 150 % one drawn for that size if the icon has it (f18, f24, f30, f36),
+// otherwise the class's own file at its size times the scale, the same design as at
+// 100 %. At other scales or sizes, the file whose size, or twice it, is nearest
+// (ties to the larger).
+export component SvgIcon inherits Rectangle {
+    in property <IconFiles> files;
+    in property <length> dp: 16px;
+    in property <color> colour: Theme.text;
+    // The 12 dp class has 12 px files (only used at scales other than 100, 150 and
+    // 200 %, which pick by the class's own file).
+    in property <bool> has12: false;
+    width: root.dp;
+    height: root.dp;
+    property <float> t: root.dp / 1phx;
+    pure function d(c: float) -> float {
+        return abs(c - root.t) - c / 100000;
+    }
+    // The class (12, 16, 20 or 24) and the screen's scale (physical pixels per dp).
+    property <int> base: round(root.dp / 1px);
+    property <float> k: root.t / max(1, root.base);
+    property <bool> at150: abs(root.k - 1.5) < 0.01;
+    property <bool> whole: abs(root.k - 1) < 0.01 || root.at150 || abs(root.k - 2) < 0.01;
+    out property <int> px: root.at150 && root.base == 12 && root.files.f18.width > 0 ? 18
+        : root.at150 && root.base == 16 && root.files.f24.width > 0 ? 24
+        : root.at150 && root.base == 20 && root.files.f30.width > 0 ? 30
+        : root.at150 && root.base == 24 && root.files.f36.width > 0 ? 36
+        : root.whole && root.base == 12 && root.files.f12.width > 0 ? 12
+        : root.whole && root.base == 16 && root.files.f16.width > 0 ? 16
+        : root.whole && root.base == 20 && root.files.f20.width > 0 ? 20
+        : root.whole && root.base == 24 && root.files.f24.width > 0 ? 24
+        : (root.has12 && d(12) <= d(16)) ? 12
+        : d(16) <= d(20) ? 16 : d(20) <= d(24) ? 20 : d(24) <= d(32) ? 24
+        : d(32) <= d(40) ? 32 : d(40) <= d(48) ? 40 : 48;
+    // Drawn smaller than its file, for a glyph whose ink fills more of its canvas
+    // than the others' (Fluent's hand and warning): whole physical pixels still.
+    in property <float> shrink: 1;
+    // Always drawn at the declared size in physical pixels (an SVG is drawn sharp at
+    // any size); the file chosen above only sets which optical size's design is used.
+    property <int> drawn: round(root.t * root.shrink);
+    Image {
+        width: root.drawn * 1phx;
+        height: root.drawn * 1phx;
+        x: round((root.width - self.width) / 2 / 1phx) * 1phx;
+        y: round((root.height - self.height) / 2 / 1phx) * 1phx;
+        source: root.px == 18 ? root.files.f18 : root.px == 30 ? root.files.f30
+            : root.px == 36 ? root.files.f36
+            : root.px == 12 ? root.files.f12 : (root.px == 16 || root.px == 32) ? root.files.f16
+            : (root.px == 20 || root.px == 40) ? root.files.f20 : root.files.f24;
+        image-fit: fill;
+        colorize: root.colour;
+    }
+}
+
+// Icons used by the shared parts here (and re-exported through cs.slint).
+export global ThemeIcons {
+    // An output not set up on this computer: Fluent's warning.
+    out property <IconFiles> warning: {
+        f12: @image-url("icons/fluent/warning_12_regular.svg"),
+        f16: @image-url("icons/fluent/warning_16_regular.svg"),
+        f20: @image-url("icons/fluent/warning_20_regular.svg"),
+        f24: @image-url("icons/fluent/warning_24_regular.svg"),
+    };
+    // Fluent's add (+), dismiss (x) and chevrons, for the shared parts and Settings.
+    out property <IconFiles> add: {
+        f12: @image-url("icons/fluent/add_12_regular.svg"),
+        f16: @image-url("icons/fluent/add_16_regular.svg"),
+        f20: @image-url("icons/fluent/add_20_regular.svg"),
+        f24: @image-url("icons/fluent/add_24_regular.svg"),
+        f18: @image-url("icons/fluent/add_18_regular.svg"),
+        f30: @image-url("icons/fluent/add_30_regular.svg"),
+    };
+    out property <IconFiles> dismiss: {
+        f12: @image-url("icons/fluent/dismiss_12_regular.svg"),
+        f16: @image-url("icons/fluent/dismiss_16_regular.svg"),
+        f20: @image-url("icons/fluent/dismiss_20_regular.svg"),
+        f24: @image-url("icons/fluent/dismiss_24_regular.svg"),
+    };
+    // Fluent's timer, beside the Speed Bar's x0 and x1 times.
+    out property <IconFiles> timer: {
+        f12: @image-url("icons/fluent/timer_12_regular.svg"),
+        f16: @image-url("icons/fluent/timer_16_regular.svg"),
+        f20: @image-url("icons/fluent/timer_20_regular.svg"),
+        f24: @image-url("icons/fluent/timer_24_regular.svg"),
+    };
+    out property <IconFiles> chevron-down: {
+        f12: @image-url("icons/fluent/chevron_down_12_regular.svg"),
+        f16: @image-url("icons/fluent/chevron_down_16_regular.svg"),
+        f20: @image-url("icons/fluent/chevron_down_20_regular.svg"),
+        f24: @image-url("icons/fluent/chevron_down_24_regular.svg"),
+    };
+    // Fluent's hand (outline), on Page and All.
+    out property <IconFiles> hand-right: {
+        f16: @image-url("icons/fluent/hand_right_16_regular.svg"),
+        f20: @image-url("icons/fluent/hand_right_20_regular.svg"),
+        f24: @image-url("icons/fluent/hand_right_24_regular.svg"),
+    };
+    out property <IconFiles> chevron-up: {
+        f12: @image-url("icons/fluent/chevron_up_12_regular.svg"),
+        f16: @image-url("icons/fluent/chevron_up_16_regular.svg"),
+        f20: @image-url("icons/fluent/chevron_up_20_regular.svg"),
+        f24: @image-url("icons/fluent/chevron_up_24_regular.svg"),
+    };
+}
+
+// A flat, system-like push button (Slint's own Mac style draws gradients). Mac: 24 px,
+// translucent grey, the main button solid blue. Windows 11: 32 px, outlined, the main
+// button in the accent colour with dark text.
+// A pop-up button: the current choice and a chevron. A click asks for the choices
+// (`open`, with where the menu goes in the window), shown as a native menu.
+export component PopButton inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index;
+    // A warning triangle before the chevron (an output not set up on this computer).
+    in property <bool> warn;
+    callback open(length, length);
+    property <bool> mac: Theme.mac;
+    height: mac ? 22px : 32px;
+    // A Mac pop-up button is as wide as its choice; Windows fills the row.
+    horizontal-stretch: mac ? 0 : 1;
+    preferred-width: row.preferred-width;
+    max-width: mac ? row.preferred-width : 100000px;
+    border-radius: mac ? 5px : 4px;
+    background: ta.pressed ? Theme.text.transparentize(mac ? 78% : 86%) : mac ? Theme.text.transparentize(88%) : ta.has-hover ? Theme.button-hover : Theme.control;
+    border-width: mac ? 0px : 1px;
+    border-color: Theme.control-border;
+    row := HorizontalLayout {
+        padding-left: mac ? 9px : 11px;
+        padding-right: mac ? 7px : 11px;
+        spacing: 8px;
+        Text {
+            text: root.model[root.current-index];
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.warn: SvgIcon {
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            files: ThemeIcons.warning;
+            dp: 16px;
+            colour: Theme.warning;
+        }
+        // Mac: the up/down chevron of a pop-up button, drawn; Windows: Fluent's
+        // drop-down chevron.
+        if mac: Path {
+            width: 9px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 9;
+            viewbox-height: 12;
+            commands: "M1.5 4.5L4.5 1.5L7.5 4.5M1.5 7.5L4.5 10.5L7.5 7.5";
+            stroke: Theme.text.transparentize(25%);
+            stroke-width: 1.3px;
+            fill: transparent;
+        }
+        if !mac: SvgIcon {
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            files: ThemeIcons.chevron-down;
+            dp: 12px;
+            has12: true;
+            colour: Theme.text.transparentize(25%);
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            // A Mac pop-up menu opens over its button (so it never runs off the bottom);
+            // Windows opens it below.
+            root.open(root.absolute-position.x, Theme.mac ? root.absolute-position.y : root.absolute-position.y + root.height + 3px);
+        }
+    }
+}
+
+// A time whose digits keep their place as they change: each character in its own
+// cell (Slint draws no tabular figures). `chars` from Rust, one string per character.
+export component Clock inherits HorizontalLayout {
+    in property <[string]> chars;
+    in property <length> size: 17px;
+    in property <int> weight: 400;
+    in property <color> colour: Theme.text;
+    spacing: 0;
+    // A figure's height at this size, for the ∞.
+    fig := Text {
+        width: 0;
+        text: "0";
+        font-size: root.size;
+        font-weight: root.weight;
+        color: transparent;
+    }
+    for c in root.chars: Text {
+        text: c;
+        // ∞ (Main of a cart in sections) is drawn larger, as tall as the figures,
+        // and wider.
+        // Cells sized to the system font's figures: San Francisco's are wider than Segoe
+        // UI's (0.55 em), which spread out in the Mac's cells.
+        width: (c == ":" || c == ".") ? root.size * 0.3 : (c == "−" || c == "-") ? root.size * (Theme.mac ? 0.48 : 0.4) : c == "∞" ? root.size * 1.85 : c == "@" ? root.size * 0.95 : root.size * (Theme.mac ? 0.62 : 0.57);
+        font-size: c == "∞" ? root.size * 1.8 : root.size;
+        // Without making the line taller than the figures' (and the figures still
+        // centred in whatever height the clock is given).
+        min-height: c == "∞" ? 0px : fig.preferred-height;
+        max-height: c == "∞" ? fig.preferred-height : 100000px;
+        // Light: drawn this large, the figures' weight looks heavy.
+        font-weight: c == "∞" ? 300 : root.weight;
+        color: root.colour;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component SysButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    // Red text on a red tint (Delete).
+    in property <bool> destructive;
+    // An icon before the text (a 16-unit path), e.g. Delete's bin.
+    in property <string> icon;
+    // The icon's drawn size (its path stays 16 units across).
+    in property <length> icon-size: 16px;
+    // Space either side of the words (none for the narrow − and + of the trims).
+    in property <length> pad: Theme.mac ? 11px : 12px;
+    // A button that stays down (Sections): outlined and worded in the accent.
+    in property <bool> on;
+    // What a screen reader says (and a tip shows) for a button with an icon only.
+    in property <string> label;
+    // A mouse pointer is over it (for a tip). Not a finger: after a tap the button
+    // stays "hovered" where the finger was, and a tip then appeared while tapping
+    // other things. Until a mouse moves over it, it counts as touched.
+    out property <bool> hovered: ta.has-hover && !root.by-touch;
+    property <bool> by-touch: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    height: Theme.mac ? 24px : 32px;
+    // Never narrower than its words: button text does not wrap.
+    min-width: row.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: Theme.mac ? 6px : 4px;
+    border-width: on ? 1.5px : primary || (Theme.mac && !destructive) ? 0px : 1px;
+    border-color: on ? Theme.accent : destructive ? Theme.danger-border : Theme.control-border;
+    background: destructive ? Theme.danger-text.transparentize(ta.has-hover ? 80% : 88%)
+        : primary ? Theme.accent.darker(ta.pressed ? 15% : 0%)
+        : Theme.mac ? Theme.text.transparentize(ta.pressed ? 76% : ta.has-hover ? 82% : 87%)
+        : ta.has-hover ? Theme.button-hover : Theme.control;
+    opacity: enabled ? 1 : 0.45;
+    row := HorizontalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: 6px;
+        alignment: center;
+        if root.icon != "": Path {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.icon;
+            stroke: root.destructive ? Theme.danger-text : Theme.text;
+            stroke-width: 1.3px;
+            fill: transparent;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: Theme.mac ? 13px : 14px;
+            font-weight: root.primary || root.destructive || root.on ? 600 : 400;
+            color: root.destructive ? Theme.danger-text : root.primary ? Theme.on-accent : root.on ? Theme.accent : Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.move || e.kind == PointerEventKind.down {
+                root.by-touch = e.touch-finger-id != 0;
+            }
+        }
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A small round ✕ that clears the thing beside it.
+export component ClearX inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+    width: 18px;
+    height: 18px;
+    border-radius: 9px;
+    background: ta.pressed ? Theme.text.transparentize(65%) : ta.has-hover ? Theme.text.transparentize(75%) : Theme.text.transparentize(85%);
+    accessible-role: button;
+    accessible-label: label;
+    SvgIcon {
+        files: ThemeIcons.dismiss;
+        dp: 12px;
+        has12: true;
+        colour: Theme.text;
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A slider drawn like the system's (a Mac slider, or Windows 11's with its accent dot).
+// Pressing the track jumps there; the knob drags from where it was taken. Two presses
+// on the knob within 400 ms (a double-click, or a double tap on a touch screen) put it
+// back to its default (`reset`); on the track they only move it. With `log-scale` the
+// middle of the track is the geometric mean (Speed: 25% · 100% · 400%). With
+// `centre-mark`, a short line marks the middle (0 dB, centre pan, 100%).
+export component SetupSlider inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <bool> log-scale;
+    in property <bool> centre-mark;
+    callback changed(float);
+    callback reset();
+    property <float> pos: clamp(log-scale ? log(value / minimum, 2) / log(maximum / minimum, 2) : (value - minimum) / (maximum - minimum), 0, 1);
+    property <length> knob: Theme.mac ? 18px : 20px;
+    property <length> knob-x: (self.width - knob) * pos;
+    property <length> grab;
+    // When the knob was last pressed (a second press soon after resets), and a reset
+    // happening: the rest of that press does not move the knob.
+    property <duration> knob-down-at: -10s;
+    property <bool> resetting;
+    // Windows: as tall as a drop-down (32 px), a finger's target; the Mac's is smaller.
+    height: Theme.mac ? 22px : 32px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+    accessible-role: slider;
+    accessible-value: value;
+
+    function set-from(x: length) {
+        let p = clamp((x - root.grab) / max(1px, root.width - root.knob), 0, 1);
+        let v = root.log-scale ? root.minimum * pow(root.maximum / root.minimum, p) : root.minimum + p * (root.maximum - root.minimum);
+        root.value = v;
+        root.changed(v);
+    }
+
+    Rectangle {
+        x: root.knob / 2;
+        width: root.width - root.knob;
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.text.transparentize(Theme.mac ? 80% : 60%);
+    }
+    if root.centre-mark: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 1px;
+        height: 12px;
+        background: Theme.text.transparentize(45%);
+    }
+    Rectangle {
+        x: root.knob / 2;
+        width: root.knob-x;
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: root.knob-x;
+        y: (parent.height - self.height) / 2;
+        width: root.knob;
+        height: root.knob;
+        border-radius: self.width / 2;
+        background: Theme.mac ? #f2f2f2 : (Theme.dark ? #454545 : #ffffff);
+        border-width: Theme.mac ? 0px : 1px;
+        border-color: Theme.panel-border;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000070;
+        if !Theme.mac: Rectangle {
+            width: ta.pressed ? 10px : ta.has-hover ? 14px : 12px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Theme.accent;
+            animate width { duration: 100ms; }
+        }
+    }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                // A finger is wider than the pointer: the knob is easier to hit by touch.
+                let slack = e.touch-finger-id != 0 ? 10px : 2px;
+                let on-knob = self.mouse-x >= root.knob-x - slack && self.mouse-x <= root.knob-x + root.knob + slack;
+                root.resetting = false;
+                if on-knob {
+                    if animation-tick() - root.knob-down-at < 400ms {
+                        root.knob-down-at = -10s;
+                        root.resetting = true;
+                        root.reset();
+                    } else {
+                        root.knob-down-at = animation-tick();
+                        root.grab = self.mouse-x - root.knob-x;
+                    }
+                } else {
+                    root.knob-down-at = -10s;
+                    root.grab = root.knob / 2;
+                    root.set-from(self.mouse-x);
+                }
+            }
+        }
+        moved => {
+            if self.pressed && !root.resetting {
+                root.set-from(self.mouse-x);
+            }
+        }
+    }
+}

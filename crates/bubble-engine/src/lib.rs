@@ -14,6 +14,7 @@ mod decode;
 pub mod device;
 #[cfg(windows)]
 mod device_rate;
+pub mod device_volume;
 pub mod engine;
 pub mod loader;
 pub mod markers;

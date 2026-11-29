@@ -99,12 +99,17 @@ pub struct Prefs {
     /// The page bar at the top of the window instead of the bottom.
     pub bar_top: bool,
     /// The Settings and Session Settings windows' heights: as tall as the tallest
-    /// section seen, so they open showing everything.
-    pub settings_height: Option<f32>,
-    pub session_settings_height: Option<f32>,
+    /// section seen, so they open showing everything (Settings: not counting Audio
+    /// status's details; renamed from `settings_height`, which counted them; Session
+    /// Settings' from `session_settings_height`, which had no upper limit).
+    pub settings_tallest: Option<f32>,
+    pub session_settings_tallest: Option<f32>,
     /// Seconds before the end that a playing cart turns red; 0 is off, `None` 3 s.
     /// (Sessions saved before it moved here keep theirs in `settings.extra`, unused.)
     pub ending_warning_s: Option<f32>,
+    /// Don't check that the system volume of each output device is at full when it
+    /// opens (on by default).
+    pub skip_volume_check: bool,
     /// How a playing cart shows its progress: 0 a bar along the bottom, 1 a dial by
     /// the time, 2 the countdown only.
     pub tile_progress: u8,
@@ -129,7 +134,7 @@ pub struct Prefs {
 }
 
 fn dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("app", "Bubble", "Bubble").map(|d| d.config_dir().to_path_buf())
+    crate::dirs::config_dir()
 }
 
 pub fn path() -> Option<PathBuf> {

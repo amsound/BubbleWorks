@@ -157,6 +157,53 @@ fn peak_bytes(frames: u64, channels: u16, source_rate: u32, engine_rate: u32) ->
     }
 }
 
+/// Float samples back to 16-bit with triangular dither (one bit, the usual for going
+/// down to 16-bit), so the rounding is noise at the 16-bit floor, not distortion.
+fn dithered_i16(samples: &[f32]) -> Vec<i16> {
+    // A small fixed-seed generator: the same file always gives the same samples.
+    let mut state: u32 = 0x9E37_79B9;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as f32 / u32::MAX as f32
+    };
+    samples
+        .iter()
+        .map(|x| {
+            let tpdf = next() - next();
+            (x * 32768.0 + tpdf).round().clamp(-32768.0, 32767.0) as i16
+        })
+        .collect()
+}
+
+/// As [`dithered_i16`], to 24-bit (the dither is one 24-bit step).
+fn dithered_i24(samples: &[f32]) -> Vec<i32> {
+    let mut state: u32 = 0x9E37_79B9;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as f32 / u32::MAX as f32
+    };
+    samples
+        .iter()
+        .map(|x| {
+            let tpdf = next() - next();
+            (x * 8_388_608.0 + tpdf).round().clamp(-8_388_608.0, 8_388_607.0) as i32
+        })
+        .collect()
+}
+
+/// Whether every sample is exactly a 24-bit value (24-bit PCM, FLAC or ALAC, in any
+/// container: packed, in 32-bit words, big-endian AIFF all decode to the same values).
+fn is_24_bit(samples: &[f32]) -> bool {
+    samples.iter().all(|x| {
+        let v = x * 8_388_608.0;
+        v == v.round() && (-8_388_608.0..=8_388_607.0).contains(&v)
+    })
+}
+
 /// Whether every sample is exactly a 16-bit value (16-bit PCM, FLAC or ALAC). Lossy
 /// and 24-bit audio fails at its first sample or so, so this is cheap when false.
 fn is_16_bit(samples: &[f32]) -> bool {
@@ -231,16 +278,39 @@ pub fn load_for_engine_limited(
         frames: decoded.frames() as u64,
     };
     let resampled = decoded.sample_rate != engine_rate;
+    // A 16-bit source is held as 16-bit, as the file is: exact when it is already at
+    // the engine rate, and at the source's own depth (with dither) when it had to be
+    // resampled (a 44.1 kHz file in a 48 kHz show). Half the memory of float either
+    // way. 24-bit sources are held as 24-bit the same way (below); float and lossy
+    // audio stays 32-bit float.
+    let source_16 = is_16_bit(&decoded.samples);
+    let source_24 = !source_16 && is_24_bit(&decoded.samples);
     let decoded = resample(decoded, engine_rate)?;
-    // 16-bit (or narrower) sources not resampled are held as 16-bit: exact, and half
-    // the memory. Resampled, 24-bit, float and lossy audio stays 32-bit float.
-    let buf = if !resampled && is_16_bit(&decoded.samples) {
+    let in_range = || decoded.samples.iter().all(|x| x.abs() <= 8_388_607.0 / 8_388_608.0);
+    let buf = if source_16 && !resampled {
         let ints = decoded
             .samples
             .iter()
             .map(|x| (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
             .collect();
         SampleBuffer::from_interleaved_i16(engine_rate, decoded.channels, ints)
+    } else if source_16 && decoded.samples.iter().all(|x| x.abs() <= 32767.0 / 32768.0) {
+        // Not when resampling took a peak past full scale (a loud master's peaks
+        // between samples become real ones): 16-bit would clip it, float keeps it.
+        SampleBuffer::from_interleaved_i16(engine_rate, decoded.channels, dithered_i16(&decoded.samples))
+    } else if source_24 && (!resampled || in_range()) {
+        // 24-bit likewise: exact at the engine rate, dithered at 24-bit when resampled
+        // (float on a peak past full scale). B-060.
+        let ints = if resampled {
+            dithered_i24(&decoded.samples)
+        } else {
+            decoded
+                .samples
+                .iter()
+                .map(|x| (x * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32)
+                .collect()
+        };
+        SampleBuffer::from_interleaved_i24(engine_rate, decoded.channels, ints)
     } else {
         SampleBuffer::from_interleaved(engine_rate, decoded.channels, decoded.samples)
     };
@@ -429,6 +499,13 @@ pub fn read_head(
             .map(|x| (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
             .collect();
         SampleBuffer::from_interleaved_i16(engine_rate, d.channels(), ints)
+    } else if !d.resampled() && is_24_bit(&samples) {
+        // Exact, so it still joins the streamed audio seamlessly.
+        let ints = samples
+            .iter()
+            .map(|x| (x * 8_388_608.0).round() as i32)
+            .collect();
+        SampleBuffer::from_interleaved_i24(engine_rate, d.channels(), ints)
     } else {
         SampleBuffer::from_interleaved(engine_rate, d.channels(), samples)
     };

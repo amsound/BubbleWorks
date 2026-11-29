@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/logo.svg" width="96" alt="Bubble logo">
+  <img src="assets/logo.svg" width="96" alt="BubbleWorks logo">
 </p>
 
-<h1 align="center">Bubble</h1>
+<h1 align="center">BubbleWorks</h1>
 
 <p align="center">
-  A cart player for live playout on Windows and macOS.<br>
+  A cart player for live playout on Windows.<br>
   Named for the director's call for "bubble".
 </p>
 
@@ -17,16 +17,16 @@
 
 <table>
   <tr>
-    <td><img src="docs/images/main-windows-light.png" alt="Bubble on Windows, light appearance, carts playing"></td>
-    <td><img src="docs/images/main-mac-dark.png" alt="Bubble on macOS, dark appearance, carts playing"></td>
+    <td><img src="docs/images/main-windows-light.png" alt="BubbleWorks, light appearance, carts playing"></td>
+    <td><img src="docs/images/main-windows-dark.png" alt="BubbleWorks, dark appearance, carts playing"></td>
   </tr>
   <tr>
-    <td align="center">Windows</td>
-    <td align="center">macOS</td>
+    <td align="center">Light</td>
+    <td align="center">Dark</td>
   </tr>
 </table>
 
-Bubble plays audio from a wall of carts, from a mouse, a touch screen, hot keys or MIDI.
+BubbleWorks plays audio from a wall of carts, from a mouse, a touch screen, hot keys or MIDI.
 It is built for shows that cannot stop: a trigger never waits for the disk, and a lost
 audio device or a crash costs as little as possible. It opens SpotOn sessions and
 packages, so an existing show moves across as it is.
@@ -45,7 +45,7 @@ packages, so an existing show moves across as it is.
   Dante Virtual Soundcard included. A lost device falls back to the system output and
   returns when it is back.
 - **Self-contained sessions:** a session is a folder holding its audio, so it can be
-  copied, backed up or handed to another computer, Windows or Mac.
+  copied, backed up or handed to another computer.
 - **Safe:** autosave every 30 seconds with recovery after a crash, backups of earlier saves, a
   Playout Log, and Show mode to lock the wall during a show.
 - **SpotOn import:** sessions (`.dta`) and packages (`.pkg`) open as new sessions, or are
@@ -53,19 +53,18 @@ packages, so an existing show moves across as it is.
 
 ## Getting started
 
-1. Download the zip for your computer from [Releases](../../releases/latest) and unzip it.
-   - **Windows:** run `Bubble.exe` (x64 for Intel and AMD, arm64 for Windows on ARM).
-     The app is not signed, so SmartScreen asks first: More info, then Run anyway.
-   - **macOS:** Control-click Bubble and choose Open the first time. The app is not signed.
-2. Choose File ▸ New Session…, or open a Bubble or SpotOn session with File ▸ Open….
+1. Download the Windows zip from [Releases](../../releases/latest), unzip it and run
+   `BubbleWorks.exe`. The app is not signed, so SmartScreen asks first: More info, then
+   Run anyway.
+2. Choose File ▸ New Session…, or open a BubbleWorks or SpotOn session with File ▸ Open….
 3. Drop audio files onto the wall, and click a cart to play it.
 
 Settings ▸ Audio sets up outputs; the [user guide](docs/user-guide.md) covers the rest.
 
 <table>
   <tr>
-    <td><img src="docs/images/cart-setup-mac.png" alt="Cart Setup on macOS"></td>
-    <td><img src="docs/images/settings-windows.png" alt="Settings on Windows"></td>
+    <td><img src="docs/images/cart-setup-mac.png" alt="Cart Setup"></td>
+    <td><img src="docs/images/settings-windows.png" alt="Settings"></td>
   </tr>
   <tr>
     <td align="center">Cart Setup</td>
@@ -75,10 +74,10 @@ Settings ▸ Audio sets up outputs; the [user guide](docs/user-guide.md) covers 
 
 ## Good to know
 
-- On Windows, Bubble sets each output device it uses to its mixer rate (48 kHz by
+- On Windows, BubbleWorks sets each output device it uses to its mixer rate (48 kHz by
   default, or 44.1 kHz) so that Windows does not convert the audio again. This changes
-  the device's default format for every app, and it stays after Bubble quits.
-- Every push to `main` is built for Windows and macOS and published as the **Test build**
+  the device's default format for every app, and it stays after BubbleWorks quits.
+- Every push to `main` is built for Windows and published as the **Test build**
   pre-release, for testing only.
 
 ## Building from source
@@ -86,18 +85,18 @@ Settings ▸ Audio sets up outputs; the [user guide](docs/user-guide.md) covers 
 Rust 1.90 or later:
 
 ```bash
-cargo run --release -p bubble-slint
+cargo run --release -p bubble-ui
 ```
 
-[crates/bubble-slint](crates/bubble-slint/README.md) covers the interface, test aids and
-cross-building for Windows; [platform status](docs/platform-status.md) says what has
+[crates/bubble-ui](crates/bubble-ui/README.md) covers the interface, test aids and
+cross-building for Windows; platform status says what has
 been tested where.
 
 ## Licence
 
-Bubble's interface is made with [Slint](https://slint.dev), and Bubble is built on many
+The interface is made with [Slint](https://slint.dev), and BubbleWorks is built on many
 other open-source libraries: see [Acknowledgements](docs/acknowledgements.md).
 
-Bubble is free software: you can redistribute it and/or modify it under the terms of the
+BubbleWorks is free software: you can redistribute it and/or modify it under the terms of the
 GNU General Public License as published by the Free Software Foundation, either version 3
 of the License, or (at your option) any later version. See [LICENSE](LICENSE).

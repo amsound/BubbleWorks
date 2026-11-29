@@ -32,6 +32,8 @@ pub struct DeviceWatch {
     pub fallback: Option<String>,
     /// A missing device has reappeared; reconnect when nothing is playing.
     pub back: bool,
+    /// Which missing devices reappeared (by name as listed).
+    returned: Vec<String>,
     /// Outputs (0 = A) playing on the fallback instead of their own device.
     pub rerouted: Vec<usize>,
     pending: Option<mpsc::Receiver<Vec<String>>>,
@@ -42,6 +44,14 @@ pub struct DeviceWatch {
     again: Option<bool>,
     /// Why streams stopped, shown once the rebuild is done.
     lost: Vec<String>,
+    /// Outputs (0 = A) on the streams that stopped, and whether anything was playing
+    /// then: what "restarted" says once they are reopened.
+    restarted: Vec<usize>,
+    cut: bool,
+    /// The system default stream was kept past a reopening because carts were still
+    /// playing on it (started while the returned device was being opened): it closes
+    /// once they have finished.
+    linger: bool,
     tasks: Option<mpsc::Sender<AudioTask>>,
     /// Each stream's audio callback count and when it last rose.
     beats: Vec<(u64, Instant)>,
@@ -100,6 +110,13 @@ fn log_opened(a: &AudioOutput) {
     ));
     if let Some(n) = &a.rate_note {
         crate::log::info(&format!("audio device {}: {n}", a.device_name));
+    }
+    if let Some(v) = &a.volume {
+        crate::log::info(&format!(
+            "audio device {}: system volume {}",
+            a.device_name,
+            v.describe()
+        ));
     }
     if let Some(d) = a.device_rate.filter(|d| *d != a.sample_rate) {
         crate::log::info(&format!(
@@ -176,7 +193,8 @@ impl Core {
         // A new rate re-arms all the audio: its files are looked up on the helper thread.
         let to_resolve = {
             let c = self.lock();
-            (c.prepared_rate() != rate).then(|| (c.project().clone(), c.project_dir()))
+            // A shared handle, not a copy: copying the session held the lock.
+            (c.prepared_rate() != rate).then(|| (c.project_shared(), c.project_dir()))
         };
         let repaint = self.repaint.clone();
         let (tx, rx) = mpsc::channel();
@@ -261,7 +279,7 @@ impl Core {
             ..
         } = job;
         let ctrl = self.ctrl.clone();
-        let mut c = ctrl.lock().unwrap_or_else(|p| p.into_inner());
+        let mut c = super::Held::new(ctrl.lock().unwrap_or_else(|p| p.into_inner()));
         let engines = c.detach_engines();
         let keys = std::mem::take(&mut self.audio_keys);
         let streams = std::mem::take(&mut self.audio);
@@ -348,10 +366,29 @@ impl Core {
                 }
             }
         }
+        // The stand-in for a device that came back, with carts still playing on it
+        // (fired while the device was being opened): kept, unrouted, until they finish,
+        // never closed under them. Stops and fades still reach it (they go to every
+        // engine).
+        self.watch.linger = false;
+        if keep
+            && let Some(i) = old.iter().position(|(k, _, engine)| {
+                let mut playing = false;
+                engine.status().for_each_voice(|_| playing = true);
+                k.is_empty() && playing
+            })
+        {
+            let (k, out, engine) = old.remove(i);
+            engines.push(engine);
+            self.audio.push(out);
+            self.audio_keys.push(k);
+            self.watch.linger = true;
+        }
         retire.extend(old.into_iter().map(|(_, out, engine)| (out, engine)));
 
         self.watch.missing = failed.iter().filter(|n| !n.is_empty()).cloned().collect();
         self.watch.back = false;
+        self.watch.returned.clear();
         self.watch.rerouted.clear();
         self.watch.fallback = fallback.map(|i| self.audio[i].device_name.clone());
         if engines.is_empty() {
@@ -361,6 +398,9 @@ impl Core {
                     .cloned()
                     .unwrap_or_else(|| "no output device".into()),
             );
+            // No outputs at all: the plays on the old ones are over (the Playout Log
+            // says so, rather than showing them playing).
+            c.attach_outputs(Vec::new(), Vec::new());
         } else {
             let routes = outputs
                 .iter()
@@ -400,13 +440,39 @@ impl Core {
         }
         drop(c);
         let lost = std::mem::take(&mut self.watch.lost);
+        let restarted = std::mem::take(&mut self.watch.restarted);
+        let cut = std::mem::take(&mut self.watch.cut);
+        // A stream that died while this job ran is reopened by the job that follows:
+        // what it stopped is kept for that one to report, not lost with this one.
+        if self.watch.again.is_some() && !self.output_errors.is_empty() {
+            self.watch.lost = lost;
+            self.watch.restarted = restarted;
+            self.watch.cut = cut;
+            for e in self.output_errors.iter().chain(self.audio_error.iter()) {
+                crate::log::info(&format!("audio problem: {e}"));
+            }
+            if !retire.is_empty() {
+                self.audio_task(Box::new(move || retire_streams(retire)));
+            }
+            self.watch.beats.clear();
+            if let Some(keep) = self.watch.again.take() {
+                self.rebuild_audio(&[], keep);
+            }
+            return;
+        }
         for l in &lost {
             crate::log::info(l);
         }
-        // Reopened as it was: said for a moment. Otherwise it stays until it is sorted out.
+        // Reopened as it was: said for a moment if carts were cut off, otherwise only
+        // logged. A problem that remains stays shown until it is sorted out.
         if self.output_errors.is_empty() && self.audio_error.is_none() {
             if !lost.is_empty() {
-                self.audio_recovered = Some(Instant::now());
+                crate::log::info(&format!(
+                    "audio restarted on {} ({})",
+                    outputs_text(&restarted),
+                    if cut { "carts were playing" } else { "nothing was playing" }
+                ));
+                self.audio_recovered = Some((Instant::now(), restarted, cut));
             }
         } else {
             self.output_errors.splice(0..0, lost);
@@ -419,9 +485,75 @@ impl Core {
             self.audio_task(Box::new(move || retire_streams(retire)));
         }
         self.watch.beats.clear();
+        self.ask_volume();
         if let Some(keep) = self.watch.again.take() {
             self.rebuild_audio(&[], keep);
         }
+    }
+
+    /// Open devices whose system volume is below full or muted: (index into the
+    /// streams, device name, "-12 dB, muted").
+    pub fn volume_warnings(&self) -> Vec<(usize, String, String)> {
+        if self.prefs.skip_volume_check {
+            return Vec::new();
+        }
+        self.audio
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                a.volume
+                    .filter(|v| !v.is_full())
+                    .map(|v| (i, a.device_name.clone(), v.describe()))
+            })
+            .collect()
+    }
+
+    /// The check was turned on or off (Settings ▸ Audio): turned on, devices below full
+    /// are asked about at once.
+    pub fn volume_check_changed(&mut self) {
+        self.volume_asked.clear();
+        self.ask_volume();
+    }
+
+    /// Asks about devices below full volume, once for each set of them.
+    fn ask_volume(&mut self) {
+        let low = self.volume_warnings();
+        let names: Vec<String> = low.iter().map(|(_, n, _)| n.clone()).collect();
+        if low.is_empty() {
+            self.volume_asked.clear();
+            self.prompts.volume_low = None;
+        } else if names != self.volume_asked {
+            self.volume_asked = names;
+            self.prompts.volume_low =
+                Some(low.into_iter().map(|(_, n, d)| (n, d)).collect());
+        }
+    }
+
+    /// Sets every open device that is below full volume, or muted, to full and unmuted,
+    /// on the audio helper thread (the system can take a moment).
+    pub fn set_full_volume(&mut self) {
+        self.prompts.volume_low = None;
+        let mut ids = Vec::new();
+        for (i, _, _) in self.volume_warnings() {
+            let a = &mut self.audio[i];
+            if let Some(id) = a.device_id.clone() {
+                ids.push((a.device_name.clone(), id));
+                // As it will be; the status line clears now.
+                a.volume = Some(bubble_engine::device_volume::DeviceVolume {
+                    scalar: 1.0,
+                    db: Some(0.0),
+                    muted: false,
+                });
+            }
+        }
+        self.audio_task(Box::new(move || {
+            for (name, id) in ids {
+                match bubble_engine::device_volume::set_full(&id) {
+                    Ok(()) => crate::log::info(&format!("audio device {name}: volume set to full")),
+                    Err(e) => crate::log::info(&format!("audio device {name}: {e}")),
+                }
+            }
+        }));
     }
 
     /// Open devices the system runs at another rate than Bubble's mixer (Windows,
@@ -491,20 +623,66 @@ impl Core {
         self.watch_streams(&mut dead, &mut lost);
         if !dead.is_empty() {
             self.watch.lost.extend(lost);
+            // Which outputs these streams carried (a stream is one device), and whether
+            // carts were playing: nothing is said afterwards if nothing was cut off.
+            let outputs = self.prefs.effective_outputs();
+            let mut named = Vec::new();
+            for i in &dead {
+                if let Some(key) = self.audio_keys.get(*i) {
+                    for (j, o) in outputs.iter().enumerate() {
+                        if o.device == *key {
+                            named.push(j);
+                        }
+                    }
+                    // The system default also carries the outputs rerouted onto it.
+                    if key.is_empty() {
+                        named.extend(self.watch.rerouted.iter().copied());
+                    }
+                }
+            }
+            self.watch.restarted.extend(named);
+            self.watch.restarted.sort_unstable();
+            self.watch.restarted.dedup();
+            // Only the stopped streams count: a cart on a healthy output was not cut off.
+            // A dead engine's status still holds the voices it last played.
+            let playing = {
+                let c = self.lock();
+                dead.iter().any(|i| {
+                    c.engines().get(*i).is_some_and(|e| {
+                        let mut any = false;
+                        e.status().for_each_voice(|_| any = true);
+                        any
+                    })
+                })
+            };
+            self.watch.cut |= playing;
             self.rebuild_audio(&dead, true);
         }
 
+        // A stand-in kept for carts still playing on it: closed once they have finished.
+        if self.watch.linger && self.watch.job.is_none() && self.reconnect_cuts_nothing() {
+            self.rebuild_audio(&[], true);
+        }
         if self.watch.missing.is_empty() {
             self.watch.pending = None;
-            return None;
+            // Still watching while a kept stand-in waits for its carts.
+            return self.watch.linger.then_some(WATCH_EVERY);
         }
         // Ask for the device list off the UI thread; enumeration can be slow.
         if let Some(rx) = &self.watch.pending {
             match rx.try_recv() {
                 Ok(names) => {
                     self.watch.pending = None;
-                    if self.watch.missing.iter().any(|m| names.contains(m)) {
+                    let returned: Vec<String> = self
+                        .watch
+                        .missing
+                        .iter()
+                        .filter(|m| names.contains(m))
+                        .cloned()
+                        .collect();
+                    if !returned.is_empty() {
                         self.watch.back = true;
+                        self.watch.returned = returned;
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.watch.pending = None,
@@ -523,8 +701,8 @@ impl Core {
             });
             self.watch.pending = Some(rx);
         }
-        // Switch back only between cues, so nothing playing is cut off.
-        if self.watch.back && self.watch.job.is_none() && !self.lock().any_voice() {
+        // Switch back as soon as nothing would be cut off (owner's option A, B-037).
+        if self.watch.back && self.watch.job.is_none() && self.reconnect_cuts_nothing() {
             self.rebuild_audio(&[], true);
         }
         Some(WATCH_EVERY)
@@ -644,6 +822,26 @@ impl Core {
         }
     }
 
+    /// Whether taking a returned device back now would cut nothing off. Streams still
+    /// running are kept, and their carts play on; the only one closed is the system
+    /// default standing in for the missing device, unless an output plays there anyway.
+    /// So it waits only while carts play on that stand-in (those of the outputs that
+    /// were moved onto it), not for silence everywhere.
+    fn reconnect_cuts_nothing(&self) -> bool {
+        if self.prefs.effective_outputs().iter().any(|o| o.device.is_empty()) {
+            return true;
+        }
+        let Some(i) = self.audio_keys.iter().position(|k| k.is_empty()) else {
+            return true;
+        };
+        let c = self.lock();
+        c.engines().get(i).is_none_or(|e| {
+            let mut playing = false;
+            e.status().for_each_voice(|_| playing = true);
+            !playing
+        })
+    }
+
     /// Whether carts on `output` ("A", "B", …) are playing on the fallback.
     /// Also true for a letter not set up on this machine (it plays on Output A).
     pub fn is_rerouted(&self, output: &str) -> bool {
@@ -656,46 +854,65 @@ impl Core {
         index < self.prefs.outputs.len().max(1)
     }
 
-    /// Where a rerouted output is playing, for the tile's tooltip.
-    pub fn reroute_text(&self, output: &str) -> Option<String> {
-        if !self.is_rerouted(output) {
+    /// Status-bar text while a device is missing: by output letter ("Output A not
+    /// available"), which the operator knows; device names are long and were cut off.
+    pub fn audio_notice(&self) -> Option<String> {
+        if self.watch.missing.is_empty() {
             return None;
         }
-        if !self.output_set_up(bubble_project::output_index(output)?) {
-            return Some(format!(
-                "Output {output} is not set up on this computer, so this cart plays on \
-                 Output A. Add it in Audio → Outputs, or move carts with Audio → Reassign \
-                 Cart Outputs."
-            ));
-        }
-        let device = self
-            .prefs
-            .effective_outputs()
-            .get(bubble_project::output_index(output)?)
-            .map(|o| o.device.clone())
-            .unwrap_or_default();
-        Some(format!(
-            "{} is unavailable: Output {output} is playing on {}",
-            if device.is_empty() {
-                "Its device"
-            } else {
-                &device
-            },
-            self.watch.fallback.as_deref().unwrap_or("Output A")
-        ))
+        // When a device returns, only the outputs on it are named as back.
+        let outputs = self.prefs.effective_outputs();
+        let shown: Vec<usize> = self
+            .watch
+            .rerouted
+            .iter()
+            .copied()
+            .filter(|i| {
+                !self.watch.back
+                    || outputs
+                        .get(*i)
+                        .is_some_and(|o| self.watch.returned.contains(&o.device))
+            })
+            .collect();
+        let outs = if shown.is_empty() {
+            self.watch.missing.join(", ")
+        } else {
+            outputs_text(&shown)
+        };
+        Some(if self.watch.back {
+            format!(
+                "{outs} {} back; reconnecting when {} carts have finished",
+                if shown.len() > 1 { "are" } else { "is" },
+                if shown.len() > 1 { "their" } else { "its" }
+            )
+        } else {
+            format!("{outs} not available")
+        })
     }
 
-    /// Status-bar text while a device is missing.
-    pub fn audio_notice(&self) -> Option<String> {
-        let lost = self.watch.missing.join(", ");
-        if lost.is_empty() {
+    /// Settings ▸ Audio: the note for output `index` (0 = A) while it plays elsewhere.
+    pub fn reroute_note(&self, index: usize) -> Option<String> {
+        if !self.watch.rerouted.contains(&index) {
             return None;
         }
-        Some(match (&self.watch.fallback, self.watch.back) {
-            (_, true) => format!("{lost} is back; reconnecting when nothing is playing"),
-            (Some(f), false) => format!("{lost} unavailable; playing on {f}"),
-            (None, false) => format!("{lost} unavailable"),
-        })
+        Some(match self.watch.fallback {
+            Some(_) => "Not available: its carts play on the default output until it returns.",
+            None => "Not available: its carts play on another output until it returns.",
+        }
+        .into())
+    }
+}
+
+/// "Output A", "Outputs A and B", "Outputs A, B and C" (0 = A).
+pub fn outputs_text(outputs: &[usize]) -> String {
+    let letters: Vec<String> = outputs
+        .iter()
+        .map(|i| bubble_project::output_letter(*i).to_string())
+        .collect();
+    match letters.as_slice() {
+        [] => "An output".into(),
+        [one] => format!("Output {one}"),
+        [rest @ .., last] => format!("Outputs {} and {last}", rest.join(", ")),
     }
 }
 

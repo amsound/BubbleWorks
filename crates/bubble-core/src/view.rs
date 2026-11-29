@@ -239,18 +239,18 @@ impl Core {
     /// Window title: the session and whether it is saved, as in the reference.
     pub fn window_title(&self, snap: &Snapshot) -> String {
         match &snap.path {
-            None => "Bubble - No session".to_string(),
+            None => "BubbleWorks - No session".to_string(),
             Some(_) => {
                 let name = session_name(snap);
                 let saved = self.saved_at.map(crate::app::saved_text);
                 match (snap.dirty, saved) {
-                    (false, Some(t)) => format!("Bubble - {name} > {t}"),
+                    (false, Some(t)) => format!("BubbleWorks - {name} > {t}"),
                     (true, Some(t)) => format!(
-                        "Bubble - {name} > Unsaved changes ({})",
+                        "BubbleWorks - {name} > Unsaved changes ({})",
                         t.replacen("Last saved", "last saved", 1)
                     ),
-                    (true, None) => format!("Bubble - {name} > Unsaved changes"),
-                    (false, None) => format!("Bubble - {name}"),
+                    (true, None) => format!("BubbleWorks - {name} > Unsaved changes"),
+                    (false, None) => format!("BubbleWorks - {name}"),
                 }
             }
         }
@@ -276,19 +276,30 @@ impl Core {
         {
             out.push(item(
                 format!(
-                    "{name} is at {}, Bubble at {}: change it in Windows Sound settings",
+                    "{name} is at {}, BubbleWorks at {}: change it in Windows Sound settings",
                     khz(*rate),
                     khz(self.prefs.rate())
                 ),
                 Level::Warn,
             ));
         }
-        if self
-            .audio_recovered
-            .is_some_and(|t| t.elapsed() < crate::app::audio_out::PROBLEM_SHOWN)
+        if self.audio_error.is_none()
+            && let Some((_, name, level)) = self.volume_warnings().first()
         {
             out.push(item(
-                "Audio stopped and restarted: anything playing has stopped".into(),
+                format!("{name}'s system volume is {level}"),
+                Level::Warn,
+            ));
+        }
+        // Only when carts were cut off: a reconnect with nothing playing is no problem.
+        if let Some((at, outputs, true)) = &self.audio_recovered
+            && at.elapsed() < crate::app::audio_out::PROBLEM_SHOWN
+        {
+            out.push(item(
+                format!(
+                    "{} restarted: carts playing there stopped",
+                    crate::app::audio_out::outputs_text(outputs)
+                ),
                 Level::Error,
             ));
         }
@@ -321,6 +332,13 @@ impl Core {
                 format!("{} missing file(s)", snap.missing.len()),
                 Level::Warn,
             ));
+        }
+        // A problem held back from an alert until nothing is playing.
+        if let Some((short, _)) = &self.prompts.held {
+            out.push(item(short.clone(), Level::Warn));
+        }
+        if let Some(slow) = &self.autosave_slow {
+            out.push(item(slow.clone(), Level::Warn));
         }
         // A session in a cloud-synced folder is only logged; the status line says
         // nothing. An alert still comes if any of its audio is online-only.

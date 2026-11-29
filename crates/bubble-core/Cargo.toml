@@ -25,3 +25,11 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Model checking of the hand-written concurrency (`RUSTFLAGS="--cfg loom"`, see the loom
+# tests): only built when that flag is set, so ordinary builds never fetch or compile it.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

@@ -136,6 +136,8 @@ Cart Setup works on a copy: preview (Space or ▶) plays the copy on the cart's 
 
 ## D-30 Operator feedback round (2026-10-20) — Accepted
 
+Superseded in part by D-62: Escape no longer fades or stops anything.
+
 - File drags use the system cursor throughout (egui's pointer is stale during an OS drag) and redraw continuously while files hover, so the highlight follows and the drop lands under the pointer.
 - Tiles: steady yellow border while playing (no pulsing), purple while fading out, progress bar drawn last inside the border; the bottom text row no longer moves; "Out A" comes first, trim marks after it. Looping carts count down to the loop point.
 - STOP ALL in the bottom bar stops immediately without fades (Esc still fades).
@@ -169,6 +171,8 @@ Audio is always played from memory, decoded once when a session opens; playback 
 View → Appearance offers Follow System (default), Light and Dark; it is a machine preference, not part of a session, so a session looks right on whichever machine opens it. The main window's position, size and maximised state are saved to preferences a second after they stop changing (and on exit) and restored at launch, in logical points so the interface zoom does not shrink or grow the window. A maximised window keeps the place it returns to when un-maximised. Empty cells are drawn a shade lighter in dark mode so they stay visible.
 
 ## D-36 Low-end and Windows performance — Accepted (app, audio)
+
+Superseded in part by D-48: the renderer line below is from the egui app; D-48 sets the renderer now.
 
 - Renderer: OpenGL (glow) on Windows and Linux, wgpu (Metal) on macOS; `BUBBLE_RENDERER=wgpu|glow` overrides. GPUs without DirectX 12 or Vulkan (e.g. Intel HD 3000) and virtual machines made wgpu draw on the CPU.
 - Idle redraw every 5 s (was 250 ms); 30 fps only while something plays or a meter moves. On a machine drawing in software each frame costs real CPU.
@@ -251,3 +255,81 @@ The seconds before the end at which a playing cart turns red move from Session S
 ## D-47 A session's name is its file's name — Accepted (app)
 
 The window title, Session Settings' title and Save As's suggested name use the session file's name ("CBS Italy" for `CBS Italy.bubble`), as operators know it from the file manager. Session Settings no longer has a Name field: the name inside the file went stale after Save As or a rename in Explorer, and the title with it. Save As writes the new file's name inside it, for older versions and other tools.
+
+## D-48 Renderer: femtovg on OpenGL by default, others as fallbacks — Accepted (app, 2026-11-14)
+
+Measured on the Surfaces with the graphics audit: femtovg on OpenGL is the fastest everywhere. femtovg on wgpu (Direct3D 12 on Windows) is the slowest and stalls 0.3–1.3 s when a window opens; the software renderer runs Cart Setup at 4–7 frames a second while playing. Both stay as fallbacks (`BUBBLE_RENDERER`, and the automatic relaunch with the other renderer if the window cannot open).
+
+## D-49 No rounded clips or drop shadows over content that must stay sharp — Superseded (app, 2026-11-15)
+
+Superseded by D-61.
+
+A rounded `clip` and the Cart Setup playhead's drop shadow were drawn through off-screen layers, which came out blurred for a few frames on play and restart. Rounded clips over content were replaced by square clips with corners drawn over them, and the playhead lost its shadow.
+
+## D-50 150 % is first class; the Cart Setup waveform is an image per device pixel — Accepted (app, 2026-11-15)
+
+The Surfaces run at 150 %, where 1 dp is 1.5 pixels. Lines, rings and icons are placed on whole physical pixels at every scale from 100 to 200 %. The waveform is an image Bubble draws itself, one column per device pixel, so it looks the same on every renderer and never shimmers.
+
+## D-51 Cart Setup to the owner's Windows spec — Accepted (app, 2026-11-16)
+
+Cart Setup was rebuilt to the owner's design: a new header band and cards, LCD readouts in Cascadia Mono, eight colour squares, SVG icons, sharp at 100–200 %.
+
+## D-52 Tiles keep their layout; text colour by contrast — Accepted (app, 2026-11-17)
+
+After a trial of a new tiles spec, the tile layout (heights, icon row, time) stays as it was. Tile icons are SVGs, and label text is black or white, whichever has the better contrast on the cart's colour (black on orange and red).
+
+## D-53 Cart Setup opens a fresh window each time — Accepted (app, 2026-11-17)
+
+A hidden, reused Cart Setup window showed on the taskbar. Cart Setup is created when opened and its waveform is drawn after the window appears.
+
+## D-54 Exit Bubble? shows the Bubble logo when nothing is playing — Accepted (app, 2026-11-17)
+
+The warning symbol is kept for when carts are playing.
+
+## D-55 No unrequested pop-ups during a show — Accepted (app, 2026-11-20)
+
+An alert nobody asked for ("Volume low" after a device change, the cloud-folder warning, a crash report) waits until nothing has played for 2 seconds and no session is loading. The status line shows the problem meanwhile. A pop-up would take the keyboard and disable the main window mid-show.
+
+## D-56 Hot keys work from every Bubble window — Accepted (app, 2026-11-20)
+
+Bound keys trigger from the main window, the Speed Bar, the Playout Log, both Settings windows and Cart Setup, including while Cart Setup opens. A window keeps the key while text is being typed in it or a menu is open, and Cart Setup keeps its own keys (Space, I, O, P, the arrows, Enter). A held cart always lets go and nothing triggers twice.
+
+## D-57 Disk work never holds up a trigger or the interface — Accepted (app, 2026-11-20)
+
+Finding and checking files (adding, relinking, moving, converting, Save As) runs on a helper thread, never under the session lock or on the interface thread. Edits that need it wait in order behind it; triggers and other playing actions never wait. A check that does not answer in 15 seconds is given up and the operator told.
+
+## D-58 Saving: autosave on its own thread, slow writes reported — Accepted (app, 2026-11-20)
+
+Autosave writes on a thread of its own, so a stuck network folder cannot hold up Save, Save As or preferences. Any write still running after 10 seconds shows "Saving is taking a long time" in the status line. A Save never removes an autosave of newer edits.
+
+## D-59 The log is written off-thread and kept — Accepted (app, 2026-11-20)
+
+Log lines are queued to a writing thread (a full queue drops and counts lines rather than waiting). At about 4 MB the log moves to `bubble.1.log`, keeping three old files, instead of being emptied. A crash still writes its lines within a bounded wait.
+
+## D-60 A window that fails to open never leaves the main window disabled — Accepted (app, 2026-11-20)
+
+Cart Setup disables the main window while it opens. If it fails to open, or has not drawn after about 4 seconds, it is given up, the main window is enabled again and the operator told. A failing window's error is logged.
+
+## D-61 Shadows and fades stay; layers are drawn on whole pixels — Accepted (app, 2026-11-20)
+
+Supersedes D-49. The controls keep their shadows, fades and dimmed disabled states. Shadows are already drawn once and cached. The blur came from off-screen layers placed at a fractional pixel, so the renderer now rounds every layer's origin to a whole pixel (vendored change), which fixes them all with the look unchanged.
+
+## D-62 Escape is an ordinary key — Accepted (app, 2026-11-20)
+
+Escape never stops, fades or closes anything by itself. It can be assigned to a cart like any other key, from any Bubble window; while text is being typed it stays with the field. New sessions start with no key assignments (there used to be Escape → Stop All). Supersedes the Escape part of D-30.
+
+## D-63 Quick edit to the owner's design — Accepted (app, 2026-11-21)
+
+Quick edit is 296 × 403 dp, built from Cart Setup's parts: label, eight colour squares, group, hot key / MIDI / Learn cells, Loop and Play next, output (shown as "Output A"), fade out with its value beside it, a gain box with a hairline at 0 dB and the value as a stroke, and Cart Setup, Cut, Copy, Paste and Delete as icon buttons.
+
+## D-64 Icons are Fluent SVGs; one shipped font — Accepted (app, 2026-11-21)
+
+Every icon is a Fluent System Icons SVG drawn by one component, with hand-drawn pixel-grid files where an icon would be soft at 150 %. The Fluent icon font is removed. Bubble ships one font, Cascadia Mono, for the LCD readouts, and uses the system font for everything else.
+
+## D-65 The selection ring has the same weight in both themes — Accepted (app, 2026-11-21)
+
+A dark line on a light background reads thinner than a white one on dark, so the ring's outer line is 3 dp in light mode and 2 dp in dark.
+
+## D-66 The product is BubbleWorks — Accepted (app, 2026-11-29, version 0.3.0)
+
+The app's name is BubbleWorks wherever people see it: window titles, message boxes, menus, About, the log's first line, the file type name in Explorer, the release files (`BubbleWorks.exe`) and the docs. The interface crate is `crates/bubble-ui` and its program `BubbleWorks` (no "slint" in Bubble's own names; Slint stays credited as the toolkit). What users never see, or what would break, keeps "Bubble": the data folder (preferences, logs, backups and recovery carry on), the `.bubble` session ending (every session and file association keeps working), the default session folder, the internal crate names and the `BUBBLE_*` test switches. Releases are built for Windows x64 only for now.

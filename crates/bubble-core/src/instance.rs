@@ -15,7 +15,7 @@ use std::time::Duration;
 static LOCK: Mutex<Option<File>> = Mutex::new(None);
 
 fn data_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("app", "Bubble", "Bubble").map(|d| d.data_dir().to_path_buf())
+    crate::dirs::data_dir()
 }
 
 fn requests_dir() -> Option<PathBuf> {

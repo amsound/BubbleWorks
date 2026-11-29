@@ -1,0 +1,815 @@
+//! The graphics audit's script (see `crate::audit`): once start-up is over, a fixed
+//! run of actions on the test session, timed from each action to the main window's next
+//! finished frame, with drawing time and processor use per phase, and screenshots.
+//! Results go to `results.json` in the audit folder (written last, so its presence means
+//! the run finished), then Bubble quits.
+
+use super::*;
+use std::rc::Weak;
+use std::fmt::Write as _;
+
+/// One step of the script.
+#[derive(Clone)]
+enum Step {
+    /// Measure for this long (ms): frames, drawing time, processor use.
+    Phase(&'static str, u64),
+    /// Wait this long (ms) without measuring.
+    Wait(u64),
+    /// Show this page (0-based).
+    Page(usize),
+    /// Toggle Edit mode.
+    Edit,
+    /// Play the first N carts on the page shown.
+    Play(usize),
+    /// Play the Nth cart on the page shown (0-based).
+    PlayAt(usize),
+    StopAll,
+    /// The progress style: 0 bar, 1 clock.
+    Progress(u8),
+    /// A screenshot of the main window, or of an open window.
+    Shot(&'static str),
+    OpenSetup,
+    /// Cart Setup for the cart labelled "Lead silence".
+    OpenSetupLead,
+    /// One of Cart Setup's buttons ("top-and-tail", "zoom-fit").
+    SetupAction(&'static str),
+    CloseSetup,
+    /// Play or pause in Cart Setup (its meters and playhead move).
+    SetupPlay,
+    /// Quick edit for the first cart (Edit mode), and closing it.
+    QuickEdit,
+    /// Quick edit for the Nth cart on the page (0-based; Edit mode).
+    QuickEditAt(usize),
+    /// The window's appearance: 1 light, 2 dark (not saved to the preferences).
+    Appearance(i32),
+    CloseQuickEdit,
+    /// Edit mode on or off (not toggled).
+    EditMode(bool),
+    OpenSettings,
+    /// Settings opened at a section (0 General, 1 Audio, 2 MIDI).
+    OpenSettingsAt(i32),
+    CloseSettings,
+    OpenSession,
+    CloseSession,
+    OpenLog,
+    CloseLog,
+    /// The first cart's Speed Bar, and closing it.
+    OpenSpeedBar,
+    CloseSpeedBar,
+    /// One of the first Speed Bar's actions ("x0", "x1", "reset").
+    SpeedAction(&'static str),
+    /// Cart Setup's settings card shown or hidden (its chevron).
+    SetupSettings(bool),
+    /// Cart Setup resized to (width, height) in logical pixels.
+    SetupSize(f32, f32),
+    /// Opens the audit session again (its carts keep their ids), as Open does.
+    Reopen,
+    /// A mouse click in Cart Setup at (x, y) in logical pixels.
+    SetupClick(f32, f32),
+    /// Text typed into whatever has the keyboard in Cart Setup.
+    SetupType(&'static str),
+}
+
+fn script() -> Vec<Step> {
+    use Step::*;
+    // BUBBLE_AUDIT_SCRIPT=reopen: a cart playing while the session is opened again,
+    // with the wall caught as it loads.
+    // BUBBLE_AUDIT_SCRIPT=fields: Cart Setup, clicking from Trim in straight to Trim
+    // out (and on to Label) with typing in each; BUBBLE_AUDIT_CLICKS="x,y;x,y;x,y".
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("fields") {
+        let pts: Vec<(f32, f32)> = std::env::var("BUBBLE_AUDIT_CLICKS")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|p| {
+                let (x, y) = p.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect();
+        let mut v = vec![Wait(2500), OpenSetup, Wait(1500), Shot("cart-setup")];
+        let texts = ["5", "7", "x"];
+        for (k, (x, y)) in pts.into_iter().enumerate() {
+            v.extend([SetupClick(x, y), Wait(400), SetupType(texts[k % 3]), Wait(300)]);
+            v.push(Shot(["cart-setup-trim", "cart-setup-sections", "cart-setup-playing"][k % 3]));
+        }
+        v.push(Wait(500));
+        return v;
+    }
+    // BUBBLE_AUDIT_SCRIPT=quickedit: quick edit on the third cart (green, looping, so a
+    // chosen swatch and Loop on show), dark then light: quick-edit-dark.png and
+    // quick-edit-light.png, whole-window shots with the panel open.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("quickedit") {
+        return vec![
+            Wait(2500),
+            Appearance(2),
+            QuickEditAt(2),
+            Wait(1000),
+            Shot("quick-edit-dark"),
+            Appearance(1),
+            Wait(600),
+            Shot("quick-edit-light"),
+            CloseQuickEdit,
+            Wait(300),
+        ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=settings: Settings on Audio, dark then light, then MIDI:
+    // settings-audio-dark.png, settings-audio-light.png, settings-midi-light.png.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("settings") {
+        return vec![
+            Wait(2500),
+            Appearance(2),
+            OpenSettingsAt(1),
+            Wait(1200),
+            Shot("settings-audio-dark"),
+            Appearance(1),
+            Wait(600),
+            Shot("settings-audio-light"),
+            OpenSettingsAt(2),
+            Wait(600),
+            Shot("settings-midi-light"),
+            CloseSettings,
+            Wait(300),
+        ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=cartsetup: Cart Setup round 5 against its boards: dark with the
+    // settings shown and hidden, light shown (cart-setup-r5-*.png).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("cartsetup") {
+        return vec![
+            Wait(4000),
+            Appearance(2),
+            OpenSetup,
+            Wait(2000),
+            Shot("cart-setup-r5-dark-shown"),
+            SetupSettings(false),
+            Wait(1200),
+            Shot("cart-setup-r5-dark-hidden"),
+            // Bigger, still hidden: only the waveform grows (nothing hidden shows).
+            SetupSize(1100.0, 800.0),
+            Wait(1200),
+            Shot("cart-setup-r5-dark-hidden-big"),
+            SetupSize(860.0, 652.0),
+            Wait(800),
+            SetupSettings(true),
+            Appearance(1),
+            Wait(1200),
+            Shot("cart-setup-r5-light-shown"),
+            Appearance(2),
+            SetupAction("sections"),
+            Wait(1500),
+            Shot("cart-setup-r5-dark-sections"),
+            SetupAction("sections"),
+            Wait(500),
+            CloseSetup,
+        ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=speedbar: the first cart's Speed Bar stopped and playing (dark),
+    // playing (light), then after x0 (halted): speedbar-*.png, against the board.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("speedbar") {
+        return vec![
+            Wait(4000),
+            Appearance(2),
+            OpenSpeedBar,
+            Wait(1000),
+            Shot("speedbar-dark-stopped"),
+            PlayAt(0),
+            Wait(1000),
+            Shot("speedbar-dark-playing"),
+            Appearance(1),
+            Wait(700),
+            Shot("speedbar-light-playing"),
+            Appearance(2),
+            SpeedAction("x0"),
+            Wait(4000),
+            Shot("speedbar-dark-halted"),
+            StopAll,
+            CloseSpeedBar,
+        ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=smoke: every main window and action once, for a built exe's
+    // smoke test (scripts/smoke-test.sh checks it finished and exited cleanly): play,
+    // Cart Setup, quick edit, Playout Log, Settings, a Speed Bar, another page, stop,
+    // reopen the session. One shot at the end.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("smoke") {
+        return vec![
+            Wait(4000),
+            Play(3),
+            Wait(800),
+            OpenSetup,
+            Wait(1500),
+            SetupPlay,
+            Wait(800),
+            CloseSetup,
+            Wait(500),
+            EditMode(true),
+            Wait(500),
+            QuickEdit,
+            Wait(800),
+            CloseQuickEdit,
+            Wait(300),
+            EditMode(false),
+            Wait(500),
+            OpenLog,
+            Wait(800),
+            CloseLog,
+            OpenSettings,
+            Wait(1000),
+            CloseSettings,
+            OpenSpeedBar,
+            Wait(800),
+            CloseSpeedBar,
+            Page(1),
+            Wait(500),
+            Page(0),
+            StopAll,
+            Wait(800),
+            Reopen,
+            Wait(2500),
+            Shot("smoke-end"),
+        ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=logscroll: the Playout Log open, carts started one at a time,
+    // a shot of the log just after each start (log-01.png …) and once all are stopped:
+    // whether the newest row is fully in view (B-045).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("logscroll") {
+        const NAMES: [&str; 14] = [
+            "log-01", "log-02", "log-03", "log-04", "log-05", "log-06", "log-07", "log-08",
+            "log-09", "log-10", "log-11", "log-12", "log-13", "log-14",
+        ];
+        let mut steps = vec![Wait(5000), OpenLog, Wait(1500)];
+        for (k, name) in NAMES.iter().enumerate() {
+            steps.extend([PlayAt(k), Wait(400), Shot(name)]);
+        }
+        steps.extend([StopAll, Wait(1500), Shot("log-stopped")]);
+        return steps;
+    }
+    // BUBBLE_AUDIT_SCRIPT=pagebar: the main window with the page bar dark and light, Edit
+    // off and on: pagebar-dark-off.png, pagebar-dark-edit.png, pagebar-light-edit.png,
+    // pagebar-light-off.png (compare with the board "Page bar final").
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("pagebar") {
+        return vec![
+            Wait(5000),
+            Appearance(2),
+            EditMode(false),
+            Wait(800),
+            Shot("pagebar-dark-off"),
+            EditMode(true),
+            Wait(800),
+            Shot("pagebar-dark-edit"),
+            Appearance(1),
+            Wait(800),
+            Shot("pagebar-light-edit"),
+            EditMode(false),
+            Wait(800),
+            Shot("pagebar-light-off"),
+        ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=bars: the page bar in Edit mode (the dashed Add page square),
+    // the Playout Log (after a few plays, so it has rows) and the first cart's Speed
+    // Bar: bars-edit.png, bars-playout-log.png, bars-speed-bar.png.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("bars") {
+        return vec![
+            // Long enough for the session to finish opening on a slow PC (opening one
+            // returns to Show mode), then Edit mode set outright rather than toggled.
+            Wait(5000),
+            EditMode(true),
+            Wait(1500),
+            Shot("bars-edit"),
+            EditMode(false),
+            Wait(300),
+            Play(3),
+            Wait(1500),
+            StopAll,
+            Wait(800),
+            OpenLog,
+            Wait(1000),
+            Shot("bars-playout-log"),
+            CloseLog,
+            Wait(500),
+            OpenSpeedBar,
+            Wait(1000),
+            Shot("bars-speed-bar"),
+            CloseSpeedBar,
+            Wait(300),
+        ];
+    }
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("reopen") {
+        return vec![
+            Wait(2500),
+            Play(1),
+            Wait(800),
+            Shot("reopen-a-playing"),
+            Reopen,
+            Wait(20),
+            Shot("reopen-b-20ms"),
+            Wait(150),
+            Shot("reopen-c-170ms"),
+            Wait(500),
+            Shot("reopen-d-670ms"),
+            Wait(1500),
+            Shot("reopen-e-2170ms"),
+            Wait(1500),
+            Shot("reopen-f-3670ms"),
+        ];
+    }
+    let mut s = vec![Wait(1500), Phase("idle", 3000), Shot("wall")];
+    for p in [1, 2, 3, 0, 1, 0] {
+        s.extend([Page(p), Wait(700)]);
+    }
+    // Edit on (with a screenshot: the add-page button), then off and on again: the
+    // wall ends as it began.
+    s.extend([Edit, Wait(600), Shot("wall-edit")]);
+    for _ in 0..3 {
+        s.extend([Edit, Wait(600)]);
+    }
+    s.extend([
+        Play(6),
+        Wait(800),
+        Phase("playing 6", 5000),
+        Shot("wall-playing"),
+        Progress(1),
+        Wait(500),
+        Phase("playing 6, clock", 3000),
+        Shot("wall-clock"),
+        Progress(0),
+        Play(22),
+        Wait(800),
+        Phase("playing all", 4000),
+        StopAll,
+        Wait(1500),
+        OpenSetup,
+        Wait(1500),
+        Phase("cart setup open", 3000),
+        Shot("cart-setup"),
+        SetupPlay,
+        Wait(800),
+        Phase("cart setup playing", 4000),
+        Shot("cart-setup-playing"),
+        // Back to In while playing, as the owner does (the waveform must stay still).
+        SetupAction("to-in"),
+        Wait(1500),
+        SetupAction("to-in"),
+        Wait(1500),
+        SetupAction("to-in"),
+        Wait(1500),
+        SetupAction("zoom-in"),
+        SetupAction("zoom-in"),
+        Wait(600),
+        Shot("cart-setup-zoom2"),
+        SetupAction("zoom-in"),
+        SetupAction("zoom-in"),
+        SetupAction("zoom-in"),
+        Wait(600),
+        Shot("cart-setup-zoom5"),
+        SetupAction("zoom-fit"),
+        SetupAction("stop"),
+        Wait(500),
+        CloseSetup,
+        Wait(800),
+        OpenSettings,
+        Wait(1200),
+        Shot("settings"),
+        CloseSettings,
+        Wait(800),
+        OpenSession,
+        Wait(1200),
+        Shot("session-settings"),
+        CloseSession,
+        Wait(800),
+        OpenLog,
+        Wait(1000),
+        Shot("playout-log"),
+        CloseLog,
+        Wait(800),
+        QuickEdit,
+        Wait(1000),
+        Shot("quick-edit"),
+        CloseQuickEdit,
+        Wait(800),
+        OpenSetupLead,
+        Wait(1500),
+        SetupAction("top-and-tail"),
+        Wait(300),
+        SetupAction("zoom-fit"),
+        Wait(800),
+        Shot("cart-setup-trim"),
+        SetupAction("sections"),
+        Wait(800),
+        Shot("cart-setup-sections"),
+        SetupAction("sections"),
+        Wait(300),
+        CloseSetup,
+        Wait(800),
+        Phase("idle again", 3000),
+    ]);
+    s
+}
+
+/// What is being measured, kept on the interface thread.
+#[derive(Default)]
+struct Audit {
+    /// An action waiting for its first finished frame: (kind, when it was sent).
+    pending: Option<(&'static str, Instant)>,
+    /// Action to finished frame, in ms, by kind.
+    latency: Vec<(&'static str, f64)>,
+    /// Frames drawn in the phase being measured (ms each): the main window's, and
+    /// other windows' (Cart Setup).
+    frames: Option<Vec<f64>>,
+    other_frames: Option<Vec<f64>>,
+    phases: Vec<String>,
+    shots: Vec<String>,
+    notes: Vec<String>,
+}
+
+thread_local! {
+    static AUDIT: RefCell<Option<Audit>> = const { RefCell::new(None) };
+}
+
+fn with_audit(f: impl FnOnce(&mut Audit)) {
+    AUDIT.with(|a| {
+        if let Some(a) = a.borrow_mut().as_mut() {
+            f(a);
+        }
+    });
+}
+
+thread_local! {
+    /// The main window, to tell its frames from other windows'.
+    static MAIN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// From the winit backend after each window is drawn (any renderer): frame timing, and
+/// the end of an action waiting for the main window's next frame.
+fn on_draw(window: &slint::Window, took: Duration) {
+    if MAIN.get() != window as *const slint::Window as usize {
+        with_audit(|a| {
+            if let Some(f) = a.other_frames.as_mut() {
+                f.push(took.as_secs_f64() * 1000.0);
+            }
+        });
+        return;
+    }
+    with_audit(|a| {
+        if let Some(frames) = a.frames.as_mut() {
+            frames.push(took.as_secs_f64() * 1000.0);
+        }
+        if let Some((kind, t)) = a.pending.take() {
+            a.latency.push((kind, t.elapsed().as_secs_f64() * 1000.0));
+        }
+    });
+}
+
+impl App {
+    /// Starts the script, when an audit is running (called once start-up is over).
+    pub(super) fn audit_start(&mut self) {
+        if crate::audit::folder().is_none() {
+            return;
+        }
+        // The overnight soak has its own loop (no timing hook, no screenshots).
+        if crate::audit::soak() {
+            super::soak::start(self);
+            return;
+        }
+        AUDIT.with(|a| *a.borrow_mut() = Some(Audit::default()));
+        if let Some(ui) = self.ui.upgrade() {
+            MAIN.set(ui.window() as *const slint::Window as usize);
+        }
+        let _ = i_slint_backend_winit::DRAW_HOOK.set(on_draw);
+        log_info("audit: started");
+        run_step(self.me.clone(), Rc::new(script()), 0);
+    }
+
+    fn audit_action(&mut self, kind: &'static str) {
+        with_audit(|a| {
+            if let Some((k, _)) = a.pending.take() {
+                a.notes.push(format!("{k}: no frame was drawn"));
+            }
+            a.pending = Some((kind, Instant::now()));
+        });
+    }
+}
+
+/// Runs step `i`, then schedules the next.
+fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
+    let Some(app) = me.upgrade() else { return };
+    let Some(step) = steps.get(i).cloned() else {
+        finish(&app);
+        return;
+    };
+    let mut wait = 50;
+    match step {
+        Step::Wait(ms) => wait = ms,
+        Step::Phase(name, ms) => {
+            let cpu = crate::audit::cpu_time();
+            let ui_cpu = crate::audit::thread_cpu_time();
+            let start = Instant::now();
+            with_audit(|a| {
+                a.frames = Some(Vec::new());
+                a.other_frames = Some(Vec::new());
+            });
+            let me = me.clone();
+            let steps = steps.clone();
+            slint::Timer::single_shot(Duration::from_millis(ms), move || {
+                let secs = start.elapsed().as_secs_f64();
+                let cpu = (crate::audit::cpu_time() - cpu).as_secs_f64();
+                let ui_cpu = (crate::audit::thread_cpu_time() - ui_cpu).as_secs_f64();
+                with_audit(|a| {
+                    let other = a.other_frames.take().unwrap_or_default();
+                    let other_avg = if other.is_empty() { 0.0 } else { other.iter().sum::<f64>() / other.len() as f64 };
+                    let mut f = a.frames.take().unwrap_or_default();
+                    f.sort_by(|x, y| x.total_cmp(y));
+                    let n = f.len();
+                    let avg = if n > 0 { f.iter().sum::<f64>() / n as f64 } else { 0.0 };
+                    let pct = |q: f64| if n > 0 { f[((n - 1) as f64 * q) as usize] } else { 0.0 };
+                    a.phases.push(format!(
+                        "{{\"name\": {}, \"seconds\": {secs:.2}, \"frames\": {n}, \"fps\": {:.1}, \
+                         \"draw_avg_ms\": {avg:.2}, \"draw_p95_ms\": {:.2}, \"draw_max_ms\": {:.2}, \
+                         \"cpu_percent\": {:.1}, \"ui_cpu_percent\": {:.1}, \"other_cpu_percent\": {:.1}, \
+                         \"other_window_fps\": {:.1}, \"other_window_draw_ms\": {:.2}}}",
+                        json(name),
+                        n as f64 / secs,
+                        pct(0.95),
+                        pct(1.0),
+                        cpu / secs * 100.0,
+                        ui_cpu / secs * 100.0,
+                        (cpu - ui_cpu).max(0.0) / secs * 100.0,
+                        other.len() as f64 / secs,
+                        other_avg
+                    ));
+                });
+                run_step(me, steps, i + 1);
+            });
+            return;
+        }
+        Step::Page(p) => act(&app, move |a, i| {
+            a.audit_action("page");
+            i.push(Intent::SetPage(p));
+        }),
+        Step::EditMode(on) => act(&app, move |a, _| {
+            a.audit_action("edit");
+            a.edit_mode = on;
+        }),
+        Step::Edit => act(&app, |a, _| {
+            a.audit_action("edit");
+            a.edit_mode = !a.edit_mode;
+        }),
+        Step::Play(n) => act(&app, move |a, i| {
+            a.audit_action("play");
+            i.extend(a.ids.iter().flatten().copied().take(n).map(Intent::Trigger));
+            // As a tap in Edit mode does: the cart played is the one selected.
+            if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("reopen") {
+                a.selected = a.ids.iter().flatten().next().copied();
+            }
+        }),
+        Step::PlayAt(n) => act(&app, move |a, i| {
+            a.audit_action("play");
+            i.extend(a.ids.iter().flatten().copied().nth(n).map(Intent::Trigger));
+        }),
+        Step::StopAll => act(&app, |_, i| i.push(Intent::StopAll(false))),
+        Step::Progress(style) => act(&app, move |a, _| {
+            a.audit_action("progress style");
+            a.core.prefs.tile_progress = style;
+        }),
+        Step::Shot(name) => shot(&app, name),
+        Step::OpenSetup => act(&app, |a, _| {
+            if let Some(id) = a.ids.iter().flatten().next().copied() {
+                a.open_setup(id);
+            }
+        }),
+        Step::OpenSetupLead => act(&app, |a, _| {
+            let snap = a.core.snapshot();
+            let lead = snap
+                .project
+                .pages
+                .iter()
+                .flat_map(|p| p.cells.iter())
+                .find(|c| c.cart.label == "Lead silence")
+                .map(|c| c.cart.id);
+            if let Some(id) = lead {
+                a.open_setup(id);
+            }
+        }),
+        Step::SetupAction(what) => act(&app, move |a, i| {
+            let snap = a.core.snapshot();
+            if let Some(mut s) = a.setup.take() {
+                s.action(what, &snap, i);
+                a.setup = Some(s);
+            }
+        }),
+        Step::SetupPlay => act(&app, |a, i| {
+            let snap = a.core.snapshot();
+            if let Some(mut s) = a.setup.take() {
+                s.key("play", false, &snap, i);
+                a.setup = Some(s);
+            }
+        }),
+        Step::QuickEdit => act(&app, |a, _| {
+            let first = a.ids.iter().enumerate().find_map(|(i, id)| id.map(|id| (i as i32, id)));
+            if let Some((idx, id)) = first {
+                a.audit_action("quick edit");
+                a.edit_mode = true;
+                a.selected = Some(id);
+                a.open_quick_edit(id, idx);
+            }
+        }),
+        Step::QuickEditAt(n) => act(&app, move |a, _| {
+            let cart = a.ids.iter().enumerate().filter_map(|(i, id)| id.map(|id| (i as i32, id))).nth(n);
+            if let Some((idx, id)) = cart {
+                a.audit_action("quick edit");
+                a.edit_mode = true;
+                a.selected = Some(id);
+                a.open_quick_edit(id, idx);
+            }
+        }),
+        Step::Appearance(n) => act(&app, move |a, _| {
+            if let Some(ui) = a.ui.upgrade() {
+                ui.global::<Theme>().set_appearance(n);
+            }
+        }),
+        Step::CloseQuickEdit => act(&app, |a, _| {
+            a.close_quick_edit();
+            a.edit_mode = false;
+        }),
+        Step::CloseSetup => act(&app, |a, i| a.close_setup(false, i)),
+        Step::OpenSettings => act(&app, |a, _| a.open_settings(None)),
+        Step::OpenSettingsAt(i) => act(&app, move |a, _| a.open_settings(Some(i))),
+        Step::CloseSettings => act(&app, |a, _| {
+            if let Some(s) = a.settings.take() {
+                let _ = s.win.hide();
+            }
+        }),
+        Step::OpenSession => act(&app, |a, _| a.open_session_settings(None)),
+        Step::CloseSession => act(&app, |a, _| {
+            if let Some(s) = a.session_settings.take() {
+                let _ = s.win.hide();
+            }
+        }),
+        Step::OpenLog => act(&app, |a, _| a.open_playout_log()),
+        Step::CloseLog => act(&app, |a, _| {
+            if let Some(l) = a.playout_log.take() {
+                let _ = l.win.hide();
+            }
+        }),
+        Step::OpenSpeedBar => act(&app, |a, _| {
+            if let Some(id) = a.ids.iter().flatten().next().copied() {
+                a.open_speed_bar(id);
+            }
+        }),
+        Step::CloseSpeedBar => act(&app, |a, _| {
+            for b in a.speed_bars.drain(..) {
+                let _ = b.win.hide();
+            }
+        }),
+        Step::SetupSize(w, h) => act(&app, move |a, _| {
+            if let Some(s) = &a.setup {
+                s.win.window().set_size(slint::LogicalSize::new(w, h));
+            }
+        }),
+        Step::SetupSettings(shown) => act(&app, move |a, _| {
+            if let Some(s) = &a.setup {
+                s.win.set_settings_shown(shown);
+            }
+        }),
+        Step::SpeedAction(what) => act(&app, move |a, i| {
+            let snap = a.core.snapshot();
+            if let Some(b) = a.speed_bars.first_mut() {
+                b.action(what, &snap, i);
+            }
+        }),
+        Step::SetupClick(x, y) => {
+            // The window is taken out first: its callbacks borrow the app themselves.
+            let win = app.try_borrow().ok().and_then(|a| a.setup.as_ref().map(|s| s.win.clone_strong()));
+            if let Some(win) = win {
+                use slint::platform::{PointerEventButton, WindowEvent};
+                let w = win.window();
+                let position = slint::LogicalPosition::new(x, y);
+                w.dispatch_event(WindowEvent::PointerMoved { position });
+                w.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+                w.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+            }
+        }
+        Step::SetupType(text) => {
+            // The window is taken out first: its callbacks borrow the app themselves.
+            let win = app.try_borrow().ok().and_then(|a| a.setup.as_ref().map(|s| s.win.clone_strong()));
+            if let Some(win) = win {
+                use slint::platform::WindowEvent;
+                let w = win.window();
+                for ch in text.chars() {
+                    let t: slint::SharedString = ch.to_string().into();
+                    w.dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+                    w.dispatch_event(WindowEvent::KeyReleased { text: t });
+                }
+            }
+        }
+        Step::Reopen => act(&app, |_, i| {
+            if let Some(p) = std::env::var_os("BUBBLE_AUDIT_SESSION") {
+                i.push(Intent::Open(p.into()));
+            }
+        }),
+    }
+    slint::Timer::single_shot(Duration::from_millis(wait), move || run_step(me, steps, i + 1));
+}
+
+/// A screenshot as `name.png`: of the window the name says, or the main window.
+fn shot(app: &Rc<RefCell<App>>, name: &'static str) {
+    let Some(dir) = crate::audit::folder() else { return };
+    let path = dir.join(format!("{name}.png"));
+    let Ok(a) = app.try_borrow() else { return };
+    let save = |w: &slint::Window| crate::audit::save_png(w, &path);
+    let saved = match name {
+        n if n.starts_with("cart-setup-r5-") => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
+        "cart-setup" | "cart-setup-trim" | "cart-setup-sections" | "cart-setup-playing" | "cart-setup-zoom2"
+        | "cart-setup-zoom5" => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
+        "settings" | "settings-audio-dark" | "settings-audio-light" | "settings-midi-light" => {
+            a.settings.as_ref().is_some_and(|s| save(s.win.window()))
+        }
+        "session-settings" => a.session_settings.as_ref().is_some_and(|s| save(s.win.window())),
+        n if n.starts_with("log-") => a.playout_log.as_ref().is_some_and(|l| save(l.win.window())),
+        "playout-log" | "bars-playout-log" => a.playout_log.as_ref().is_some_and(|l| save(l.win.window())),
+        n if n == "bars-speed-bar" || n.starts_with("speedbar-") => {
+            a.speed_bars.first().is_some_and(|b| save(b.win.window()))
+        }
+        _ => a.ui.upgrade().is_some_and(|ui| save(ui.window())),
+    };
+    with_audit(|au| {
+        if saved {
+            au.shots.push(format!("{name}.png"));
+        } else {
+            au.notes.push(format!("{name}: no screenshot"));
+        }
+    });
+}
+
+/// Writes `results.json` and quits.
+fn finish(app: &Rc<RefCell<App>>) {
+    let Some(dir) = crate::audit::folder() else { return };
+    let (scale, size) = app
+        .try_borrow()
+        .ok()
+        .and_then(|a| a.ui.upgrade())
+        .map(|ui| {
+            let s = ui.window().size();
+            (ui.window().scale_factor(), (s.width, s.height))
+        })
+        .unwrap_or((1.0, (0, 0)));
+    let audit = AUDIT.with(|a| a.borrow_mut().take()).unwrap_or_default();
+    let mut latency = String::new();
+    for kind in ["page", "edit", "play", "progress style", "quick edit"] {
+        let v: Vec<String> = audit
+            .latency
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, ms)| format!("{ms:.1}"))
+            .collect();
+        let _ = write!(
+            latency,
+            "{}{}: [{}]",
+            if latency.is_empty() { "" } else { ", " },
+            json(kind),
+            v.join(", ")
+        );
+    }
+    let machine = crate::audit::machine_name();
+    let renderer = std::env::var("BUBBLE_RENDERER").unwrap_or_else(|_| "femtovg".into());
+    let list = |v: &[String]| v.iter().map(|s| json(s)).collect::<Vec<_>>().join(", ");
+    let text = format!(
+        "{{\n  \"bubble\": {},\n  \"renderer\": {},\n  \"machine\": {},\n  \"os\": {},\n  \
+         \"arch\": {},\n  \"scale\": {scale},\n  \"window\": [{}, {}],\n  \
+         \"latency_ms\": {{{latency}}},\n  \"phases\": [\n    {}\n  ],\n  \"shots\": [{}],\n  \
+         \"notes\": [{}]\n}}\n",
+        json(env!("CARGO_PKG_VERSION")),
+        json(&renderer),
+        json(&machine),
+        json(std::env::consts::OS),
+        json(std::env::consts::ARCH),
+        size.0,
+        size.1,
+        audit.phases.join(",\n    "),
+        list(&audit.shots),
+        list(&audit.notes),
+    );
+    // The log of this run, beside the results.
+    if let Some(log) = bubble_core::log::dir() {
+        let _ = std::fs::copy(log.join("bubble.log"), dir.join("bubble.log"));
+    }
+    match std::fs::write(dir.join("results.json"), text) {
+        Ok(()) => log_info("audit: finished"),
+        Err(e) => log_info(&format!("audit: results not written: {e}")),
+    }
+    let _ = slint::quit_event_loop();
+}
+
+/// A JSON string.
+fn json(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

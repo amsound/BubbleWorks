@@ -20,8 +20,7 @@ const TIME_NAME: &str = "%Y-%m-%d %H-%M-%S";
 
 /// The folder of a session's versions.
 pub fn folder(session: Uuid) -> Option<PathBuf> {
-    directories::ProjectDirs::from("app", "Bubble", "Bubble")
-        .map(|d| d.data_dir().join("Backups").join(session.to_string()))
+    crate::dirs::data_dir().map(|d| d.join("Backups").join(session.to_string()))
 }
 
 /// Keeps `bytes` as the session's newest version, unless the newest already is the same,

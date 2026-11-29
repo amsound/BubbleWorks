@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bubble_project::fingerprint::Match;
 use bubble_project::io::{backup_path, from_json_str, to_json_string};
@@ -7,11 +7,10 @@ use bubble_project::resolve::{Via, relative_path};
 use bubble_project::*;
 use proptest::prelude::*;
 
+/// The example session, embedded in the test executable so a test cross-built on one
+/// machine (the Mac) runs on another (the Windows PC) without the source tree.
 fn fixture() -> String {
-    fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/example.bubble"),
-    )
-    .unwrap()
+    include_str!("fixtures/example.bubble").to_string()
 }
 
 fn tmpdir() -> tempfile::TempDir {

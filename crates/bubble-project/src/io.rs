@@ -32,7 +32,7 @@ pub enum LoadError {
         column: usize,
         message: String,
     },
-    #[error("not a Bubble project")]
+    #[error("not a BubbleWorks session")]
     NotAProject,
     #[error(
         "project format version {0} is newer than this app supports ({CURRENT_FORMAT_VERSION})"

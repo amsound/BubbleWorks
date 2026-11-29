@@ -1,0 +1,561 @@
+// Playout Log: what played this run, newest at the bottom (board "Playout Log, new
+// layout", 2026-11-28). It follows new entries until scrolled up; All or Issues only
+// (refused carts and dropouts). Rows and selection come from Rust (src/playoutlog.rs);
+// Ctrl+C copies the selected rows.
+//
+//   [All | Issues]                                              [Export] [Clear]
+//   Cart              Started   Duration  Source        Result          Filename
+//   ■ 6 Interview Bed 08:21:11  00:29     Hotkey F3     Played to end   bed.wav
+
+import { ListView } from "std-widgets.slint";
+import { Theme, SysButton } from "theme.slint";
+import { Ic, SvgIcon } from "cs.slint";
+import { IconButton as BoxButton } from "quickedit.slint";
+
+// One row: a play (when it started, how long it ran, what triggered it and how it
+// ended), or something that happened on its own (refused, a dropout, the Outro, a note).
+export struct LogRow {
+    time: string,
+    swatch: color,
+    number: string,
+    label: string,
+    length: string,
+    // What triggered it: "Hotkey F7", "Click or touch".
+    source: string,
+    // How it ended or what happened: "Played to end", "Refused: file missing".
+    result: string,
+    file: string,
+    // 0 a play that ended, 7 one still playing; 2 refused, 3 dropout, 4 Outro,
+    // 5 ignored, 6 a note.
+    kind: int,
+    selected: bool,
+}
+
+// All or Issues.
+component Filter inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    callback chosen(int);
+    height: Theme.mac ? 26px : 32px;
+    border-radius: Theme.mac ? 6px : 4px;
+    border-width: Theme.mac ? 0px : 1px;
+    border-color: Theme.control-border;
+    background: Theme.mac ? Theme.text.transparentize(90%) : Theme.control;
+    // No clip: the end parts round their own outer corners (a rounded clip is drawn
+    // off-screen and pasted back, blurring what is inside at 150 %).
+    HorizontalLayout {
+        padding: Theme.mac ? 2px : 0px;
+        spacing: Theme.mac ? 2px : 0px;
+        for t[i] in root.labels: Rectangle {
+            min-width: label.preferred-width + 24px;
+            border-radius: Theme.mac ? 5px : 0px;
+            border-top-left-radius: Theme.mac ? 5px : i == 0 ? 4px : 0px;
+            border-bottom-left-radius: Theme.mac ? 5px : i == 0 ? 4px : 0px;
+            border-top-right-radius: Theme.mac ? 5px : i == root.labels.length - 1 ? 4px : 0px;
+            border-bottom-right-radius: Theme.mac ? 5px : i == root.labels.length - 1 ? 4px : 0px;
+            background: !Theme.mac ? transparent : i == root.current ? (Theme.dark ? #636366 : #ffffff) : ta.has-hover ? Theme.button-hover : transparent;
+            accessible-role: button;
+            accessible-label: t;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            // Windows' fill (a light tint of the accent when chosen, as the board; the
+            // hover colour under the pointer) sits inside the outline, which a fill to
+            // the edge covered. The outline is 1 dp, as the buttons beside it, and is
+            // drawn on whole pixels, so the inset is that rounded up (2 px at 150 %).
+            // Only the end segments stop short of the outer edge; the next segment's
+            // divider is drawn over it.
+            property <length> inset: ceil(1px / 1phx) * 1phx;
+            if !Theme.mac && (i == root.current || ta.has-hover): Rectangle {
+                x: i == 0 ? parent.inset : 0;
+                y: parent.inset;
+                width: parent.width - (i == 0 ? parent.inset : 0) - (i == root.labels.length - 1 ? parent.inset : 0);
+                height: parent.height - 2 * parent.inset;
+                border-top-left-radius: i == 0 ? 3px : 0px;
+                border-bottom-left-radius: i == 0 ? 3px : 0px;
+                border-top-right-radius: i == root.labels.length - 1 ? 3px : 0px;
+                border-bottom-right-radius: i == root.labels.length - 1 ? 3px : 0px;
+                background: i == root.current ? Theme.accent.transparentize(84%) : Theme.button-hover;
+            }
+            if i > 0 && !Theme.mac: Rectangle {
+                x: 0;
+                width: 1px;
+                background: Theme.control-border;
+            }
+            label := Text {
+                text: t;
+                color: Theme.text;
+                font-weight: i == root.current ? 600 : 400;
+            }
+            ta := TouchArea {
+                clicked => {
+                    root.chosen(i);
+                }
+            }
+        }
+    }
+}
+
+// A column head's name.
+component Head inherits Text {
+    in property <bool> right;
+    font-size: 12px;
+    color: Theme.weak-text;
+    horizontal-alignment: right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// The 12 dp gap between two column heads: a hairline in its middle, on a whole pixel,
+// and a handle that drags the column on its left wider or narrower (by `resized`, the
+// distance moved).
+component Divider inherits Rectangle {
+    callback resized(length);
+    // A double click or double tap: every column back to its default width.
+    callback reset();
+    width: 12px;
+    Rectangle {
+        x: round((parent.width / 2) / 1phx) * 1phx;
+        y: 4px;
+        width: 1phx;
+        height: parent.height - 8px;
+        background: ta.has-hover || ta.pressed ? Theme.accent : Theme.card-border;
+    }
+    // 20 dp to grab with a finger, over the 12 dp gap and a little of each column, and
+    // up into the toolbar's padding (not down: the list would take the touch).
+    ta := TouchArea {
+        x: -4px;
+        y: -8px;
+        width: parent.width + 8px;
+        height: parent.height + 8px;
+        mouse-cursor: col-resize;
+        // In whole pixels (a finger can move by fractions), so the hairlines stay sharp.
+        moved => {
+            if self.pressed {
+                root.resized(round((self.mouse-x - self.pressed-x) / 1phx) * 1phx);
+            }
+        }
+        double-clicked => {
+            root.reset();
+        }
+    }
+}
+
+export component PlayoutLogWindow inherits Window {
+    in property <image> window-icon;
+    title: Theme.mac ? "Playout Log" : "Playout log";
+    icon: window-icon;
+    preferred-width: 940px;
+    preferred-height: 480px;
+    // Room for every column at its least, Filename included.
+    min-width: 620px;
+    min-height: 260px;
+    background: Theme.window-bg;
+    default-font-family: Theme.ui-font;
+    default-font-size: Theme.mac ? 13px : 14px;
+
+    in property <[LogRow]> rows;
+    in property <int> filter;
+    in property <int> all-count;
+    // Follows new entries; false once scrolled up (shows the round "Jump to latest").
+    in-out property <bool> following: true;
+
+    // A row pressed: its index, and whether Shift or ⌘/Ctrl was held.
+    callback row-pressed(int, bool, bool);
+    // "all", "problems", "copy", "export", "clear".
+    callback action(string);
+
+    property <length> row-h: 36px;
+    // Column widths: these defaults, or dragged by the hairlines between the heads.
+    // Filename takes what is left.
+    in-out property <length> col-cart: 220px;
+    in-out property <length> col-started: 68px;
+    in-out property <length> col-duration: 66px;
+    in-out property <length> col-source: 130px;
+    in-out property <length> col-result: 104px;
+    // The room left for Filename past its 80 dp, with the columns at their set widths
+    // (below 0: the window is narrower than they are).
+    property <length> col-spare: heads.width - 32px - 60px - 80px
+        - root.col-cart - root.col-started - root.col-duration - root.col-source - root.col-result;
+    // The widths drawn. A window narrower than the columns takes the room back from
+    // them (Source first, then Result, Cart, Duration, Started, each down to its least),
+    // so the list never scrolls sideways; the set widths are kept, and return when the
+    // window widens again. At their least they fit the smallest window. Worked out on a
+    // resize or a change of the set widths, not bound: as bindings they fed the
+    // window's least width, which fed them back (a binding loop).
+    property <length> w-cart: 220px;
+    property <length> w-started: 68px;
+    property <length> w-duration: 66px;
+    property <length> w-source: 130px;
+    property <length> w-result: 104px;
+    public function fit-columns() {
+        let over = max(0px, ceil(-root.col-spare / 1phx) * 1phx);
+        let a = min(over, max(0px, root.col-source - 90px));
+        let b = min(over - a, max(0px, root.col-result - 90px));
+        let c = min(over - a - b, max(0px, root.col-cart - 120px));
+        let d = min(over - a - b - c, max(0px, root.col-duration - 48px));
+        let e = min(over - a - b - c - d, max(0px, root.col-started - 56px));
+        root.w-source = root.col-source - a;
+        root.w-result = root.col-result - b;
+        root.w-cart = root.col-cart - c;
+        root.w-duration = root.col-duration - d;
+        root.w-started = root.col-started - e;
+    }
+    changed col-spare => {
+        root.fit-columns();
+    }
+    init => {
+        root.fit-columns();
+    }
+    // A drag starts from the widths drawn (so the column moves with the pointer), and
+    // grows only into the room Filename can spare.
+    function settle-columns() {
+        root.col-cart = root.w-cart;
+        root.col-started = root.w-started;
+        root.col-duration = root.w-duration;
+        root.col-source = root.w-source;
+        root.col-result = root.w-result;
+    }
+    pure function grow(w: length, d: length, lo: length, hi: length) -> length {
+        clamp(w + min(d, max(0px, root.col-spare)), lo, max(lo, hi))
+    }
+    function reset-columns() {
+        root.col-cart = 220px;
+        root.col-started = 68px;
+        root.col-duration = 66px;
+        root.col-source = 130px;
+        root.col-result = 104px;
+    }
+    // Whether the list is scrolled to the end (within half a row).
+    function at-bottom() -> bool {
+        list.content-y <= min(0px, list.visible-height - root.rows.length * root.row-h) + root.row-h / 2
+    }
+    // Scrolled to the newest entry.
+    public function to-latest() {
+        list.content-y = min(0px, list.visible-height - root.rows.length * root.row-h);
+        root.following = true;
+    }
+    // Rows changed (from Rust, which keeps one model and updates it in place): scroll
+    // to the newest if following, and again once the list has drawn (twice, in case a
+    // frame is late), as cover: the list counts a new row only when it draws (B-045,
+    // B-057; checked on the Go 3 with BUBBLE_AUDIT_SCRIPT=logscroll).
+    public function follow() {
+        if root.following {
+            root.to-latest();
+            root.relatches = 2;
+            relatch.running = true;
+            relatch.restart();
+        }
+    }
+    property <int> relatches;
+    relatch := Timer {
+        interval: root.relatches == 2 ? 60ms : 250ms;
+        running: false;
+        triggered => {
+            root.relatches -= 1;
+            self.running = root.relatches > 0;
+            if root.following {
+                root.to-latest();
+            }
+        }
+    }
+
+    FocusScope {
+        key-pressed(e) => {
+            if e.modifiers.control && (e.text == "c" || e.text == "C") {
+                root.action("copy");
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            // Toolbar: the filter, and Export and Clear as icon buttons.
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+                vertical-stretch: 0;
+                Filter {
+                    labels: ["All", "Issues"];
+                    current: root.filter;
+                    chosen(i) => {
+                        root.action(i == 1 ? "problems" : "all");
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                BoxButton {
+                    y: (parent.height - self.height) / 2;
+                    label: "Export as CSV…";
+                    tip-below: true;
+                    // Exports what is shown (All or Issues).
+                    enabled: root.rows.length > 0;
+                    svg: Ic.share;
+                    has-svg: true;
+                    clicked => {
+                        root.action("export");
+                    }
+                }
+                // As quick edit's Delete.
+                BoxButton {
+                    y: (parent.height - self.height) / 2;
+                    label: Theme.mac ? "Clear Log…" : "Clear log…";
+                    destructive: true;
+                    tip-below: true;
+                    enabled: root.all-count > 0;
+                    svg: Ic.delete;
+                    has-svg: true;
+                    clicked => {
+                        root.action("clear");
+                    }
+                }
+            }
+            // Column heads, with a hairline between them that can be dragged to make a
+            // column wider or narrower.
+            heads := HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                height: 22px;
+                vertical-stretch: 0;
+                Head {
+                    width: root.w-cart;
+                    text: "Cart";
+                }
+                Divider {
+                    resized(d) => {
+                        root.settle-columns();
+                        root.col-cart = root.grow(root.col-cart, d, 120px, 600px);
+                    }
+                    reset => {
+                        root.reset-columns();
+                    }
+                }
+                Head {
+                    width: root.w-started;
+                    text: "Started";
+                }
+                Divider {
+                    resized(d) => {
+                        root.settle-columns();
+                        root.col-started = root.grow(root.col-started, d, 56px, 240px);
+                    }
+                    reset => {
+                        root.reset-columns();
+                    }
+                }
+                Head {
+                    width: root.w-duration;
+                    text: "Duration";
+                }
+                Divider {
+                    resized(d) => {
+                        root.settle-columns();
+                        root.col-duration = root.grow(root.col-duration, d, 48px, 200px);
+                    }
+                    reset => {
+                        root.reset-columns();
+                    }
+                }
+                Head {
+                    width: root.w-source;
+                    text: "Source";
+                }
+                Divider {
+                    resized(d) => {
+                        root.settle-columns();
+                        root.col-source = root.grow(root.col-source, d, 90px, 400px);
+                    }
+                    reset => {
+                        root.reset-columns();
+                    }
+                }
+                Head {
+                    width: root.w-result;
+                    text: "Result";
+                }
+                Divider {
+                    resized(d) => {
+                        root.settle-columns();
+                        root.col-result = root.grow(root.col-result, d, 90px, 600px);
+                    }
+                    reset => {
+                        root.reset-columns();
+                    }
+                }
+                Head {
+                    horizontal-stretch: 1;
+                    text: "Filename";
+                }
+            }
+            Rectangle {
+                height: 1px;
+                vertical-stretch: 0;
+                background: Theme.card-border;
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.cart-panel;
+                // A smaller window while following: the newest row stays in view.
+                changed height => {
+                    if root.following {
+                        root.to-latest();
+                    }
+                }
+                // A mouse wheel scrolls in a short animation, and `scrolled` comes at its
+                // start, before the view has moved: wheeling back down to the end read as
+                // still scrolled up, and new entries landed out of sight. So the check is
+                // made again once the motion has settled.
+                settle := Timer {
+                    interval: 250ms;
+                    running: false;
+                    triggered => {
+                        self.running = false;
+                        root.following = root.at-bottom();
+                    }
+                }
+                list := ListView {
+                    // The list's height changed (a row counted): follow again. It was not
+                    // enough on its own for B-045 in the logscroll run on the Go 3 (the
+                    // timer above fixed it there); kept as cheap extra cover.
+                    changed viewport-height => {
+                        if root.following {
+                            root.to-latest();
+                        }
+                    }
+                    scrolled => {
+                        // The user scrolls: no catching up that would pull the view back.
+                        relatch.running = false;
+                        // At the bottom (within a row): following; otherwise not.
+                        root.following = root.at-bottom();
+                        // Each notch puts the check back, until the scrolling stops.
+                        settle.running = true;
+                        settle.restart();
+                    }
+                    for r[i] in root.rows: Rectangle {
+                        height: root.row-h;
+                        // Refused red, a dropout amber, chosen rows the accent, and the
+                        // row under the pointer a shade lighter (dark) or darker (light).
+                        background: r.selected ? Theme.accent.transparentize(78%) : r.kind == 2 ? Theme.danger-text.transparentize(86%) : r.kind == 3 ? Theme.warning.transparentize(86%) : row-ta.has-hover ? Theme.text.transparentize(94%) : transparent;
+                        if r.selected: Rectangle {
+                            x: 0;
+                            width: 3px;
+                            background: Theme.accent;
+                        }
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 12px;
+                            HorizontalLayout {
+                                width: root.w-cart;
+                                spacing: 8px;
+                                // The cart's colour, with a faint line so a colour close to
+                                // the background still shows (dark and light).
+                                Rectangle {
+                                    width: 12px;
+                                    height: 12px;
+                                    y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+                                    border-radius: 3px;
+                                    background: r.swatch;
+                                    border-width: 1phx;
+                                    border-color: Theme.dark ? #ffffff66 : #0000004d;
+                                    visible: r.number != "";
+                                }
+                                Text {
+                                    width: 24px;
+                                    text: r.number;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: r.label;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                width: root.w-started;
+                                text: r.time;
+                                overflow: elide;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                width: root.w-duration;
+                                text: r.length;
+                                overflow: elide;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                width: root.w-source;
+                                text: r.source;
+                                overflow: elide;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            // Refused red and a dropout amber, both bold; still playing
+                            // green.
+                            Text {
+                                width: root.w-result;
+                                text: r.result;
+                                overflow: elide;
+                                font-weight: r.kind == 2 || r.kind == 3 || r.kind == 7 ? 600 : 400;
+                                color: r.kind == 2 ? Theme.danger-text : r.kind == 3 ? Theme.warning : r.kind == 7 ? Theme.ok-text : Theme.text;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: r.file;
+                                overflow: elide;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                        }
+                        row-ta := TouchArea {
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                    root.row-pressed(i, e.modifiers.shift, e.modifiers.control || e.modifiers.meta);
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.rows.length == 0: VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.filter == 1 ? "No issues" : "Nothing has played yet";
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                    }
+                }
+                // Back to the newest entry: a round down arrow.
+                if !root.following && root.rows.length > 0: Rectangle {
+                    x: parent.width - self.width - 20px;
+                    y: parent.height - self.height - 14px;
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: Theme.accent;
+                    drop-shadow-blur: 8px;
+                    drop-shadow-color: #00000050;
+                    accessible-role: button;
+                    accessible-label: Theme.mac ? "Jump to Latest" : "Jump to latest";
+                    SvgIcon {
+                        files: Ic.arrow-down;
+                        dp: 16px;
+                        colour: Theme.on-accent;
+                    }
+                    TouchArea {
+                        clicked => {
+                            root.to-latest();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

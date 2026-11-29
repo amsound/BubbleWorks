@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::SystemTime;
 
-use bubble_project::session::{collect_file, create_session_folder};
+use bubble_project::session::collect_file;
 use uuid::Uuid;
 
 use super::{Core, Intent, PendingAction, Snapshot};
@@ -375,27 +375,46 @@ impl Core {
         }
     }
 
+    /// "Create" in the New Session dialog. Only the name is checked here (no disk). The
+    /// folder, and for an empty session its file, are made on a helper thread: the
+    /// intent goes through the same line as the other disk work ([`Core::apply`]), and
+    /// [`Core::start_after_create`] goes on from there once the folder exists.
     pub fn create_session(&mut self, intents: &mut Vec<Intent>) {
         let Some(ns) = self.prompts.new_session.take() else {
             return;
         };
-        let file = match create_session_folder(&ns.location, &ns.name) {
-            Ok(f) => f,
-            Err(e) => {
-                self.prompts.new_session = Some(NewSession {
-                    error: Some(e.to_string()),
-                    ..ns
-                });
-                return;
-            }
-        };
-        let name = bubble_project::session::clean_name(&ns.name);
-        let wav = ns.convert_to_wav;
-        match ns.then {
-            AfterCreate::Empty => intents.push(Intent::CreateSession(file, name, wav)),
+        if bubble_project::session::clean_name(&ns.name).is_empty() {
+            self.prompts.new_session = Some(NewSession {
+                error: Some(bubble_project::session::SessionError::NoName.to_string()),
+                ..ns
+            });
+            return;
+        }
+        intents.push(Intent::CreateSession(
+            ns.location,
+            ns.name,
+            ns.convert_to_wav,
+            ns.then,
+        ));
+    }
+
+    /// What follows once a new session's folder exists (and, for an empty session or
+    /// one to copy files into, its file is written and open): copy files in, import, or
+    /// save the open session into it. `file` is the new session's file, `name` its
+    /// cleaned name. Only starts helper threads; no disk work happens here.
+    pub(super) fn start_after_create(
+        &mut self,
+        then: AfterCreate,
+        file: PathBuf,
+        name: String,
+        wav: bool,
+    ) {
+        match then {
+            // Written and opened already.
+            AfterCreate::Empty => {}
             AfterCreate::Assign(p, r, c, files) => {
-                intents.push(Intent::CreateSession(file.clone(), name, wav));
-                // Copy into the new session once it exists (next frame).
+                // The new session is open by now: the copy starts, and its files are
+                // assigned when it is done.
                 let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
                 let label = "Copying files into the session…".to_string();
                 self.start_job_at(label, Some((p, r, c)), move |ctl| {

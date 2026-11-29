@@ -5,8 +5,9 @@
 //! engine commands. The controller never touches audio-thread state directly: it
 //! sends [`EngineCommand`]s and reads [`bubble_engine::EngineStatus`] atomics.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bubble_engine::loader::SourceInfo;
@@ -18,7 +19,7 @@ use bubble_engine::{
 };
 use bubble_project::{
     Action, AssetMeta, Binding, BindingSource, Cart, Control, Curve, DuplicatePolicy,
-    ExclusiveGroup, Extra, FadeSpec, MouseMode, OutroStart, Page, Project, Retrigger, Scope,
+    AssetRef, ExclusiveGroup, Extra, FadeSpec, MouseMode, OutroStart, Page, Project, Retrigger, Scope,
     Section, Sections, StopScope, Trim, io as pio, make_asset_ref, output_index, relink,
 };
 use uuid::Uuid;
@@ -36,6 +37,101 @@ pub enum ControlError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// A file about to be assigned, looked at off the session's lock
+/// ([`Controller::prepare_file`]).
+pub struct PreparedFile {
+    abs: PathBuf,
+    /// The session folder the asset's path was made relative to.
+    dir: Option<PathBuf>,
+    asset: std::io::Result<AssetRef>,
+}
+
+/// A relink worked out off the lock ([`Controller::prepare_relink`]).
+pub struct PreparedRelink {
+    asset: Uuid,
+    file: PathBuf,
+    dir: Option<PathBuf>,
+    /// The assets pointed at new places, as the copy had them.
+    changes: Vec<AssetRef>,
+}
+
+/// Files assets are to move to, looked at off the lock ([`Controller::prepare_moves`]).
+pub struct PreparedMoves {
+    dir: Option<PathBuf>,
+    moves: Vec<(Uuid, PathBuf)>,
+    refs: HashMap<Uuid, AssetRef>,
+}
+
+/// A Save As being made without the session's lock ([`Controller::save_as_plan`]).
+pub struct SaveAsPlan {
+    snapshot: Arc<Project>,
+    old_dir: Option<PathBuf>,
+    /// The session's own file when planned, to tell whether it is still the same session.
+    old_path: Option<PathBuf>,
+    new_dir: PathBuf,
+    path: PathBuf,
+}
+
+/// A Save As ready to be applied ([`Controller::finish_save_as_written`] or
+/// [`Controller::finish_save_as_encoded`]).
+pub struct SaveAsDone {
+    plan: SaveAsPlan,
+    copy: Project,
+    /// Assets pointed at files moved into the new session.
+    moved: Vec<AssetRef>,
+    bytes: Option<Vec<u8>>,
+    resolved: Option<Resolved>,
+}
+
+impl SaveAsPlan {
+    /// The session as it will be saved: paths rebased to the new folder, named after
+    /// the file, and assets in `moves` pointing at their moved copies.
+    fn build(&self, moves: &[(Uuid, PathBuf)]) -> Result<(Project, Vec<AssetRef>), ControlError> {
+        let mut copy = Project::clone(&self.snapshot);
+        bubble_project::resolve::rebase_paths(&mut copy, self.old_dir.as_deref(), &self.new_dir);
+        name_after_file(&mut copy, &self.path);
+        let mut moved = Vec::new();
+        for (id, file) in moves {
+            let r = make_asset_ref(Some(&self.new_dir), file)?;
+            if let Some(a) = copy.asset_mut(*id) {
+                a.path = r.path.clone();
+                a.absolute_hint = r.absolute_hint.clone();
+            }
+            moved.push(AssetRef { id: *id, ..r });
+        }
+        Ok((copy, moved))
+    }
+
+    /// Writes the new file. Takes no lock.
+    pub fn write(self) -> Result<SaveAsDone, ControlError> {
+        let (mut copy, moved) = self.build(&[])?;
+        pio::save(&mut copy, &self.path)?;
+        Ok(SaveAsDone {
+            plan: self,
+            copy,
+            moved,
+            bytes: None,
+            resolved: None,
+        })
+    }
+
+    /// Makes the new file's bytes (the caller writes them) and looks up where its
+    /// assets are, so that arming them again later does not touch the disk under the
+    /// lock. Takes no lock.
+    pub fn encode(self, moves: &[(Uuid, PathBuf)]) -> Result<SaveAsDone, ControlError> {
+        let (mut copy, moved) = self.build(moves)?;
+        let bytes = pio::encode_for_save(&mut copy)?;
+        let resolved = crate::assets::resolve_all(&copy, Some(&self.new_dir));
+        Ok(SaveAsDone {
+            plan: self,
+            copy,
+            moved,
+            bytes: Some(bytes),
+            resolved: Some(resolved),
+        })
+    }
 }
 
 /// What the UI should show for a cart.
@@ -111,6 +207,9 @@ pub enum LogKind {
     Dropout(String),
     /// A new voice carries on a play (a seek in Cart Setup); not shown on its own.
     Continued,
+    /// The voice's output device went (unplugged) and did not come back when the
+    /// outputs were reopened: its play ended there, though the engine never said so.
+    OutputLost,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +221,15 @@ pub struct LogEntry {
     /// The engine's voice for a start (once the engine has started it), an end, or a
     /// voice carrying on another's play (a seek): pairs each play's start and end.
     pub voice: Option<u64>,
+    /// What triggered a cart that was refused (a start carries its own in `Started`).
+    pub source: Option<TriggerSource>,
+    /// The key or MIDI message that started or was refused ("F7"), as it was then.
+    pub input: Option<String>,
+}
+
+/// Whether a command stops sound (it is then kept and retried if the ring is full).
+fn is_stop(cmd: &EngineCommand) -> bool {
+    matches!(cmd, EngineCommand::Stop { .. } | EngineCommand::Kill { .. })
 }
 
 /// Entries the playout log keeps; older ones go.
@@ -135,12 +243,23 @@ pub struct Learn {
 }
 
 pub struct Controller {
-    project: Project,
+    // Shared, copied on write: a snapshot takes a reference instead of copying the
+    // whole session while the lock is held (the hot-key thread waits on that lock).
+    project: Arc<Project>,
     path: Option<PathBuf>,
     dirty: bool,
     edits: u64,
     /// One engine per output device; empty without audio.
     engines: Vec<EngineHandle>,
+    /// Each engine's lasting id (same order as `engines`): what tells a voice apart in
+    /// the playout log. A stream kept when outputs are reopened keeps its id although its
+    /// place in `engines` may change (a device back ahead of it), so a play that runs on
+    /// through the reopening still pairs its start with its end.
+    engine_ids: Vec<u64>,
+    /// The ids of engines last detached, by their status (a kept stream is attached
+    /// again), and the next new id.
+    detached_ids: Vec<(Arc<bubble_engine::EngineStatus>, u64)>,
+    next_engine_id: u64,
     /// Output letter (index) → where it plays.
     routes: Vec<Route>,
     assets: AssetCache,
@@ -154,18 +273,26 @@ pub struct Controller {
     current_page: usize,
     log: VecDeque<LogEntry>,
     log_total: u64,
+    /// The key or MIDI message being handled (see `handle_input`), for the log.
+    input_name: Option<String>,
     log_rev: u64,
     learn: Option<Learn>,
     /// Carts slowed (or halted) by the speed bar's `x0`.
     slowed: std::collections::HashSet<Uuid>,
     /// Round-robin cursor for overlapped bindings.
     overlap_cursor: HashMap<String, usize>,
-    undo: Vec<Project>,
-    redo: Vec<Project>,
+    // Shared with the project they were taken from until it is next changed.
+    undo: Vec<Arc<Project>>,
+    redo: Vec<Arc<Project>>,
     /// Key and time of the last checkpoint, for coalescing rapid edits.
     last_checkpoint: Option<(String, std::time::Instant)>,
     batch: bool,
     machine: Machine,
+    /// Stops (stop cart, page, all, fades, kills) an engine's full command ring turned
+    /// away, as (engine index, command), oldest first. They are sent again, ahead of
+    /// anything new, as soon as there is room (see `flush_deferred`). Plays are never
+    /// kept here: a trigger that could not start must not start late.
+    deferred_stops: Vec<(usize, EngineCommand)>,
 }
 
 /// Settings that belong to this machine rather than the session (Bubble's
@@ -195,7 +322,10 @@ const COALESCE: std::time::Duration = std::time::Duration::from_millis(1000);
 #[derive(Clone, Debug)]
 pub struct CartClip {
     pub cart: Cart,
-    pub asset: Option<bubble_project::AssetRef>,
+    pub asset: Option<AssetRef>,
+    /// A cut cart's own triggers (hot keys, MIDI), each aimed at it alone, which its
+    /// paste takes back. Empty for a copy: a pasted copy never takes the original's.
+    pub bindings: Vec<bubble_project::Binding>,
 }
 
 /// Which carts "Reassign Outputs" changes.
@@ -247,11 +377,14 @@ impl AttrSet {
 impl Controller {
     pub fn new(project: Project, path: Option<PathBuf>) -> Self {
         let mut c = Controller {
-            project,
+            project: Arc::new(project),
             path,
             dirty: false,
             edits: 0,
             engines: Vec::new(),
+            engine_ids: Vec::new(),
+            detached_ids: Vec::new(),
+            next_engine_id: 0,
             routes: Vec::new(),
             assets: AssetCache::new(),
             resolved: None,
@@ -262,6 +395,7 @@ impl Controller {
             current_page: 0,
             log: VecDeque::new(),
             log_total: 0,
+            input_name: None,
             log_rev: 0,
             learn: None,
             slowed: Default::default(),
@@ -271,34 +405,27 @@ impl Controller {
             last_checkpoint: None,
             batch: false,
             machine: Machine::default(),
+            deferred_stops: Vec::new(),
         };
         c.rebuild_keys();
         c
     }
 
-    /// A new project with sensible default bindings (Esc = stop all).
+    /// A new project. It starts with no key or MIDI bindings: no key (Escape included)
+    /// does anything until the user assigns it to a cart.
     pub fn new_project(name: &str) -> Project {
-        let mut p = Project::new(name);
-        p.bindings.push(Binding {
-            id: Uuid::new_v4(),
-            source: BindingSource::Key {
-                key: "Escape".into(),
-                modifiers: vec![],
-            },
-            action: Action::StopAll,
-            targets: vec![],
-            policy: None,
-            scope: None,
-            velocity_to_gain: false,
-            extra: Extra::new(),
-        });
-        p
+        Project::new(name)
     }
 
     // ----- project / file -------------------------------------------------
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    /// The project, shared: no copy is made until either side changes it.
+    pub fn project_shared(&self) -> Arc<Project> {
+        Arc::clone(&self.project)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -329,7 +456,7 @@ impl Controller {
     /// Replaces the project (New/Open): stops audio and re-arms all assets.
     pub fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
         self.stop_all(false);
-        self.project = project;
+        self.project = Arc::new(project);
         self.path = path;
         self.dirty = false;
         self.current_page = 0;
@@ -372,7 +499,7 @@ impl Controller {
             .path
             .clone()
             .ok_or_else(|| ControlError::Invalid("project has no file yet".into()))?;
-        pio::save(&mut self.project, &path)?;
+        pio::save(Arc::make_mut(&mut self.project), &path)?;
         self.dirty = false;
         self.info(format!("Saved {}", path.display()));
         Ok(())
@@ -381,14 +508,37 @@ impl Controller {
     /// Starts a save done elsewhere: the file's path and bytes, without touching the
     /// disk. The session counts as saved from now, so an edit made while the file is
     /// being written still counts as unsaved; [`Self::save_finished`] says how it went.
+    ///
+    /// Turns the session into text while holding the lock; the app uses
+    /// [`Self::begin_save_shared`] and [`Self::encode_snapshot`] to do that elsewhere.
     pub fn begin_save(&mut self) -> Result<(PathBuf, Vec<u8>), ControlError> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| ControlError::Invalid("project has no file yet".into()))?;
-        let bytes = pio::encode_for_save(&mut self.project)?;
+        let bytes = pio::encode_for_save(Arc::make_mut(&mut self.project))?;
         self.dirty = false;
         Ok((path, bytes))
+    }
+
+    /// As [`Self::begin_save`], but hands back the session itself, shared, to be turned
+    /// into bytes by [`Self::encode_snapshot`] after the lock is let go: a large session
+    /// takes a while to encode, and a hot key or MIDI trigger must not wait for it. If
+    /// encoding fails, tell [`Self::save_finished`] so the session counts as unsaved.
+    pub fn begin_save_shared(&mut self) -> Result<(PathBuf, Arc<Project>), ControlError> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| ControlError::Invalid("project has no file yet".into()))?;
+        self.dirty = false;
+        Ok((path, Arc::clone(&self.project)))
+    }
+
+    /// The bytes of a save for a session taken with [`Self::begin_save_shared`]. Needs no
+    /// lock; works on a copy.
+    pub fn encode_snapshot(project: &Project) -> Result<Vec<u8>, ControlError> {
+        let mut copy = project.clone();
+        Ok(pio::encode_for_save(&mut copy)?)
     }
 
     /// A save from [`Self::begin_save`] has ended. If it failed, the session is unsaved.
@@ -402,17 +552,79 @@ impl Controller {
 
     /// Saves to a new location, rewriting asset paths relative to it.
     pub fn save_as(&mut self, path: &Path) -> Result<(), ControlError> {
-        let new_dir = std::path::absolute(path.parent().unwrap_or(Path::new(".")))?;
-        let old_dir = self.project_dir();
-        let mut copy = self.project.clone();
-        bubble_project::resolve::rebase_paths(&mut copy, old_dir.as_deref(), &new_dir);
-        name_after_file(&mut copy, path);
-        pio::save(&mut copy, path)?;
-        self.project = copy;
-        self.path = Some(path.to_path_buf());
-        self.dirty = false;
-        self.info(format!("Saved {}", path.display()));
+        let done = self.save_as_plan(path)?.write()?;
+        self.finish_save_as_written(done);
         Ok(())
+    }
+
+    /// The first step of a Save As done without the lock: what is needed to prepare the
+    /// copy, taken quickly. Then [`SaveAsPlan::write`] or [`SaveAsPlan::encode`] off the
+    /// lock, and a `finish_save_as_*` under it.
+    pub fn save_as_plan(&self, path: &Path) -> Result<SaveAsPlan, ControlError> {
+        Ok(SaveAsPlan {
+            snapshot: Arc::clone(&self.project),
+            old_dir: self.project_dir(),
+            old_path: self.path.clone(),
+            new_dir: std::path::absolute(path.parent().unwrap_or(Path::new(".")))?,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Moves the session over to the file [`SaveAsPlan::write`] wrote.
+    pub fn finish_save_as_written(&mut self, done: SaveAsDone) {
+        let path = done.plan.path.clone();
+        self.install_save_as(done);
+        self.info(format!("Saved {}", path.display()));
+    }
+
+    /// Moves the session over to the file whose bytes [`SaveAsPlan::encode`] made (the
+    /// caller writes them); returns the bytes. Assets are armed again from the files
+    /// looked up off the lock.
+    pub fn finish_save_as_encoded(&mut self, mut done: SaveAsDone) -> Vec<u8> {
+        let bytes = done.bytes.take().unwrap_or_default();
+        let resolved = done.resolved.take();
+        // Only a session that took the new file is armed again, and only with lookups
+        // made for it.
+        if self.install_save_as(done) {
+            if let Some(r) = resolved {
+                self.use_resolved(r);
+            }
+            self.rearm();
+        }
+        bytes
+    }
+
+    /// Takes the prepared copy as the session. If the session was edited since the plan
+    /// was made (rare: a MIDI learn, say), the live one stays, with the new location's
+    /// paths put on it, and counts as unsaved: the file lacks those edits.
+    fn install_save_as(&mut self, done: SaveAsDone) -> bool {
+        let SaveAsDone {
+            plan,
+            copy,
+            moved,
+            ..
+        } = done;
+        if Arc::ptr_eq(&self.project, &plan.snapshot) {
+            self.project = Arc::new(copy);
+            self.dirty = false;
+        } else if self.path == plan.old_path && self.project.id == plan.snapshot.id {
+            let live = Arc::make_mut(&mut self.project);
+            bubble_project::resolve::rebase_paths(live, plan.old_dir.as_deref(), &plan.new_dir);
+            name_after_file(live, &plan.path);
+            for r in moved {
+                if let Some(a) = live.asset_mut(r.id) {
+                    a.path = r.path;
+                    a.absolute_hint = r.absolute_hint;
+                }
+            }
+            self.mark_dirty();
+        } else {
+            // Another session was opened since: it is none of this file's business. The
+            // file stands on its own; the live session keeps its own path and state.
+            return false;
+        }
+        self.path = Some(plan.path);
+        true
     }
 
     // ----- engine ---------------------------------------------------------
@@ -438,8 +650,30 @@ impl Controller {
                 .all(|w| w[0].status().sample_rate() == w[1].status().sample_rate()),
             "all output devices must share one sample rate"
         );
+        // Stops kept for the old engines mean nothing to the new ones.
+        self.deferred_stops.clear();
+        let known = std::mem::take(&mut self.detached_ids);
+        let before: Vec<u64> = known.iter().map(|(_, id)| *id).collect();
+        self.engine_ids = engines
+            .iter()
+            .map(|e| {
+                known
+                    .iter()
+                    .find(|(s, _)| Arc::ptr_eq(s, e.status()))
+                    .map(|(_, id)| *id)
+                    .unwrap_or_else(|| {
+                        self.next_engine_id += 1;
+                        self.next_engine_id
+                    })
+            })
+            .collect();
         self.engines = engines;
         self.routes = routes;
+        let gone: Vec<u64> = before
+            .into_iter()
+            .filter(|id| !self.engine_ids.contains(id))
+            .collect();
+        self.log_lost_plays(&gone);
         let rate = self.rate();
         self.apply_master();
         if rate > 0 && self.assets.rate() != rate {
@@ -447,10 +681,51 @@ impl Controller {
         }
     }
 
+    /// Plays still open on engines that are gone (their device unplugged and not back):
+    /// their end goes in the log, so the Playout Log no longer shows them playing.
+    fn log_lost_plays(&mut self, gone: &[u64]) {
+        if gone.is_empty() {
+            return;
+        }
+        let ended: std::collections::HashSet<u64> = self
+            .log
+            .iter()
+            .filter(|e| matches!(e.kind, LogKind::Ended(_) | LogKind::OutputLost))
+            .filter_map(|e| e.voice)
+            .collect();
+        let open: Vec<(Option<Uuid>, String, u64)> = self
+            .log
+            .iter()
+            .filter(|e| matches!(e.kind, LogKind::Started(_) | LogKind::Continued))
+            .filter_map(|e| e.voice.map(|v| (e.cart, e.label.clone(), v)))
+            .filter(|(_, _, v)| gone.contains(&(v >> 48)) && !ended.contains(v))
+            .collect();
+        for (cart, label, v) in open {
+            self.log_push(cart, label, LogKind::OutputLost);
+            if let Some(e) = self.log.back_mut() {
+                e.voice = Some(v);
+            }
+        }
+    }
+
     /// Disconnects every engine (the caller drops the streams).
     pub fn detach_engines(&mut self) -> Vec<EngineHandle> {
         self.routes.clear();
-        std::mem::take(&mut self.engines)
+        self.deferred_stops.clear();
+        // Already detached (a reopen detaches first, then again before attaching):
+        // the ids of the engines detached before are kept, so the plays on them can
+        // still be ended in the log when the outputs come back without them.
+        if self.engines.is_empty() {
+            return Vec::new();
+        }
+        let ids = std::mem::take(&mut self.engine_ids);
+        let engines = std::mem::take(&mut self.engines);
+        self.detached_ids = engines
+            .iter()
+            .zip(ids)
+            .map(|(e, id)| (e.status().clone(), id))
+            .collect();
+        engines
     }
 
     /// The first engine (output A's device), for diagnostics.
@@ -544,15 +819,133 @@ impl Controller {
     }
 
     fn send_to(&mut self, engine: usize, cmd: EngineCommand) -> bool {
+        // Stops turned away earlier go first, so they keep their place in the order.
+        self.flush_deferred();
+        let stop = is_stop(&cmd);
+        let waiting = self.deferred_stops.iter().any(|(e, _)| *e == engine);
+        // A stop must not overtake one still waiting for room: queue it behind.
+        if stop && waiting {
+            if self.engines.get(engine).is_some() {
+                self.defer_stop(engine, cmd);
+                self.log_push(None, String::new(), LogKind::Rejected("engine busy".into()));
+            }
+            return false;
+        }
+        // Nor may anything else: a play sent ahead of a waiting stop would be stopped by
+        // it a moment later (the ring can free a slot between the flush above and this
+        // send). Refused and logged like any play into a full ring; it never starts late.
+        if waiting {
+            if self.engines.get(engine).is_some() {
+                self.log_push(None, String::new(), LogKind::Rejected("engine busy".into()));
+            }
+            return false;
+        }
         let Some(e) = self.engines.get_mut(engine) else {
             return false;
         };
         match e.send(cmd) {
             Ok(()) => true,
-            Err(_) => {
+            Err(full) => {
+                // A refused play is only logged. A refused stop must not be lost, so it
+                // is kept and sent when there is room.
+                if stop {
+                    self.defer_stop(engine, *full.0);
+                }
                 self.log_push(None, String::new(), LogKind::Rejected("engine busy".into()));
                 false
             }
+        }
+    }
+
+    /// Keeps a refused stop for `flush_deferred`, dropping what it makes pointless:
+    /// - a stop already covered by a waiting one is not added again;
+    /// - Kill All replaces everything waiting, Stop All the waiting fades (Kills stay,
+    ///   they are quicker), and a Kill replaces a waiting fade of the same target.
+    fn defer_stop(&mut self, engine: usize, cmd: EngineCommand) {
+        use EngineCommand::{Kill, Stop};
+        let waiting = |this: &Self, f: &dyn Fn(&EngineCommand) -> bool| {
+            this.deferred_stops.iter().any(|(e, c)| *e == engine && f(c))
+        };
+        match &cmd {
+            Kill {
+                target: StopTarget::All,
+            } => self.deferred_stops.retain(|(e, _)| *e != engine),
+            Kill { target } => {
+                if waiting(self, &|c| {
+                    matches!(c, Kill { target: t } if *t == *target || *t == StopTarget::All)
+                }) {
+                    return;
+                }
+                self.deferred_stops.retain(|(e, c)| {
+                    !(*e == engine && matches!(c, Stop { target: t, .. } if t == target))
+                });
+            }
+            Stop {
+                target: StopTarget::All,
+                ..
+            } => {
+                if waiting(self, &|c| {
+                    matches!(c, Kill { target: StopTarget::All }
+                        | Stop { target: StopTarget::All, .. })
+                }) {
+                    return;
+                }
+                self.deferred_stops
+                    .retain(|(e, c)| !(*e == engine && matches!(c, Stop { .. })));
+            }
+            Stop { target, .. } => {
+                if waiting(self, &|c| match c {
+                    Kill { target: t } | Stop { target: t, .. } => {
+                        *t == StopTarget::All || (*t == *target && matches!(c, Stop { .. }))
+                    }
+                    _ => false,
+                }) {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.deferred_stops.push((engine, cmd));
+        self.log_push(
+            None,
+            String::new(),
+            LogKind::Info("engine busy: a stop is waiting to be sent".into()),
+        );
+    }
+
+    /// Sends the stops kept by `defer_stop`, oldest first, until an engine's ring is full
+    /// again (the rest wait for the next call). Never blocks or loops waiting.
+    fn flush_deferred(&mut self) {
+        if self.deferred_stops.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.deferred_stops);
+        let mut kept = Vec::new();
+        let mut full: Vec<usize> = Vec::new();
+        let mut sent = 0;
+        for (engine, cmd) in waiting {
+            if full.contains(&engine) {
+                kept.push((engine, cmd));
+                continue;
+            }
+            let Some(e) = self.engines.get_mut(engine) else {
+                continue;
+            };
+            match e.send(cmd) {
+                Ok(()) => sent += 1,
+                Err(back) => {
+                    full.push(engine);
+                    kept.push((engine, *back.0));
+                }
+            }
+        }
+        self.deferred_stops = kept;
+        if sent > 0 && self.deferred_stops.is_empty() {
+            self.log_push(
+                None,
+                String::new(),
+                LogKind::Info("engine busy cleared: the waiting stop was sent".into()),
+            );
         }
     }
 
@@ -561,7 +954,10 @@ impl Controller {
     pub fn tick(&mut self) {
         self.assets.refresh_heads(&self.project);
         for (asset, info, marked) in self.assets.poll() {
-            if let (Some(info), Some(a)) = (info, self.project.asset_mut(asset)) {
+            // Only when there is something to write: a write copies a shared project.
+            if let Some(info) = info
+                && let Some(a) = Arc::make_mut(&mut self.project).asset_mut(asset)
+            {
                 let meta = a.meta.get_or_insert_with(AssetMeta::default);
                 meta.sample_rate = info.sample_rate;
                 meta.channels = info.channels;
@@ -585,7 +981,7 @@ impl Controller {
             on: true,
         };
         let mut any = false;
-        for page in &mut self.project.pages {
+        for page in &mut Arc::make_mut(&mut self.project).pages {
             for cell in &mut page.cells {
                 let c = &mut cell.cart;
                 if c.asset == Some(asset) && c.sections.is_none() && c.control.is_none() {
@@ -613,13 +1009,19 @@ impl Controller {
     /// buffers; returns whether anything was reported. Runs on its own thread as well
     /// as from [`Self::tick`], so a busy interface does not delay Play Next.
     pub fn pump_events(&mut self) -> bool {
+        // Also the retry point for stops a full ring turned away.
+        self.flush_deferred();
         let mut events = Vec::new();
         for (n, e) in self.engines.iter_mut().enumerate() {
             e.poll_events(|ev| events.push((n, ev)));
         }
         let any = !events.is_empty();
-        // A voice's id, unique across the engines.
-        let voice_of = |n: usize, v: bubble_engine::VoiceId| (n as u64) << 48 | v.0;
+        // A voice's id, unique across the engines (by each engine's lasting id).
+        // Copied only when there is something to log (this runs every 10 ms).
+        let ids = if any { self.engine_ids.clone() } else { Vec::new() };
+        let voice_of = move |n: usize, v: bubble_engine::VoiceId| {
+            ids.get(n).copied().unwrap_or(n as u64) << 48 | v.0
+        };
         for (n, ev) in events {
             match ev {
                 EngineEvent::VoiceStarted { cart, voice } => {
@@ -1010,15 +1412,16 @@ impl Controller {
             Some(AssetState::Loading { .. }) | None => Some("still loading"),
         };
         if self.engines.is_empty() {
-            self.log_push(
+            self.log_push_by(
                 Some(cart),
                 label,
                 LogKind::Rejected("no audio output".into()),
+                Some(source),
             );
             return false;
         }
         if let Some(r) = reject {
-            self.log_push(Some(cart), label, LogKind::Rejected(r.into()));
+            self.log_push_by(Some(cart), label, LogKind::Rejected(r.into()), Some(source));
             return false;
         }
         let Some(AssetState::Ready {
@@ -1119,7 +1522,12 @@ impl Controller {
                     .group
                     .and_then(|g| self.project.groups.iter().position(|x| x.id == g))
                 else {
-                    self.log_push(Some(c.id), label, LogKind::Rejected("no group set".into()));
+                    self.log_push_by(
+                        Some(c.id),
+                        label,
+                        LogKind::Rejected("no group set".into()),
+                        Some(source),
+                    );
                     return false;
                 };
                 self.send(EngineCommand::Stop {
@@ -1130,7 +1538,8 @@ impl Controller {
             Control::StopPage => self.stop_page(page_idx),
             Control::StopAll => self.stop_all(true),
         }
-        self.log_push(Some(c.id), label, LogKind::Started(source));
+        // Not logged itself: a control button plays nothing, so as a play its row stayed
+        // "Playing" for ever. The Playout Log shows what it stopped, each "Stopped".
         true
     }
 
@@ -1149,7 +1558,7 @@ impl Controller {
             return None;
         }
         self.checkpoint("control");
-        let p = &mut self.project.pages[page];
+        let p = &mut Arc::make_mut(&mut self.project).pages[page];
         p.cells.retain(|c| !(c.row == row && c.col == col));
         let mut cart = Cart::new();
         cart.control = Some(control);
@@ -1163,7 +1572,7 @@ impl Controller {
         let id = cart.id;
         p.cells.push(bubble_project::Cell { row, col, cart });
         self.key(id);
-        self.project.prune_unused_assets();
+        Arc::make_mut(&mut self.project).prune_unused_assets();
         self.mark_dirty();
         Some(id)
     }
@@ -1464,7 +1873,7 @@ impl Controller {
             .any(|b| b.id == binding && b.action != action)
         {
             self.checkpoint("binding-action");
-            if let Some(b) = self.project.bindings.iter_mut().find(|b| b.id == binding) {
+            if let Some(b) = Arc::make_mut(&mut self.project).bindings.iter_mut().find(|b| b.id == binding) {
                 b.action = action;
             }
             self.mark_dirty();
@@ -1502,12 +1911,16 @@ impl Controller {
 
     /// Routes one input event. Returns true if it was consumed (bound or learned).
     pub fn handle_input(&mut self, ev: &InputEvent) -> bool {
+        // The log names the key or message that played or was refused, as it was.
+        self.input_name = source_from_event(ev).map(|s| crate::input::describe(&s));
+        let consumed = self.route_input(ev);
+        self.input_name = None;
+        consumed
+    }
+
+    fn route_input(&mut self, ev: &InputEvent) -> bool {
         if let Some(learn) = self.learn {
             if let Some(source) = source_from_event(ev) {
-                if matches!(&source, BindingSource::Key { key, .. } if key == "Escape") {
-                    self.learn = None;
-                    return true;
-                }
                 self.set_binding(learn.cart, source, learn.action);
                 self.learn = None;
                 return true;
@@ -1743,16 +2156,29 @@ impl Controller {
         self.rebuild_keys();
         let dir = self.project_dir();
         self.assets.sync(&self.project, dir.as_deref());
-        // Re-apply live parameters for playing carts.
-        let ids: Vec<Uuid> = self.project.carts().map(|(_, c)| c.cart.id).collect();
+        // Re-apply live parameters, but only for carts with a voice sounding (or
+        // stopping). Sending two commands per cart for the whole project would
+        // overflow the engine's command queue on a big session and a trigger
+        // arriving right after would be refused. A cart that is not playing picks
+        // up its settings when it next starts.
+        let mut playing: HashSet<u32> = HashSet::new();
+        self.for_each_voice(|v| {
+            playing.insert(v.cart.0);
+        });
+        let ids: Vec<Uuid> = playing
+            .iter()
+            .filter_map(|k| self.by_key.get(k).copied())
+            .collect();
         for id in ids {
             if let Some(c) = self.project.cart(id).cloned() {
                 let key = self.key(id);
                 let gain = if c.muted { 0.0 } else { db_to_gain(c.gain_db) };
                 self.send(EngineCommand::SetGain { cart: key, gain });
+                // As a fresh start plays it: with Sections on, the cart's own Loop
+                // is not used.
                 self.send(EngineCommand::SetLoop {
                     cart: key,
-                    looping: c.looping,
+                    looping: c.looping && !c.sections.is_some_and(|s| s.on),
                 });
             }
         }
@@ -1763,11 +2189,34 @@ impl Controller {
     pub fn copy_cart(&self, cart: Uuid) -> Option<CartClip> {
         let c = self.project.cart(cart)?.clone();
         let asset = c.asset.and_then(|a| self.project.asset(a)).cloned();
-        Some(CartClip { cart: c, asset })
+        Some(CartClip {
+            cart: c,
+            asset,
+            bindings: Vec::new(),
+        })
     }
 
-    /// Pastes a copied cart into a cell (replacing what is there). Bindings are
-    /// not copied, so the pasted cart never steals the original's triggers.
+    /// Copies a cart that is about to be cut, with its triggers, so that pasting it
+    /// gives it back its hot keys and MIDI notes (cutting the cell removes them).
+    pub fn cut_cart(&self, cart: Uuid) -> Option<CartClip> {
+        let mut clip = self.copy_cart(cart)?;
+        clip.bindings = self
+            .project
+            .bindings
+            .iter()
+            .filter(|b| b.targets.contains(&cart))
+            .map(|b| {
+                let mut b = b.clone();
+                b.targets = vec![cart];
+                b
+            })
+            .collect();
+        Some(clip)
+    }
+
+    /// Pastes a copied cart into a cell (replacing what is there). A copy's bindings
+    /// are not copied, so the pasted cart never steals the original's triggers; a cut
+    /// cart takes its own back, unless a trigger has since been given to another cart.
     pub fn paste_cart(&mut self, page: usize, row: u16, col: u16, clip: &CartClip) -> Option<Uuid> {
         let (rows, cols) = self.project.pages.get(page).map(|p| (p.rows, p.cols))?;
         if row >= rows || col >= cols {
@@ -1780,17 +2229,44 @@ impl Controller {
         if let Some(a) = &clip.asset
             && self.project.asset(a.id).is_none()
         {
-            self.project.assets.push(a.clone());
+            Arc::make_mut(&mut self.project).assets.push(a.clone());
         }
-        let p = &mut self.project.pages[page];
+        // The cart pasted over stops and loses its triggers, as when its cell is cleared
+        // (it went on sounding with no tile).
+        let replaced = self.project.pages[page]
+            .cells
+            .iter()
+            .find(|c| c.row == row && c.col == col)
+            .map(|c| c.cart.id);
+        if let Some(old) = replaced {
+            self.stop_cart(old, true);
+            self.forget_cart_bindings(old);
+        }
+        let p = &mut Arc::make_mut(&mut self.project).pages[page];
         p.cells.retain(|c| !(c.row == row && c.col == col));
         p.cells.push(bubble_project::Cell {
             row,
             col,
             cart: cart.clone(),
         });
+        // A cut cart that is back (the cut was undone) keeps its triggers: this paste
+        // is then a copy, so no key ends up on two carts.
+        let cut_back = self.project.cart(clip.cart.id).is_some();
+        for b in clip.bindings.iter().filter(|_| !cut_back) {
+            let project = Arc::make_mut(&mut self.project);
+            if let Some(same) = project.bindings.iter_mut().find(|x| x.id == b.id) {
+                // The original also fired other carts, and still does: add this one back.
+                if !same.targets.contains(&cart.id) {
+                    same.targets.push(cart.id);
+                }
+            } else if !project.bindings.iter().any(|x| x.source == b.source) {
+                let mut b = b.clone();
+                b.targets = vec![cart.id];
+                project.bindings.push(b);
+            }
+        }
         self.key(cart.id);
-        self.project.prune_unused_assets();
+        Arc::make_mut(&mut self.project).prune_unused_assets();
         let dir = self.project_dir();
         self.assets.sync(&self.project, dir.as_deref());
         self.mark_dirty();
@@ -1843,7 +2319,7 @@ impl Controller {
         }
         let before = c.clone();
         self.checkpoint(&format!("cart:{cart}"));
-        *self.project.cart_mut(cart).expect("exists") = after.clone();
+        *Arc::make_mut(&mut self.project).cart_mut(cart).expect("exists") = after.clone();
         self.mark_dirty();
         let key = self.key(cart);
         if before.gain_db != after.gain_db || before.muted != after.muted {
@@ -1868,10 +2344,12 @@ impl Controller {
                 ramp_frames: ramp,
             });
         }
-        if before.looping != after.looping {
+        // The cart's own Loop as a fresh start would use it: not with Sections on.
+        let loops = |c: &Cart| c.looping && !c.sections.is_some_and(|s| s.on);
+        if loops(&before) != loops(&after) {
             self.send(EngineCommand::SetLoop {
                 cart: key,
-                looping: after.looping,
+                looping: loops(&after),
             });
         }
     }
@@ -1879,7 +2357,7 @@ impl Controller {
     pub fn edit_settings(&mut self, f: impl FnOnce(&mut bubble_project::ProjectSettings)) {
         self.checkpoint("settings");
         let before = self.project.settings.clone();
-        f(&mut self.project.settings);
+        f(&mut Arc::make_mut(&mut self.project).settings);
         if before != self.project.settings {
             self.mark_dirty();
             self.apply_master();
@@ -1889,12 +2367,15 @@ impl Controller {
     pub fn rename_project(&mut self, name: &str) {
         self.checkpoint("rename-project");
         if self.project.name != name {
-            self.project.name = name.to_string();
+            Arc::make_mut(&mut self.project).name = name.to_string();
             self.mark_dirty();
         }
     }
 
     /// Assigns an audio file to a grid cell (creating the cart if needed).
+    ///
+    /// Looks at the file under the lock; the app looks first, off it
+    /// ([`Self::prepare_file`]), and calls [`Self::assign_prepared`].
     pub fn assign_file(
         &mut self,
         page: usize,
@@ -1902,12 +2383,37 @@ impl Controller {
         col: u16,
         file: &Path,
     ) -> Result<Uuid, ControlError> {
+        let prepared = Self::prepare_file(self.project_dir().as_deref(), file);
+        self.assign_prepared(page, row, col, prepared)
+    }
+
+    /// Looks at a file about to be assigned: where it is, and its fingerprint (which
+    /// reads up to 2 MiB). Takes no lock; `dir` is [`Self::project_dir`].
+    pub fn prepare_file(dir: Option<&Path>, file: &Path) -> std::io::Result<PreparedFile> {
+        let abs = std::path::absolute(file)?;
+        let asset = make_asset_ref(dir, &abs);
+        Ok(PreparedFile {
+            abs,
+            dir: dir.map(Path::to_path_buf),
+            asset,
+        })
+    }
+
+    /// [`Self::assign_file`] for a file looked at already.
+    pub fn assign_prepared(
+        &mut self,
+        page: usize,
+        row: u16,
+        col: u16,
+        prepared: std::io::Result<PreparedFile>,
+    ) -> Result<Uuid, ControlError> {
         self.checkpoint("assign");
         if page >= self.project.pages.len() {
             return Err(ControlError::Invalid("no such page".into()));
         }
+        let prepared = prepared?;
         let dir = self.project_dir();
-        let abs = std::path::absolute(file)?;
+        let abs = prepared.abs.clone();
         // Reuse an existing asset for the same file.
         // From where the assets were found when armed: this holds the session's lock, so
         // it does not go back to the disk for every asset.
@@ -1917,20 +2423,25 @@ impl Controller {
             .iter()
             .find(|a| self.assets.found_at(a.id) == Some(abs.as_path()))
             .map(|a| a.id);
-        let asset_id = match existing {
-            Some(id) => id,
+        let (asset_id, is_new) = match existing {
+            Some(id) => (id, false),
             None => {
-                let a = make_asset_ref(dir.as_deref(), &abs)?;
+                // Made off the lock, unless the session has moved folders since.
+                let a = if prepared.dir == dir {
+                    prepared.asset?
+                } else {
+                    make_asset_ref(dir.as_deref(), &abs)?
+                };
                 let id = a.id;
-                self.project.assets.push(a);
-                id
+                Arc::make_mut(&mut self.project).assets.push(a);
+                (id, true)
             }
         };
         let stem = abs
             .file_stem()
             .map(|s| label_from_file_name(&s.to_string_lossy()))
             .unwrap_or_default();
-        let cart = self.project.pages[page].ensure_cart(row, col);
+        let cart = Arc::make_mut(&mut self.project).pages[page].ensure_cart(row, col);
         let old_asset = cart.asset.replace(asset_id);
         if cart.label.is_empty() || old_asset.is_some() {
             cart.label = stem;
@@ -1942,9 +2453,16 @@ impl Controller {
         }
         let cart_id = cart.id;
         self.key(cart_id);
-        self.project.prune_unused_assets();
+        Arc::make_mut(&mut self.project).prune_unused_assets();
         self.mark_dirty();
-        self.assets.arm(&self.project, dir.as_deref(), asset_id);
+        // Armed from where the file is already known to be: no second look at the disk.
+        if is_new {
+            self.assets
+                .arm_found(&self.project, asset_id, abs, false);
+        } else {
+            self.assets
+                .rearm_known(&self.project, dir.as_deref(), asset_id);
+        }
         Ok(cart_id)
     }
 
@@ -1958,16 +2476,32 @@ impl Controller {
         col: u16,
         files: &[PathBuf],
     ) -> Vec<Result<Uuid, String>> {
-        if self.project.pages.get(page).is_none() || files.is_empty() {
+        let dir = self.project_dir();
+        let prepared = files
+            .iter()
+            .map(|f| Self::prepare_file(dir.as_deref(), f))
+            .collect();
+        self.assign_files_prepared(page, row, col, prepared)
+    }
+
+    /// [`Self::assign_files`] for files looked at already ([`Self::prepare_file`]).
+    pub fn assign_files_prepared(
+        &mut self,
+        page: usize,
+        row: u16,
+        col: u16,
+        prepared: Vec<std::io::Result<PreparedFile>>,
+    ) -> Vec<Result<Uuid, String>> {
+        if self.project.pages.get(page).is_none() || prepared.is_empty() {
             return vec![];
         }
-        let cells = self.free_cells_after(page, row, col, files.len() - 1);
+        let cells = self.free_cells_after(page, row, col, prepared.len() - 1);
         let mut out = Vec::new();
-        for (f, (p, r, c)) in files
-            .iter()
+        for (f, (p, r, c)) in prepared
+            .into_iter()
             .zip(std::iter::once((page, row, col)).chain(cells))
         {
-            out.push(self.assign_file(p, r, c, f).map_err(|e| e.to_string()));
+            out.push(self.assign_prepared(p, r, c, f).map_err(|e| e.to_string()));
         }
         out
     }
@@ -2011,7 +2545,7 @@ impl Controller {
     /// Removes the cart in a cell (bindings targeting it are cleaned up).
     pub fn clear_cell(&mut self, page: usize, row: u16, col: u16) {
         self.checkpoint("clear");
-        let Some(p) = self.project.pages.get_mut(page) else {
+        let Some(p) = Arc::make_mut(&mut self.project).pages.get_mut(page) else {
             return;
         };
         let Some(i) = p.cells.iter().position(|c| c.row == row && c.col == col) else {
@@ -2019,14 +2553,20 @@ impl Controller {
         };
         let cart = p.cells.remove(i).cart.id;
         self.stop_cart(cart, true);
-        for b in &mut self.project.bindings {
+        self.forget_cart_bindings(cart);
+        Arc::make_mut(&mut self.project).prune_unused_assets();
+        self.mark_dirty();
+    }
+
+    /// Takes a cart out of every binding's targets, and drops bindings left with
+    /// nothing to act on.
+    fn forget_cart_bindings(&mut self, cart: Uuid) {
+        for b in &mut Arc::make_mut(&mut self.project).bindings {
             b.targets.retain(|t| *t != cart);
         }
-        self.project.bindings.retain(|b| {
+        Arc::make_mut(&mut self.project).bindings.retain(|b| {
             !b.targets.is_empty() || !(needs_targets(b.action) || b.action == Action::Outro)
         });
-        self.project.prune_unused_assets();
-        self.mark_dirty();
     }
 
     /// Moves or swaps the carts of two cells (on any pages).
@@ -2041,34 +2581,32 @@ impl Controller {
                 .position(|x| x.row == r && x.col == c)
                 .map(|i| p.cells.remove(i))
         };
-        let Some(a) = self
-            .project
+        let Some(a) = Arc::make_mut(&mut self.project)
             .pages
             .get_mut(from.0)
             .and_then(|p| take(p, from.1, from.2))
         else {
             return;
         };
-        let b = self
-            .project
+        let b = Arc::make_mut(&mut self.project)
             .pages
             .get_mut(to.0)
             .and_then(|p| take(p, to.1, to.2));
         if let Some(mut b) = b {
             b.row = from.1;
             b.col = from.2;
-            self.project.pages[from.0].cells.push(b);
+            Arc::make_mut(&mut self.project).pages[from.0].cells.push(b);
         }
         let mut a = a;
         a.row = to.1;
         a.col = to.2;
-        self.project.pages[to.0].cells.push(a);
+        Arc::make_mut(&mut self.project).pages[to.0].cells.push(a);
         self.mark_dirty();
     }
 
     pub fn add_page(&mut self, name: &str, rows: u16, cols: u16) -> usize {
         self.checkpoint("add-page");
-        self.project.pages.push(Page::new(name, rows, cols));
+        Arc::make_mut(&mut self.project).pages.push(Page::new(name, rows, cols));
         self.mark_dirty();
         self.project.pages.len() - 1
     }
@@ -2091,7 +2629,7 @@ impl Controller {
             self.clear_cell(page, r, c);
         }
         self.batch = false;
-        self.project.pages.remove(page);
+        Arc::make_mut(&mut self.project).pages.remove(page);
         self.current_page = self.current_page.min(self.project.pages.len() - 1);
         self.mark_dirty();
         Ok(())
@@ -2109,7 +2647,7 @@ impl Controller {
             let id = match self.project.groups.get(i) {
                 Some(mine) => mine.id,
                 None => {
-                    self.project.groups.push(g.clone());
+                    Arc::make_mut(&mut self.project).groups.push(g.clone());
                     g.id
                 }
             };
@@ -2117,7 +2655,7 @@ impl Controller {
         }
         for a in other.assets {
             if self.project.asset(a.id).is_none() {
-                self.project.assets.push(a);
+                Arc::make_mut(&mut self.project).assets.push(a);
             }
         }
         for mut page in other.pages {
@@ -2125,9 +2663,9 @@ impl Controller {
                 cell.cart.group = cell.cart.group.and_then(|g| group_map.get(&g).copied());
                 self.key(cell.cart.id);
             }
-            self.project.pages.push(page);
+            Arc::make_mut(&mut self.project).pages.push(page);
         }
-        self.project.bindings.extend(other.bindings);
+        Arc::make_mut(&mut self.project).bindings.extend(other.bindings);
         let dir = self.project_dir();
         self.assets.sync(&self.project, dir.as_deref());
         self.mark_dirty();
@@ -2147,7 +2685,7 @@ impl Controller {
         let starts: Vec<u32> = (0..self.project.pages.len())
             .map(|p| self.project.cell_number(p, 0, 0))
             .collect();
-        for (pi, page) in self.project.pages.iter_mut().enumerate() {
+        for (pi, page) in Arc::make_mut(&mut self.project).pages.iter_mut().enumerate() {
             let cols = page.cols as u32;
             for cell in &mut page.cells {
                 let c = &mut cell.cart;
@@ -2190,8 +2728,7 @@ impl Controller {
             return 0;
         }
         self.checkpoint("remap-outputs");
-        for cell in self
-            .project
+        for cell in Arc::make_mut(&mut self.project)
             .pages
             .iter_mut()
             .flat_map(|p| p.cells.iter_mut())
@@ -2225,6 +2762,24 @@ impl Controller {
         })
     }
 
+    /// Clears every cart on a page, keeping its name and grid. One undo step.
+    pub fn clear_page(&mut self, page: usize) {
+        let Some(p) = self.project.pages.get(page) else {
+            return;
+        };
+        let cells: Vec<(u16, u16)> = p.cells.iter().map(|c| (c.row, c.col)).collect();
+        if cells.is_empty() {
+            return;
+        }
+        self.checkpoint("clear-page");
+        self.batch = true;
+        for (r, c) in cells {
+            self.clear_cell(page, r, c);
+        }
+        self.batch = false;
+        self.mark_dirty();
+    }
+
     /// Replaces a page with a copied one: its carts are cleared, the layout becomes
     /// the copy's, and the copied carts are pasted (without their triggers). One
     /// undo step.
@@ -2243,7 +2798,7 @@ impl Controller {
             self.clear_cell(page, r, c);
         }
         {
-            let p = &mut self.project.pages[page];
+            let p = &mut Arc::make_mut(&mut self.project).pages[page];
             p.rows = clip.rows;
             p.cols = clip.cols;
         }
@@ -2262,8 +2817,8 @@ impl Controller {
         }
         self.checkpoint("move-page");
         let current = self.project.pages[self.current_page].id;
-        let p = self.project.pages.remove(from);
-        self.project.pages.insert(to, p);
+        let p = Arc::make_mut(&mut self.project).pages.remove(from);
+        Arc::make_mut(&mut self.project).pages.insert(to, p);
         if let Some(i) = self.project.pages.iter().position(|p| p.id == current) {
             self.current_page = i;
         }
@@ -2274,7 +2829,7 @@ impl Controller {
         if self.project.pages.get(page).is_some_and(|p| p.name != name) {
             self.checkpoint(&format!("rename-page:{page}"));
         }
-        if let Some(p) = self.project.pages.get_mut(page)
+        if let Some(p) = Arc::make_mut(&mut self.project).pages.get_mut(page)
             && p.name != name
         {
             p.name = name.to_string();
@@ -2300,7 +2855,7 @@ impl Controller {
         }
         if (p.rows, p.cols) != (rows, cols) {
             self.checkpoint(&format!("resize-page:{page}"));
-            let p = &mut self.project.pages[page];
+            let p = &mut Arc::make_mut(&mut self.project).pages[page];
             p.rows = rows;
             p.cols = cols;
             self.mark_dirty();
@@ -2315,7 +2870,7 @@ impl Controller {
             return g.id;
         }
         let id = Uuid::new_v4();
-        self.project.groups.push(ExclusiveGroup {
+        Arc::make_mut(&mut self.project).groups.push(ExclusiveGroup {
             id,
             name: name.into(),
             color: None,
@@ -2333,8 +2888,8 @@ impl Controller {
         }
         self.checkpoint("groups");
         let ids: std::collections::HashSet<Uuid> = groups.iter().map(|g| g.id).collect();
-        self.project.groups = groups;
-        for page in &mut self.project.pages {
+        Arc::make_mut(&mut self.project).groups = groups;
+        for page in &mut Arc::make_mut(&mut self.project).pages {
             for cell in &mut page.cells {
                 if cell.cart.group.is_some_and(|g| !ids.contains(&g)) {
                     cell.cart.group = None;
@@ -2348,7 +2903,7 @@ impl Controller {
     pub fn add_group(&mut self) -> Uuid {
         self.checkpoint("group");
         let id = Uuid::new_v4();
-        self.project.groups.push(ExclusiveGroup {
+        Arc::make_mut(&mut self.project).groups.push(ExclusiveGroup {
             id,
             name: String::new(),
             color: None,
@@ -2377,7 +2932,7 @@ impl Controller {
         self.unbind(cart, |b| {
             same_kind(&b.source) && (b.action == Action::Outro) == outro
         });
-        self.project.bindings.push(Binding {
+        Arc::make_mut(&mut self.project).bindings.push(Binding {
             id: Uuid::new_v4(),
             source,
             action,
@@ -2408,14 +2963,14 @@ impl Controller {
     /// Returns whether anything changed.
     fn unbind(&mut self, cart: Uuid, which: impl Fn(&Binding) -> bool) -> bool {
         let mut changed = false;
-        for b in self.project.bindings.iter_mut() {
+        for b in Arc::make_mut(&mut self.project).bindings.iter_mut() {
             if b.targets.contains(&cart) && which(b) {
                 b.targets.retain(|t| *t != cart);
                 changed = true;
             }
         }
         // Bindings with targets of their own kind (page changes, Stop All) never had any.
-        self.project
+        Arc::make_mut(&mut self.project)
             .bindings
             .retain(|b| !b.targets.is_empty() || !needs_targets(b.action));
         changed
@@ -2433,16 +2988,67 @@ impl Controller {
     }
 
     /// Points a missing asset at `file` and auto-relinks others from the same move.
+    ///
+    /// Looks at the disk under the lock; the app uses [`Self::prepare_relink`] off it and
+    /// [`Self::relink_prepared`].
     pub fn relink(&mut self, asset: Uuid, file: &Path) -> Result<usize, ControlError> {
+        let prepared = Self::prepare_relink(&self.project, self.project_dir().as_deref(), asset, file)?;
+        self.relink_prepared(prepared)
+    }
+
+    /// Works out a relink on a copy of the session, which fingerprints the new file and
+    /// looks for the other missing ones (a folder walk). Takes no lock: pass
+    /// [`Self::project_shared`] and [`Self::project_dir`].
+    pub fn prepare_relink(
+        project: &Project,
+        dir: Option<&Path>,
+        asset: Uuid,
+        file: &Path,
+    ) -> Result<PreparedRelink, ControlError> {
+        let mut copy = project.clone();
+        let report = relink(&mut copy, dir, asset, file)?;
+        let changes = report
+            .relinked
+            .iter()
+            .filter_map(|id| copy.asset(*id).cloned())
+            .collect();
+        Ok(PreparedRelink {
+            asset,
+            file: file.to_path_buf(),
+            dir: dir.map(Path::to_path_buf),
+            changes,
+        })
+    }
+
+    /// Applies a relink worked out by [`Self::prepare_relink`]: only copies the new
+    /// places over, so it is quick.
+    pub fn relink_prepared(&mut self, prepared: PreparedRelink) -> Result<usize, ControlError> {
         self.checkpoint("relink");
         let dir = self.project_dir();
-        let report = relink(&mut self.project, dir.as_deref(), asset, file)?;
-        for id in &report.relinked {
+        // The session moved folders since: the paths would be wrong, so work it out again.
+        let prepared = if prepared.dir == dir {
+            prepared
+        } else {
+            Self::prepare_relink(&self.project, dir.as_deref(), prepared.asset, &prepared.file)?
+        };
+        let mut relinked = Vec::new();
+        for r in prepared.changes {
+            if let Some(a) = Arc::make_mut(&mut self.project).asset_mut(r.id) {
+                a.path = r.path;
+                a.absolute_hint = r.absolute_hint;
+                // Only the file chosen was fingerprinted; the others kept theirs.
+                if r.id == prepared.asset {
+                    a.fingerprint = r.fingerprint;
+                }
+                relinked.push(r.id);
+            }
+        }
+        for id in &relinked {
             self.assets.arm(&self.project, dir.as_deref(), *id);
         }
         self.mark_dirty();
-        self.info(format!("Relinked {} file(s)", report.relinked.len()));
-        Ok(report.relinked.len())
+        self.info(format!("Relinked {} file(s)", relinked.len()));
+        Ok(relinked.len())
     }
 
     /// The file each asset resolves to, for assets that can be found.
@@ -2463,25 +3069,68 @@ impl Controller {
 
     /// Points assets at copies of their files (same audio), e.g. after collecting them
     /// into the session's Audio folder. Not an undo step: the audio is unchanged.
+    ///
+    /// Fingerprints the files under the lock; the app uses [`Self::prepare_moves`] off it.
     pub fn retarget_assets(&mut self, moves: &[(Uuid, PathBuf)]) {
+        let prepared = Self::prepare_moves(self.project_dir().as_deref(), moves);
+        self.retarget_prepared(prepared);
+    }
+
+    /// Looks at the files assets are to move to (fingerprints, up to 2 MiB each). Takes
+    /// no lock; `dir` is [`Self::project_dir`].
+    pub fn prepare_moves(dir: Option<&Path>, moves: &[(Uuid, PathBuf)]) -> PreparedMoves {
+        let refs = moves
+            .iter()
+            .filter_map(|(id, file)| Some((*id, make_asset_ref(dir, file).ok()?)))
+            .collect();
+        PreparedMoves {
+            dir: dir.map(Path::to_path_buf),
+            moves: moves.to_vec(),
+            refs,
+        }
+    }
+
+    /// [`Self::prepare_moves`] for converted files.
+    pub fn prepare_conversions(dir: Option<&Path>, done: &[Conversion]) -> PreparedMoves {
+        let moves: Vec<_> = done.iter().map(|d| (d.asset, d.file.clone())).collect();
+        Self::prepare_moves(dir, &moves)
+    }
+
+    /// [`Self::retarget_assets`] for files looked at already.
+    pub fn retarget_prepared(&mut self, prepared: PreparedMoves) {
         let dir = self.project_dir();
+        // The session moved folders since: the paths would be wrong, so look again.
+        let prepared = if prepared.dir == dir {
+            prepared
+        } else {
+            Self::prepare_moves(dir.as_deref(), &prepared.moves)
+        };
         let mut changed = false;
-        for (id, file) in moves {
-            let Ok(r) = make_asset_ref(dir.as_deref(), file) else {
+        let mut repointed = HashSet::new();
+        for (id, _) in &prepared.moves {
+            let Some(r) = prepared.refs.get(id) else {
                 continue;
             };
-            if let Some(a) = self.project.asset_mut(*id)
+            if let Some(a) = Arc::make_mut(&mut self.project).asset_mut(*id)
                 && a.path != r.path
             {
-                a.path = r.path;
-                a.absolute_hint = r.absolute_hint;
-                a.fingerprint = r.fingerprint;
+                a.path = r.path.clone();
+                a.absolute_hint = r.absolute_hint.clone();
+                a.fingerprint = r.fingerprint.clone();
                 changed = true;
+                repointed.insert(*id);
             }
         }
         if changed {
-            for (id, _) in moves {
-                self.assets.arm(&self.project, dir.as_deref(), *id);
+            for (id, file) in &prepared.moves {
+                if repointed.contains(id) {
+                    // Known to be there, just looked at.
+                    self.assets
+                        .arm_found(&self.project, *id, file.clone(), false);
+                } else {
+                    self.assets
+                        .rearm_known(&self.project, dir.as_deref(), *id);
+                }
             }
             self.mark_dirty();
         }
@@ -2491,13 +3140,19 @@ impl Controller {
     /// rate). Trims are stored in source frames, so every cart using a converted
     /// asset has its trim rescaled from `from_rate` to `to_rate`.
     pub fn apply_conversions(&mut self, done: &[Conversion]) {
+        let prepared = Self::prepare_conversions(self.project_dir().as_deref(), done);
+        self.apply_conversions_prepared(done, prepared);
+    }
+
+    /// [`Self::apply_conversions`] for files looked at already
+    /// ([`Self::prepare_conversions`]).
+    pub fn apply_conversions_prepared(&mut self, done: &[Conversion], prepared: PreparedMoves) {
         for d in done {
             if d.from_rate == 0 || d.from_rate == d.to_rate {
                 continue;
             }
             let scale = |f: u64| (f as f64 * d.to_rate as f64 / d.from_rate as f64).round() as u64;
-            for cart in self
-                .project
+            for cart in Arc::make_mut(&mut self.project)
                 .pages
                 .iter_mut()
                 .flat_map(|p| p.cells.iter_mut())
@@ -2509,43 +3164,12 @@ impl Controller {
                     t.out_frames = scale(t.out_frames).max(t.in_frames + 1);
                 }
             }
-            if let Some(a) = self.project.asset_mut(d.asset) {
+            if let Some(a) = Arc::make_mut(&mut self.project).asset_mut(d.asset) {
                 a.meta = None;
             }
         }
-        let moves: Vec<_> = done.iter().map(|d| (d.asset, d.file.clone())).collect();
-        self.retarget_assets(&moves);
+        self.retarget_prepared(prepared);
         self.mark_dirty();
-    }
-
-    /// Saves as a new session file whose assets point at `moves` (copies made in the
-    /// new session's Audio folder); unmoved assets are rebased relative to it.
-    ///
-    /// Touches the disk only to look at the moved files: the session moves over now, and
-    /// the caller writes these bytes elsewhere ([`Self::save_finished`] says how it went).
-    pub fn begin_save_as_with(
-        &mut self,
-        path: &Path,
-        moves: &[(Uuid, PathBuf)],
-    ) -> Result<Vec<u8>, ControlError> {
-        let new_dir = std::path::absolute(path.parent().unwrap_or(Path::new(".")))?;
-        let old_dir = self.project_dir();
-        let mut copy = self.project.clone();
-        bubble_project::resolve::rebase_paths(&mut copy, old_dir.as_deref(), &new_dir);
-        name_after_file(&mut copy, path);
-        for (id, file) in moves {
-            let r = make_asset_ref(Some(&new_dir), file)?;
-            if let Some(a) = copy.asset_mut(*id) {
-                a.path = r.path;
-                a.absolute_hint = r.absolute_hint;
-            }
-        }
-        let bytes = pio::encode_for_save(&mut copy)?;
-        self.project = copy;
-        self.path = Some(path.to_path_buf());
-        self.dirty = false;
-        self.rearm();
-        Ok(bytes)
     }
 
     /// Re-resolves and reloads every asset (e.g. after files were edited).
@@ -2585,6 +3209,17 @@ impl Controller {
     }
 
     fn log_push(&mut self, cart: Option<Uuid>, label: String, kind: LogKind) {
+        self.log_push_by(cart, label, kind, None);
+    }
+
+    /// As `log_push`, with what triggered it (a refused cart).
+    fn log_push_by(
+        &mut self,
+        cart: Option<Uuid>,
+        label: String,
+        kind: LogKind,
+        source: Option<TriggerSource>,
+    ) {
         self.log_total += 1;
         if self.log.len() >= LOG_CAPACITY {
             self.log.pop_front();
@@ -2593,8 +3228,14 @@ impl Controller {
             time: SystemTime::now(),
             cart,
             label,
+            input: if matches!(kind, LogKind::Started(_) | LogKind::Rejected(_)) {
+                self.input_name.clone()
+            } else {
+                None
+            },
             kind,
             voice: None,
+            source,
         });
     }
 }

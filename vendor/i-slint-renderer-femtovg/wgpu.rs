@@ -422,6 +422,12 @@ impl FemtoVGRenderer<WGPUBackend> {
             surface_config.alpha_mode = mode;
         }
 
+        // Bubble: paced by vsync from the first frame (only a resize set this before; the
+        // default can be Mailbox on Direct3D 12), and at most one frame queued ahead of
+        // the screen instead of two, so a change reaches the screen a refresh sooner.
+        surface_config.present_mode = wgpu::PresentMode::AutoVsync;
+        surface_config.desired_maximum_frame_latency = 1;
+
         // Skip the initial surface.configure() when the window has zero
         // area — wgpu requires both dimensions to be non-zero. This happens
         // on WASM when the async wgpu init future resolves before the

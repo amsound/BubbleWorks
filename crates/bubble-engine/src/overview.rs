@@ -30,6 +30,12 @@ pub struct Overview {
 }
 
 impl Overview {
+    /// Memory it holds, in bytes (the envelopes; the rest is a few words).
+    pub fn bytes(&self) -> usize {
+        (self.min.len() + self.max.len()) * std::mem::size_of::<f32>()
+            + self.fine.len() * std::mem::size_of::<(i16, i16)>()
+    }
+
     /// A flat overview of `duration_s`, shown while the real one is computed.
     pub fn placeholder(duration_s: f64) -> Self {
         Overview {

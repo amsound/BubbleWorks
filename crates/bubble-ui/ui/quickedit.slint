@@ -1,0 +1,779 @@
+// Quick edit: the common cart settings in a popover inside the main window, beside the
+// cart. Opened by right-click, press-and-hold or Return in Edit mode; closed by a click
+// outside it. Redesigned 2026-11-20 on Cart Setup's parts (cs.slint): 296 dp wide, one
+// 256 dp column, 32 dp rows 4 dp apart, hairlines between the groups.
+//
+//   [ Label                                  ]
+//   ■ ■ ■ ■ ■ ■ ■ ■                  (28 dp showing at a 32 dp pitch)
+//   ─────────────────────────────────────────
+//   [ Group                               ⌄ ]
+//   [ F1 ×  ] [ C3 ×  ] [ Learn ]
+//   [  Loop  ] [ Play next ]
+//   ─────────────────────────────────────────
+//   [ Output                              ⌄ ]
+//   [ Fade Out  0.4 s                     ⌄ ]
+//   [ − ] [ gain box ] [ + ]
+//   ─────────────────────────────────────────
+//   [⚙] [✂] [⧉] [📋]                    [🗑]
+
+import { Theme, TextCommand, Panel } from "theme.slint";
+import { CS, Ic, IconFiles, SvgIcon, CsButton, CsToggle, CsDrop, CsKey, CsSwatch, CsIconButton, CsGainBox } from "cs.slint";
+
+export struct QuickEdit {
+    title: string,
+    // A control button: no gain, output, fade or options.
+    control: bool,
+    show-group: bool,
+    label: string,
+    swatches: [color],
+    // Index into `swatches`; -1 for any other colour.
+    color: int,
+    hex: string,
+    gain: float,
+    outputs: [string],
+    output: int,
+    // The chosen output by its name alone ("Output A"), for the closed drop-down.
+    output-name: string,
+    fades: [string],
+    fade: int,
+    groups: [string],
+    group: int,
+    // The learned hotkeys and MIDI notes; empty when there are none.
+    hotkey: string,
+    midi: string,
+    // The cart's output is a letter this computer has not set up.
+    output-warn: bool,
+    // Learn is waiting for this cart's key or MIDI note.
+    learning: bool,
+    // The cart's colour (the keycap's text colour).
+    cart-color: color,
+    looping: bool,
+    next: bool,
+    stop-all: bool,
+    can-paste: bool,
+}
+
+// The label: a plain multi-line field in the system font, telling the app when it
+// has the keyboard.
+export component LabelField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    // One line only (Return is `accepted`), or at least this many lines tall.
+    in property <bool> single-line;
+    in property <int> lines: 1;
+    // Faint words shown while it is empty ("Name").
+    in property <string> placeholder;
+    // Shown in the warning colour (a value that cannot be used).
+    in property <bool> invalid;
+    // Cart Setup's look (its spec): `field` fill, a 1phx `ctl-line` outline, 32 dp.
+    in property <bool> spec;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted();
+    public function focus-field() {
+        input.focus();
+    }
+    property <int> seq: TextCommand.seq;
+    // One line: how far the text is scrolled left, following the cursor. A bare
+    // TextInput does not do this itself.
+    property <length> scroll;
+    // One line, growing as the label wraps or gains lines.
+    height: single-line ? (Theme.mac && !root.spec ? 22px : 32px)
+        : max((Theme.mac ? 16px : 20px) * lines + (Theme.mac ? 6px : 12px), input.preferred-height + (Theme.mac ? 6px : 12px));
+    border-radius: Theme.mac ? 5px : 4px;
+    background: root.spec ? CS.field : Theme.mac ? Theme.text.transparentize(90%) : Theme.field;
+    border-width: root.spec ? (input.has-focus ? 2phx : 1phx) : input.has-focus ? 2px : (Theme.mac ? 0px : 1px);
+    border-color: root.invalid ? Theme.danger-text : input.has-focus ? (Theme.mac && !root.spec ? Theme.accent.transparentize(40%) : Theme.accent) : root.spec ? CS.ctl-line : Theme.control-border;
+    // Clipped square inside the rounded frame (the text never reaches its corners): a
+    // rounded clip made OpenGL draw the text off-screen and paste it back, and at 150 %
+    // the paste landed between pixels, so the label looked soft.
+    Rectangle {
+        clip: true;
+        if root.placeholder != "" && input.text == "": Text {
+            x: 8px;
+            width: parent.width - 16px;
+            text: root.placeholder;
+            font-size: Theme.mac ? 13px : 14px;
+            color: Theme.weak-text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        input := TextInput {
+            property <length> view: parent.width - 16px;
+            x: 8px + (root.single-line ? min(0px, max(self.view - self.width, root.scroll)) : 0px);
+            y: Theme.mac ? 3px : 6px;
+            width: root.single-line ? max(self.view, self.preferred-width + 2px) : self.view;
+            height: parent.height - (Theme.mac ? 6px : 12px);
+            single-line: root.single-line;
+            wrap: root.single-line ? no-wrap : word-wrap;
+            vertical-alignment: root.single-line ? center : top;
+            font-size: Theme.mac ? 13px : 14px;
+            // Cart Setup: while not being edited, a long text shows ending in "…" (the
+            // copy below); the field's own text is hidden meanwhile.
+            color: root.spec && root.single-line && !self.has-focus ? transparent : root.spec ? CS.text : Theme.text;
+            selection-background-color: Theme.accent;
+            edited => {
+                root.edited(self.text);
+            }
+            accepted => {
+                root.accepted();
+            }
+            cursor-position-changed(p) => {
+                if root.single-line {
+                    if p.x + root.scroll < 0px {
+                        root.scroll = -p.x;
+                    } else if p.x + root.scroll > self.view - 2px {
+                        root.scroll = self.view - 2px - p.x;
+                    }
+                }
+            }
+            changed has-focus => {
+                TextCommand.typing = self.has-focus;
+                // Back to the start of the text once done with it.
+                if !self.has-focus {
+                    root.scroll = 0px;
+                }
+            }
+        }
+        if root.spec && root.single-line && !input.has-focus: Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: input.text;
+            overflow: elide;
+            vertical-alignment: center;
+            font-size: Theme.mac ? 13px : 14px;
+            color: CS.text;
+        }
+    }
+    changed seq => {
+        if input.has-focus {
+            if TextCommand.name == "copy" {
+                input.copy();
+            } else if TextCommand.name == "cut" {
+                input.cut();
+            } else if TextCommand.name == "paste" {
+                input.paste();
+            } else if TextCommand.name == "select-all" {
+                input.select-all();
+            }
+        }
+    }
+}
+
+// A learned hotkey or MIDI note in a chip, with a ✕ that clears it.
+export component KeyChip inherits Rectangle {
+    in property <string> text;
+    in property <string> clear-label;
+    callback clear();
+    height: 32px;
+    preferred-width: chip.preferred-width;
+    max-width: chip.preferred-width;
+    min-width: 0;
+    border-radius: 4px;
+    background: Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    chip := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            font-weight: 600;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            width: 20px;
+            accessible-role: button;
+            accessible-label: root.clear-label;
+            Path {
+                width: 10px;
+                height: 10px;
+                viewbox-width: 10;
+                viewbox-height: 10;
+                commands: "M1 1L9 9M9 1L1 9";
+                stroke: Theme.text;
+                stroke-width: 1.5px;
+            }
+            TouchArea {
+                clicked => {
+                    root.clear();
+                }
+            }
+        }
+    }
+}
+
+// A label column and its control, as one row.
+export component FieldRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <length> label-width: 64px;
+    // Inside a Mac grouped box, rows carry their own inset; elsewhere none.
+    in property <bool> grouped: true;
+    spacing: 12px;
+    // One row height throughout (the window design pass): 36 px, controls 32 px.
+    // Never squeezed below a control's height (a long page scrolls instead).
+    min-height: Theme.mac && grouped ? 34px : 36px;
+    padding-left: Theme.mac && grouped ? 10px : 0px;
+    padding-right: Theme.mac && grouped ? 10px : 0px;
+    padding-top: Theme.mac && grouped ? 6px : 0px;
+    // A layout puts a 32 px control at the top of the row, so the label centres on that.
+    padding-bottom: Theme.mac && grouped ? 6px : Theme.mac ? 0px : 4px;
+    Text {
+        text: root.label;
+        // Never cut short: a label longer than the column widens its row.
+        width: max(root.label-width, self.preferred-width);
+        vertical-alignment: center;
+        color: Theme.mac ? Theme.text.transparentize(22%) : Theme.weak-text;
+    }
+    @children
+}
+
+// A card: a titled group on its own surface (Cart Setup's Sound and Cart, the
+// settings windows' sections).
+export component Card inherits Rectangle {
+    in property <string> title;
+    // Space above and below the rows, and between them (Cart Setup is tighter).
+    in property <length> pad-y: 12px;
+    in property <length> gap: 4px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    border-radius: 8px;
+    VerticalLayout {
+        padding: 16px;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        spacing: root.gap;
+        if root.title != "": Text {
+            text: root.title;
+            font-weight: 600;
+            color: Theme.text;
+            height: 28px;
+            vertical-alignment: center;
+        }
+        @children
+    }
+}
+
+// A thin rule between rows of a group (Mac grouped form).
+export component Rule inherits Rectangle {
+    height: 1px;
+    Rectangle {
+        x: 10px;
+        width: parent.width - 10px;
+        background: Theme.text.transparentize(92%);
+    }
+}
+
+// A settings group: a Mac grouped-form box, a card on Windows (as Cart Setup's).
+export component Group inherits Rectangle {
+    border-radius: Theme.mac ? 9px : 8px;
+    background: Theme.mac ? Theme.text.transparentize(94%) : Theme.card;
+    border-width: Theme.mac ? 0px : 1px;
+    border-color: Theme.card-border;
+    VerticalLayout {
+        padding-top: Theme.mac ? 2px : 12px;
+        padding-bottom: Theme.mac ? 2px : 12px;
+        padding-left: Theme.mac ? 0px : 16px;
+        padding-right: Theme.mac ? 0px : 16px;
+        spacing: Theme.mac ? 0px : 4px;
+        @children
+    }
+}
+
+// A toggle button (Loop, Play Next, Hold): the accent and bold words when on. Its
+// words never wrap.
+export component Toggle inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback toggled(bool);
+    height: 32px;
+    min-width: row.preferred-width;
+    border-radius: Theme.mac ? 7px : 4px;
+    background: on ? Theme.accent : ta.has-hover ? Theme.hover : Theme.mac ? Theme.text.transparentize(90%) : Theme.control;
+    border-width: on || Theme.mac ? 0px : 1px;
+    border-color: Theme.control-border;
+    accessible-role: checkbox;
+    accessible-checked: on;
+    accessible-label: text;
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            color: root.on ? Theme.on-accent : Theme.text;
+            font-weight: root.on ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            root.toggled(!root.on);
+        }
+    }
+}
+
+// A 32 px icon-only button, with a 40 px hit area for a finger and a tooltip for a mouse.
+export component IconButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    // A Fluent SVG icon (20 dp), in place of a drawn `icon`.
+    in property <IconFiles> svg;
+    in property <bool> has-svg: false;
+    in property <bool> enabled: true;
+    in property <bool> destructive;
+    // The tooltip under the button (at the top of a window) rather than over it.
+    in property <bool> tip-below;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: destructive ? Theme.danger-edge : Theme.control-border;
+    property <color> fill: destructive ? Theme.danger-fill : Theme.control;
+    background: ta.pressed ? (Theme.dark ? fill.brighter(30%) : fill.darker(10%))
+        : ta.has-hover ? (Theme.dark ? fill.brighter(15%) : fill.darker(5%)) : fill;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: label;
+    if root.has-svg: SvgIcon {
+        files: root.svg;
+        dp: 20px;
+        colour: root.destructive ? Theme.danger-icon : Theme.text;
+    }
+    if !root.has-svg: Path {
+        width: 18px;
+        height: 18px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.icon;
+        stroke: root.destructive ? Theme.danger-icon : Theme.text;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+    ta := TouchArea {
+        x: -4px;
+        y: -4px;
+        width: 40px;
+        height: 40px;
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+    tip-delay := Timer {
+        interval: 600ms;
+        running: ta.has-hover && !root.tip-shown && !ta.pressed;
+        triggered => {
+            root.tip-shown = true;
+        }
+    }
+    property <bool> tip-shown;
+    property <bool> hovering: ta.has-hover;
+    changed hovering => {
+        if !self.hovering {
+            self.tip-shown = false;
+        }
+    }
+    if root.tip-shown && ta.has-hover && !ta.pressed: Rectangle {
+        y: root.tip-below ? root.height + 6px : -self.height - 6px;
+        x: (root.width - self.width) / 2;
+        width: tip.preferred-width + 16px;
+        height: tip.preferred-height + 8px;
+        border-radius: 4px;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.panel-border;
+        tip := Text {
+            text: root.label;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component QuickEditPanel inherits Panel {
+    in property <QuickEdit> qe;
+    callback label(string);
+    callback colour(int);
+    callback gain(float);
+    // "output", "fade" or "group": open its choices at (x, y) in the window.
+    callback choice-menu(string, length, length);
+    // "loop", "next" or "stop-all".
+    callback flag(string, bool);
+    // "done", "learn", "clear-key", "clear-midi", "copy", "cut", "paste", "delete",
+    // "gain-reset" or "setup" (Cart Setup).
+    callback action(string);
+
+    // The arrow points at the cart: on the left edge (panel right of the cart) or the
+    // right edge, this far down.
+    in property <bool> arrow-left: true;
+    in property <length> arrow-y: 40px;
+
+    // A quick fade in, as the system's popovers do.
+    property <bool> shown;
+    opacity: shown ? 1 : 0;
+    animate opacity {
+        duration: 140ms;
+        easing: ease-out;
+    }
+    init => {
+        self.shown = true;
+    }
+
+    // 20 dp either side of a 256 dp column: eight swatches at a 32 dp pitch.
+    width: 296px;
+    height: layout.preferred-height;
+    border-radius: Theme.mac ? 12px : 8px;
+    background: Theme.popover;
+    // The strongest line in the window: it has to read against saturated carts.
+    border-color: Theme.popover-edge;
+
+    // Clicks inside the panel must not reach the backdrop (which closes it).
+    TouchArea { }
+
+    // The arrow pointing at the cart: its centre at the cart's, clear of the panel's
+    // corners, with a small round on the tip that stops just short of the cart. Its stroke
+    // meets the panel's edge in a square corner; its fill reaches over that edge, opening
+    // it. Drawn from a whole-pixel origin (the panel's edge is a whole number of device
+    // pixels, which the line must match).
+    in property <float> scale: 1;
+    property <float> edge: max(1, round(root.scale)) / root.scale;
+    property <float> line: root.arrow-left ? 12 + root.edge / 2 : 4 - root.edge / 2;
+    property <string> outline: root.arrow-left
+        ? "M" + root.line + " 0v2l-8.8 8.8q-1.2 1.2 0 2.4l8.8 8.8v2"
+        : "M" + root.line + " 0v2l8.8 8.8q1.2 1.2 0 2.4l-8.8 8.8v2";
+    property <length> arrow-top: clamp(root.arrow-y, 24px, max(24px, root.height - 24px)) - 13px;
+    Path {
+        x: root.arrow-left ? -12px : root.width - 4px;
+        y: root.arrow-top;
+        width: 16px;
+        height: 26px;
+        viewbox-width: 16;
+        viewbox-height: 26;
+        // Only below the stroke's first and above its last stretch along the edge.
+        commands: root.arrow-left
+            ? "M" + root.line + " 2l-8.8 8.8q-1.2 1.2 0 2.4l8.8 8.8H16V2Z"
+            : "M" + root.line + " 2l8.8 8.8q1.2 1.2 0 2.4l-8.8 8.8H0V2Z";
+        fill: Theme.popover;
+    }
+    Path {
+        x: root.arrow-left ? -12px : root.width - 4px;
+        y: root.arrow-top;
+        width: 16px;
+        height: 26px;
+        viewbox-width: 16;
+        viewbox-height: 26;
+        commands: root.outline;
+        stroke: Theme.popover-edge;
+        stroke-width: root.edge * 1px;
+    }
+
+    // What one tap of − or + does, in dB.
+    property <float> gain-step: 0.5;
+    // The gain as shown. It starts from the cart's and then follows the box and the
+    // buttons, which edit it as they are used; a change from elsewhere (undo, another
+    // window) is picked up again.
+    property <float> gain-now: qe.gain;
+    changed qe => {
+        root.gain-now = qe.gain;
+    }
+    function nudge-gain(dir: int) {
+        // To 0.1 dB, and no further than the file format allows (-60 to +12 dB).
+        let v = clamp(round((root.gain-now + dir * root.gain-step) * 10) / 10, -60, 12);
+        root.gain-now = v;
+        root.gain(v);
+    }
+
+    layout := VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        spacing: 0px;
+
+        // The label.
+        LabelField {
+            spec: true;
+            single-line: true;
+            text: qe.label;
+            edited(t) => {
+                root.label(t);
+            }
+        }
+        // The colours: 28 dp showing at a 32 dp pitch, eight in a row.
+        Rectangle {
+            height: 4px;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 0px;
+            for c[i] in qe.swatches: CsSwatch {
+                colour: c;
+                inset: 2px;
+                chosen: i == qe.color;
+                label: "Colour " + (i + 1);
+                pressed => {
+                    root.colour(i);
+                }
+            }
+        }
+        // 8 px, plus the 2 px of the swatch square below its colour: 10 px as below.
+        Rectangle {
+            height: 8px;
+        }
+        Rectangle {
+            height: 1phx;
+            background: CS.split-line;
+        }
+        Rectangle {
+            height: 10px;
+        }
+
+        if qe.show-group: CsDrop {
+            value: qe.groups[qe.group];
+            accessible-label: "Group";
+            open(x, y) => {
+                root.choice-menu("group", x, y);
+            }
+        }
+        // The key, the MIDI note and Learn: three equal cells (Learn turns to Cancel while
+        // waiting for a key or note; the cells stay where they are).
+        Rectangle {
+            height: qe.show-group ? 4px : 0px;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            height: 32px;
+            if qe.hotkey != "": CsKey {
+                text: qe.hotkey;
+                clear-label: "Clear hotkey";
+                fill: true;
+                horizontal-stretch: 1;
+                preferred-width: 0;
+                clear => {
+                    root.action("clear-key");
+                }
+            }
+            if qe.hotkey == "": Rectangle {
+                min-width: 0;
+                preferred-width: 0;
+                horizontal-stretch: 1;
+                border-radius: 4px;
+                background: CS.field;
+                border-width: 1phx;
+                border-color: CS.ctl-line;
+                Text {
+                    x: 12px;
+                    width: parent.width - 12px;
+                    text: "Hotkey";
+                    color: CS.text3;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if qe.midi != "": CsKey {
+                text: qe.midi;
+                clear-label: "Clear MIDI";
+                fill: true;
+                horizontal-stretch: 1;
+                preferred-width: 0;
+                clear => {
+                    root.action("clear-midi");
+                }
+            }
+            if qe.midi == "": Rectangle {
+                min-width: 0;
+                preferred-width: 0;
+                horizontal-stretch: 1;
+                border-radius: 4px;
+                background: CS.field;
+                border-width: 1phx;
+                border-color: CS.ctl-line;
+                Text {
+                    x: 12px;
+                    width: parent.width - 12px;
+                    text: "MIDI";
+                    color: CS.text3;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            CsButton {
+                text: qe.learning ? "Cancel" : "Learn";
+                min-width: 0;
+                preferred-width: 0;
+                horizontal-stretch: 1;
+                clicked => {
+                    root.action("learn");
+                }
+            }
+        }
+        // Loop and Play next: two equal buttons, Loop in the accent while on.
+        if !qe.control: Rectangle {
+            height: 4px;
+        }
+        if !qe.control: HorizontalLayout {
+            spacing: 6px;
+            height: 32px;
+            CsToggle {
+                text: "Loop";
+                on: qe.looping;
+                bold: qe.looping;
+                min-width: 0;
+                preferred-width: 0;
+                horizontal-stretch: 1;
+                clicked => {
+                    root.flag("loop", !qe.looping);
+                }
+            }
+            CsToggle {
+                text: Theme.mac ? "Play Next" : "Play next";
+                on: qe.next;
+                bold: qe.next;
+                min-width: 0;
+                preferred-width: 0;
+                horizontal-stretch: 1;
+                clicked => {
+                    root.flag("next", !qe.next);
+                }
+            }
+        }
+
+        // Output, Fade Out and Gain.
+        if !qe.control: Rectangle {
+            height: 10px;
+        }
+        if !qe.control: Rectangle {
+            height: 1phx;
+            background: CS.split-line;
+        }
+        if !qe.control: Rectangle {
+            height: 10px;
+        }
+        if !qe.control: CsDrop {
+            value: qe.output-name;
+            warn: qe.output-warn;
+            accessible-label: "Output";
+            open(x, y) => {
+                root.choice-menu("output", x, y);
+            }
+        }
+        if !qe.control: Rectangle {
+            height: 4px;
+        }
+        if !qe.control: CsDrop {
+            prefix: Theme.mac ? "Fade Out" : "Fade out";
+            prefix-strong: true;
+            value: qe.fades[qe.fade];
+            accessible-label: Theme.mac ? "Fade Out" : "Fade out";
+            open(x, y) => {
+                root.choice-menu("fade", x, y);
+            }
+        }
+        if !qe.control: Rectangle {
+            height: 4px;
+        }
+        if !qe.control: HorizontalLayout {
+            spacing: 6px;
+            height: 32px;
+            CsButton {
+                width: 36px;
+                has-icon: true;
+                icon: Ic.subtract;
+                label: "Less gain";
+                clicked => {
+                    root.nudge-gain(-1);
+                }
+            }
+            CsGainBox {
+                value <=> root.gain-now;
+                changed(v) => {
+                    root.gain(v);
+                }
+                reset => {
+                    root.gain-now = 0;
+                    root.action("gain-reset");
+                }
+                step(d) => {
+                    root.nudge-gain(d);
+                }
+            }
+            CsButton {
+                width: 36px;
+                has-icon: true;
+                icon: Ic.add;
+                label: "More gain";
+                clicked => {
+                    root.nudge-gain(1);
+                }
+            }
+        }
+
+        // The actions: Cart Setup (nothing to set up on a control button), Cut, Copy and
+        // Paste, then Delete at the right.
+        Rectangle {
+            height: 6px;
+        }
+        Rectangle {
+            height: 1phx;
+            background: CS.split-line;
+        }
+        Rectangle {
+            height: 10px;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            height: 36px;
+            if !qe.control: CsIconButton {
+                icon: Ic.settings;
+                label: "Cart setup";
+                accent: true;
+                clicked => {
+                    root.action("setup");
+                }
+            }
+            CsIconButton {
+                icon: Ic.cut;
+                label: "Cut";
+                clicked => {
+                    root.action("cut");
+                }
+            }
+            CsIconButton {
+                icon: Ic.copy;
+                label: "Copy";
+                clicked => {
+                    root.action("copy");
+                }
+            }
+            CsIconButton {
+                icon: Ic.paste;
+                label: "Paste";
+                enabled: qe.can-paste;
+                clicked => {
+                    root.action("paste");
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            CsIconButton {
+                icon: Ic.delete;
+                label: "Delete";
+                danger: true;
+                clicked => {
+                    root.action("delete");
+                }
+            }
+        }
+    }
+}

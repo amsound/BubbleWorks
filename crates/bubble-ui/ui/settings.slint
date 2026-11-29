@@ -1,0 +1,1640 @@
+// Settings (this computer) and Session Settings (this session), each in its own
+// window, in sections chosen at the top. Changes take effect as they are made, except
+// the outputs, sample rate and buffer size: applying those restarts audio, so they
+// wait for Apply. Everything shown comes from Rust (src/settings.rs).
+//
+//   Settings:          [ General | Audio | MIDI ]
+//     General: Appearance, Page Bar Size, Mouse, New Sessions In
+//     Audio:   Outputs (A, B, …); Mixer Rate, Buffer Size; Output Attenuation, Safety Limiter
+//     MIDI:    MIDI Input, the ports
+//   Session Settings:  [ General | Tiles | Groups | Pages ]
+//     General: Name, Audio Files; Default Fade-Out, Default On Retrigger, Ending
+//              Warning; Trigger Scope, Trigger Action
+//     Tiles:   Typeface, Label Size, Small Text Size, Horizontal, Vertical
+//     Groups:  G1, G2, … with names and how many carts each has
+//     Pages:   each page's name, grid and cart numbers
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, TextCommand, SysButton, PopButton, PopupRow, ClearX, SetupSlider, SvgIcon, ThemeIcons } from "theme.slint";
+import { LabelField, FieldRow, Rule, Group } from "quickedit.slint";
+import { Choice, Dashed } from "cartsetup.slint";
+
+export struct OutputRow {
+    letter: string,
+    alias: string,
+    device: string,
+    channels: string,
+    // Set up here but not applied yet, or not opened (the reason).
+    note: string,
+}
+
+// A line of Settings ▸ Audio's status: what, its value, and whether it is a problem.
+export struct StatusLine {
+    label: string,
+    value: string,
+    bad: bool,
+}
+
+// An output letter the session's carts use: how many, and where it plays here.
+export struct OutputUse {
+    letter: string,
+    carts: string,
+    device: string,
+    channels: string,
+    // Not set up on this computer (its carts play on Output A).
+    missing: bool,
+    note: string,
+}
+
+export struct PortRow {
+    name: string,
+    on: bool,
+    // A message came in on it just now.
+    active: bool,
+}
+
+export struct GroupRow {
+    label: string,
+    name: string,
+    carts: string,
+}
+
+export struct PageRow {
+    name: string,
+    rows: int,
+    cols: int,
+    // Whether a row or column can go without cutting off a cart.
+    fewer-rows: bool,
+    fewer-cols: bool,
+    numbers: string,
+}
+
+// A number with − and + beside it (rows, columns).
+component Stepper inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> value;
+    in property <bool> can-down: true;
+    in property <bool> can-up: true;
+    callback step(int);
+    spacing: 4px;
+    Text {
+        text: root.label;
+        color: Theme.weak-text;
+        vertical-alignment: center;
+    }
+    SysButton {
+        y: (parent.height - self.height) / 2;
+        text: "−";
+        enabled: root.can-down;
+        clicked => {
+            root.step(-1);
+        }
+    }
+    Text {
+        width: 22px;
+        text: root.value;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    SysButton {
+        y: (parent.height - self.height) / 2;
+        text: "+";
+        enabled: root.can-up;
+        clicked => {
+            root.step(1);
+        }
+    }
+}
+
+// One choice of several, side by side (the sections at the top, alignment).
+component Segmented inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current;
+    callback chosen(int);
+    height: Theme.mac ? 24px : 32px;
+    border-radius: Theme.mac ? 6px : 4px;
+    background: Theme.mac ? Theme.text.transparentize(90%) : Theme.control;
+    border-width: Theme.mac ? 0px : 1px;
+    border-color: Theme.control-border;
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for item[i] in root.model: Rectangle {
+            min-width: label.preferred-width + 28px;
+            border-radius: Theme.mac ? 5px : 3px;
+            background: i == root.current ? (Theme.mac ? (Theme.dark ? #636366 : #ffffff) : Theme.accent)
+                : ta.has-hover ? Theme.button-hover : transparent;
+            drop-shadow-blur: i == root.current && Theme.mac ? 2px : 0px;
+            drop-shadow-color: #00000040;
+            label := Text {
+                text: item;
+                color: i == root.current && !Theme.mac ? Theme.on-accent : Theme.text;
+                font-weight: i == root.current ? 600 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ta := TouchArea {
+                clicked => {
+                    root.chosen(i);
+                }
+            }
+        }
+    }
+}
+
+// An on/off switch (Mac and Windows 11 both draw one for a setting).
+component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: Theme.mac ? 32px : 40px;
+    height: Theme.mac ? 18px : 20px;
+    border-radius: self.height / 2;
+    background: on ? Theme.accent : Theme.mac ? Theme.text.transparentize(82%) : transparent;
+    border-width: on || Theme.mac ? 0px : 1px;
+    border-color: Theme.control-border;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: switch;
+    accessible-checked: on;
+    Rectangle {
+        property <length> d: Theme.mac ? parent.height - 4px : (root.on ? 12px : 10px);
+        width: d;
+        height: d;
+        x: root.on ? parent.width - d - (parent.height - d) / 2 : (parent.height - d) / 2;
+        y: (parent.height - d) / 2;
+        border-radius: d / 2;
+        background: Theme.mac ? #ffffff : (root.on ? Theme.on-accent : Theme.text.transparentize(30%));
+        drop-shadow-blur: Theme.mac ? 2px : 0px;
+        drop-shadow-color: #00000050;
+        animate x { duration: 120ms; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.toggled(!root.on);
+        }
+    }
+}
+
+// A text button in the accent with an icon before it (Rescan devices).
+component LinkButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    callback clicked;
+    height: 32px;
+    min-width: row.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.accent.transparentize(90%) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    row := HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 6px;
+        Path {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.icon;
+            stroke: Theme.accent;
+            stroke-width: 1.6px;
+        }
+        Text {
+            text: root.text;
+            color: Theme.accent;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A section's heading above its group.
+component Heading inherits Text {
+    font-weight: 700;
+    color: Theme.text;
+}
+
+// A small explanation under a group.
+component Note inherits Text {
+    color: Theme.weak-text;
+    font-size: Theme.mac ? 11px : 12px;
+    wrap: word-wrap;
+}
+
+// The parts both windows share: the section bar, the scrolling page, the pop-up menu.
+component SettingsFrame inherits VerticalLayout {
+    in property <[string]> sections;
+    in-out property <int> section;
+    // The height this section wants, unscrolled (the window opens at the first's).
+    out property <length> wanted: head.preferred-height + 1px + content.preferred-height;
+    callback section-chosen(int);
+    head := HorizontalLayout {
+        padding: 12px;
+        padding-bottom: 10px;
+        alignment: Theme.mac ? center : start;
+        vertical-stretch: 0;
+        Segmented {
+            model: root.sections;
+            current: root.section;
+            chosen(i) => {
+                root.section = i;
+                root.section-chosen(i);
+            }
+        }
+    }
+    Rectangle {
+        height: 1px;
+        vertical-stretch: 0;
+        background: Theme.card-border;
+    }
+    ScrollView {
+        vertical-stretch: 1;
+        content := VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            alignment: start;
+            @children
+        }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    in property <image> window-icon;
+    title: "Settings";
+    icon: window-icon;
+    preferred-width: 640px;
+    // Opens as tall as General (src/app.rs, open_settings); a taller section scrolls.
+    preferred-height: 500px;
+    out property <length> wanted: frame.wanted;
+    min-width: 560px;
+    min-height: 380px;
+    background: Theme.window-bg;
+    default-font-family: Theme.ui-font;
+    // The size Windows 11 and macOS draw their own controls' text at; otherwise Slint
+    // uses the system message font (12 px on Windows), smaller than our buttons.
+    default-font-size: Theme.mac ? 13px : 14px;
+    property <length> label-width: Theme.mac ? 150px : 168px;
+
+    in-out property <int> section;
+    // General
+    in property <string> appearance;
+    in property <string> bar-size;
+    in property <string> bar-position;
+    in property <string> tile-progress;
+    in property <string> warning;
+    in property <string> mouse;
+    in property <string> session-folder;
+    // Audio
+    in-out property <float> level;
+    in property <string> level-text;
+    in property <bool> limiter;
+    in property <bool> volume-check;
+    in property <[OutputRow]> outputs;
+    in property <bool> can-add-output;
+    in property <string> rate;
+    in property <string> buffer;
+    // Audio status: open or not, a problem or not, the one-line summary, the devices
+    // (full width) and the rest (two columns).
+    in property <bool> status-open;
+    in property <bool> status-bad;
+    in property <string> status-summary;
+    in property <[StatusLine]> status-devices;
+    in property <[StatusLine]> status-left;
+    in property <[StatusLine]> status-right;
+    in property <bool> file-link;
+    // Outputs, sample rate or buffer size changed but not applied.
+    in property <bool> audio-changed;
+    in property <string> audio-problem;
+    in property <bool> scanning;
+    // MIDI
+    in property <bool> midi-on;
+    in property <bool> all-ports;
+    in property <[PortRow]> ports;
+    // The pop-up buttons' native menu.
+    in property <[PopupRow]> popup-rows;
+    in property <length> popup-x;
+    in property <length> popup-y;
+
+    callback section-chosen(int);
+    // A pop-up button: "appearance", "bar", "bar-position", "tile-progress", "mouse", "rate", "buffer", or an
+    // output's "device" / "channels" (with its row).
+    callback choice-menu(string, int, length, length);
+    callback popup-chosen(int);
+    callback level-changed(float);
+    callback level-reset();
+    // "limiter", "midi", "all-ports", or a "port" (with its row).
+    callback toggle(string, int);
+    callback alias-edited(int, string);
+    // "choose-folder", "add-output", "remove-output" (row), "rescan", "apply",
+    // "revert", "rescan-midi".
+    callback action(string, int);
+    callback key(string);
+
+    public function open-popup() {
+        ctx.show({ x: root.popup-x, y: root.popup-y });
+    }
+    public function text-command(name: string) {
+        TextCommand.name = name;
+        TextCommand.seq += 1;
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            // Ctrl+W closes the window; Escape does nothing here.
+            if e.modifiers.control && e.text == "w" {
+                root.key("close");
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            frame := SettingsFrame {
+                sections: ["General", "Audio", "MIDI"];
+                section <=> root.section;
+                section-chosen(i) => {
+                    root.section-chosen(i);
+                }
+
+                // ---- General ----
+                if root.section == 0: VerticalLayout {
+                    spacing: 8px;
+                    Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: "Appearance";
+                            Choice {
+                                value: root.appearance;
+                                open(x, y) => {
+                                    root.choice-menu("appearance", 0, x, y);
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Page Bar Size" : "Page bar size";
+                            Choice {
+                                value: root.bar-size;
+                                open(x, y) => {
+                                    root.choice-menu("bar", 0, x, y);
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Page Bar Position" : "Page bar position";
+                            Choice {
+                                value: root.bar-position;
+                                open(x, y) => {
+                                    root.choice-menu("bar-position", 0, x, y);
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Playing Carts Show" : "Playing carts show";
+                            Choice {
+                                value: root.tile-progress;
+                                open(x, y) => {
+                                    root.choice-menu("tile-progress", 0, x, y);
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Ending Warning" : "Ending warning";
+                            Choice {
+                                value: root.warning;
+                                open(x, y) => {
+                                    root.choice-menu("warning", 0, x, y);
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Clicking a Cart" : "Clicking a cart";
+                            Choice {
+                                value: root.mouse;
+                                open(x, y) => {
+                                    root.choice-menu("mouse", 0, x, y);
+                                }
+                            }
+                        }
+                    }
+                    if !Theme.mac: Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: "Open .bubble files";
+                            HorizontalLayout {
+                                alignment: start;
+                                Switch {
+                                    y: (parent.height - self.height) / 2;
+                                    on: root.file-link;
+                                    toggled => {
+                                        root.toggle("file-link", 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Default Save Location" : "Default save location";
+                            Text {
+                                text: root.session-folder;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            SysButton {
+                                text: Theme.mac ? "Choose…" : "Choose…";
+                                clicked => {
+                                    root.action("choose-folder", 0);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Audio ----
+                if root.section == 1: VerticalLayout {
+                    spacing: 8px;
+                    // Outputs: a heading with Rescan, a line per output (letter, name,
+                    // device, channels, ✕), and Add output across the whole width.
+                    Group {
+                        VerticalLayout {
+                            padding-left: Theme.mac ? 12px : 0px;
+                            padding-right: Theme.mac ? 12px : 0px;
+                            padding-top: Theme.mac ? 10px : 0px;
+                            padding-bottom: Theme.mac ? 12px : 0px;
+                            spacing: 12px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Heading {
+                                    text: "Outputs";
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.scanning ? "Looking for audio devices…" : "";
+                                    color: Theme.weak-text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                // The same button as MIDI's Rescan ports; the row is as tall
+                                // as the button and the heading sits centred beside it.
+                                SysButton {
+                                    text: Theme.mac ? "Rescan Devices" : "Rescan devices";
+                                    clicked => {
+                                        root.action("rescan", 0);
+                                    }
+                                }
+                            }
+                            for o[i] in root.outputs: VerticalLayout {
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    // The letter, centred on the row (in a layout, `parent`
+                                    // is not the row, so centring goes through one).
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: Theme.mac ? 26px : 32px;
+                                            height: self.width;
+                                            border-radius: Theme.mac ? 6px : 4px;
+                                            background: Theme.control;
+                                            border-width: 1px;
+                                            border-color: Theme.control-border;
+                                            Text {
+                                                text: o.letter;
+                                                font-weight: 700;
+                                                color: Theme.text;
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        LabelField {
+                                            width: 96px;
+                                            single-line: true;
+                                            placeholder: "Name";
+                                            text: o.alias;
+                                            edited(t) => {
+                                                root.alias-edited(i, t);
+                                            }
+                                        }
+                                    }
+                                    // The device's column takes the rest (a Mac pop-up stays
+                                    // as wide as its choice), so the columns line up.
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        PopButton {
+                                            y: (parent.height - self.height) / 2;
+                                            model: [o.device];
+                                            current-index: 0;
+                                            open(x, y) => {
+                                                root.choice-menu("device", i, x, y);
+                                            }
+                                        }
+                                        if Theme.mac: Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        // Room for "Ch 1–2" whatever the device's name.
+                                        width: 104px;
+                                        PopButton {
+                                            y: (parent.height - self.height) / 2;
+                                            model: [o.channels];
+                                            current-index: 0;
+                                            open(x, y) => {
+                                                root.choice-menu("channels", i, x, y);
+                                            }
+                                        }
+                                        if Theme.mac: Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ClearX {
+                                            label: "Remove Output " + o.letter;
+                                            clicked => {
+                                                root.action("remove-output", i);
+                                            }
+                                        }
+                                    }
+                                }
+                                if o.note != "": HorizontalLayout {
+                                    padding-left: 44px;
+                                    Text {
+                                        text: o.note;
+                                        color: Theme.warn;
+                                        font-size: Theme.mac ? 11px : 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.outputs.length == 0: Text {
+                                height: 32px;
+                                text: "No outputs: BubbleWorks plays on the system default.";
+                                color: Theme.weak-text;
+                                vertical-alignment: center;
+                            }
+                            // Add output: the whole width, dashed.
+                            Rectangle {
+                                height: 40px;
+                                border-radius: 4px;
+                                opacity: root.can-add-output ? 1 : 0.45;
+                                background: add-ta.has-hover && root.can-add-output ? Theme.accent.transparentize(92%) : transparent;
+                                accessible-role: button;
+                                accessible-label: Theme.mac ? "Add Output" : "Add output";
+                                Dashed {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    colour: Theme.control-border;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    SvgIcon {
+                                        y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+                                        files: ThemeIcons.add;
+                                        dp: 12px;
+                                        has12: true;
+                                        colour: Theme.accent;
+                                    }
+                                    Text {
+                                        text: Theme.mac ? "Add Output" : "Add output";
+                                        color: Theme.accent;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                add-ta := TouchArea {
+                                    enabled: root.can-add-output;
+                                    clicked => {
+                                        root.action("add-output", 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Mixer Rate" : "Mixer rate";
+                            Choice {
+                                value: root.rate;
+                                open(x, y) => {
+                                    root.choice-menu("rate", 0, x, y);
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Buffer Size" : "Buffer size";
+                            Choice {
+                                value: root.buffer;
+                                open(x, y) => {
+                                    root.choice-menu("buffer", 0, x, y);
+                                }
+                            }
+                        }
+                    }
+                    Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Output Attenuation" : "Output attenuation";
+                            SetupSlider {
+                                minimum: -40;
+                                maximum: 0;
+                                value <=> root.level;
+                                changed(v) => {
+                                    root.level-changed(v);
+                                }
+                                reset => {
+                                    root.level-reset();
+                                }
+                            }
+                            Text {
+                                width: 64px;
+                                text: root.level-text;
+                                color: Theme.text;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Safety Limiter" : "Safety limiter";
+                            // In by half the slider's knob, so it lines up with the track.
+                            HorizontalLayout {
+                                alignment: start;
+                                padding-left: Theme.mac ? 9px : 10px;
+                                Switch {
+                                    y: (parent.height - self.height) / 2;
+                                    on: root.limiter;
+                                    toggled => {
+                                        root.toggle("limiter", 0);
+                                    }
+                                }
+                            }
+                        }
+                        if Theme.mac: Rule { }
+                        // The system's volume for each output device at full (asked
+                        // about when an output opens below it).
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "Check System Volume" : "Check system volume";
+                            HorizontalLayout {
+                                alignment: start;
+                                padding-left: Theme.mac ? 9px : 10px;
+                                Switch {
+                                    y: (parent.height - self.height) / 2;
+                                    on: root.volume-check;
+                                    toggled => {
+                                        root.toggle("volume-check", 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Audio status: one row, open for the details (it never opens by
+                    // itself, so nothing moves while carts play).
+                    Rectangle {
+                        border-radius: Theme.mac ? 9px : 8px;
+                        background: root.status-bad ? Theme.danger-text.transparentize(88%) : Theme.mac ? Theme.text.transparentize(94%) : Theme.card;
+                        border-width: root.status-bad ? 1px : Theme.mac ? 0px : 1px;
+                        border-color: root.status-bad ? Theme.danger-border : Theme.card-border;
+                        VerticalLayout {
+                            Rectangle {
+                                height: 56px;
+                                accessible-role: button;
+                                accessible-label: root.status-open ? "Hide details" : "Show details";
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: Theme.mac ? "Audio Status" : "Audio status";
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: root.status-bad ? Theme.danger-text : #30d158;
+                                    }
+                                    Text {
+                                        text: root.status-summary;
+                                        color: root.status-bad ? Theme.danger-text : Theme.weak-text;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: root.status-open ? (Theme.mac ? "Hide Details" : "Hide details") : (Theme.mac ? "Show Details" : "Show details");
+                                        color: Theme.accent;
+                                        vertical-alignment: center;
+                                    }
+                                    SvgIcon {
+                                        y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+                                        files: root.status-open ? ThemeIcons.chevron-up : ThemeIcons.chevron-down;
+                                        dp: 12px;
+                                        has12: true;
+                                        colour: Theme.accent;
+                                    }
+                                }
+                                TouchArea {
+                                    clicked => {
+                                        root.action("status-toggle", 0);
+                                    }
+                                }
+                            }
+                            if root.status-open: VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-bottom: 14px;
+                                spacing: 8px;
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.card-border;
+                                }
+                                for d in root.status-devices: HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        width: 90px;
+                                        text: d.label;
+                                        color: Theme.weak-text;
+                                    }
+                                    Text {
+                                        text: d.value;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 24px;
+                                    for col in [root.status-left, root.status-right]: VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        preferred-width: 0;
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for l in col: HorizontalLayout {
+                                            spacing: 12px;
+                                            Text {
+                                                width: 116px;
+                                                text: l.label;
+                                                color: l.bad ? Theme.danger-text : Theme.weak-text;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: l.value;
+                                                color: l.bad ? Theme.danger-text : Theme.text;
+                                                font-weight: l.bad ? 600 : 400;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-top: 6px;
+                                    spacing: 8px;
+                                    SysButton {
+                                        text: Theme.mac ? "Copy Details" : "Copy details";
+                                        clicked => {
+                                            root.action("copy-status", 0);
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: "Briefly interrupts all playing audio.";
+                                        font-size: Theme.mac ? 11px : 12px;
+                                        color: Theme.weak-text;
+                                        vertical-alignment: center;
+                                    }
+                                    SysButton {
+                                        text: Theme.mac ? "Reopen Audio Output" : "Reopen audio output";
+                                        clicked => {
+                                            root.action("reopen", 0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.audio-problem != "": Text {
+                        text: root.audio-problem;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // ---- MIDI ----
+                if root.section == 2: VerticalLayout {
+                    spacing: 8px;
+                    Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "MIDI Input" : "MIDI input";
+                            HorizontalLayout {
+                                alignment: start;
+                                Switch {
+                                    y: (parent.height - self.height) / 2;
+                                    on: root.midi-on;
+                                    toggled => {
+                                        root.toggle("midi", 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        Heading {
+                            text: "Ports";
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        SysButton {
+                            text: Theme.mac ? "Rescan Ports" : "Rescan ports";
+                            clicked => {
+                                root.action("rescan-midi", 0);
+                            }
+                        }
+                    }
+                    Group {
+                        FieldRow {
+                            label-width: root.label-width;
+                            label: Theme.mac ? "All Ports" : "All ports";
+                            HorizontalLayout {
+                                alignment: start;
+                                Switch {
+                                    y: (parent.height - self.height) / 2;
+                                    on: root.all-ports;
+                                    enabled: root.midi-on;
+                                    toggled => {
+                                        root.toggle("all-ports", 0);
+                                    }
+                                }
+                            }
+                        }
+                        for p[i] in root.ports: VerticalLayout {
+                            if Theme.mac: Rule { }
+                            FieldRow {
+                                label-width: root.label-width;
+                                label: p.name;
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Switch {
+                                        y: (parent.height - self.height) / 2;
+                                        on: p.on;
+                                        enabled: root.midi-on && !root.all-ports;
+                                        toggled => {
+                                            root.toggle("port", i);
+                                        }
+                                    }
+                                }
+                                // Lights while messages come in on this port.
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 6px;
+                                    Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: p.active ? Theme.show-mode : Theme.empty-tile;
+                                    }
+                                    Text {
+                                        text: "MIDI in";
+                                        vertical-alignment: center;
+                                        color: p.active ? Theme.text : Theme.weak-text;
+                                    }
+                                }
+                            }
+                        }
+                        if root.ports.length == 0: VerticalLayout {
+                            if Theme.mac: Rule { }
+                            Text {
+                                x: Theme.mac ? 10px : 0px;
+                                height: 32px;
+                                text: "No MIDI ports found.";
+                                color: Theme.weak-text;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Outputs, sample rate and buffer size wait for Apply (it restarts audio).
+            if root.audio-changed: Rectangle {
+                vertical-stretch: 0;
+                background: Theme.accent.transparentize(82%);
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: "Applying restarts audio: anything playing stops.";
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    if Theme.mac: SysButton {
+                        text: "Revert";
+                        clicked => {
+                            root.action("revert", 0);
+                        }
+                    }
+                    SysButton {
+                        text: "Apply";
+                        primary: true;
+                        clicked => {
+                            root.action("apply", 0);
+                        }
+                    }
+                    if !Theme.mac: SysButton {
+                        text: "Revert";
+                        clicked => {
+                            root.action("revert", 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ctx := ContextMenuArea {
+        enabled: false;
+        Menu {
+            for it in root.popup-rows: MenuItem {
+                title: it.text;
+                enabled: it.enabled;
+                checkable: it.checked;
+                checked: it.checked;
+                activated => {
+                    root.popup-chosen(it.id);
+                }
+            }
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+}
+
+export component SessionSettingsWindow inherits Window {
+    in property <image> window-icon;
+    in property <string> window-title: "Session Settings";
+    title: window-title;
+    icon: window-icon;
+    preferred-width: 660px;
+    out property <length> wanted: frame.wanted;
+    // Opens as tall as General (src/app.rs, open_session_settings); more scrolls.
+    preferred-height: 556px;
+    min-width: 600px;
+    min-height: 380px;
+    background: Theme.window-bg;
+    default-font-family: Theme.ui-font;
+    // The size Windows 11 and macOS draw their own controls' text at; otherwise Slint
+    // uses the system message font (12 px on Windows), smaller than our buttons.
+    default-font-size: Theme.mac ? 13px : 14px;
+    property <length> label-width: Theme.mac ? 168px : 184px;
+
+    in-out property <int> section;
+    // General
+    in property <string> audio-files;
+    in property <string> fade;
+    in property <string> retrigger;
+    in property <string> duplicates;
+    in property <string> scope;
+    // Tiles
+    in property <string> typeface;
+    in-out property <float> label-size;
+    in-out property <float> small-size;
+    in property <string> label-size-text;
+    in property <string> small-size-text;
+    in property <int> h-align;
+    in property <int> v-align;
+    // Groups, Pages
+    in property <[GroupRow]> groups;
+    in property <[PageRow]> pages;
+    in property <bool> can-delete-page;
+    // The pop-up buttons' native menu.
+    in property <[PopupRow]> popup-rows;
+    in property <length> popup-x;
+    in property <length> popup-y;
+
+    callback section-chosen(int);
+    // "audio-files", "fade", "retrigger", "warning", "duplicates", "scope",
+    // "typeface".
+    callback choice-menu(string, int, length, length);
+    callback popup-chosen(int);
+    // A "group" or "page" name (with its row).
+    callback edited(string, int, string);
+    // "label-size", "small-size".
+    callback slider(string, float);
+    callback reset(string);
+    // "h-align" / "v-align" (with the choice).
+    callback chose(string, int);
+    // "add-group", "remove-group" (row), "add-page", "delete-page" (row), and a
+    // page's "rows-up", "rows-down", "cols-up", "cols-down" (row).
+    callback action(string, int);
+    // Outputs: the letters in use, and Move… (from, which carts, to, how many).
+    in property <[OutputUse]> output-uses;
+    in property <bool> move-open;
+    in property <string> move-from;
+    in property <int> move-scope;
+    in property <string> move-all;
+    in property <string> move-page;
+    in property <string> move-page-count;
+    in property <string> move-group;
+    in property <string> move-group-count;
+    in property <bool> has-groups;
+    in property <string> move-to;
+    in property <string> move-summary;
+    in property <string> move-button;
+    in property <bool> move-enabled;
+    callback key(string);
+
+    public function open-popup() {
+        ctx.show({ x: root.popup-x, y: root.popup-y });
+    }
+    public function text-command(name: string) {
+        TextCommand.name = name;
+        TextCommand.seq += 1;
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            // Ctrl+W closes the window; Escape does nothing here.
+            if e.modifiers.control && e.text == "w" {
+                root.key("close");
+                return accept;
+            }
+            reject
+        }
+        frame := SettingsFrame {
+            sections: ["General", "Tiles", "Groups", "Pages", Theme.mac ? "Cart Outputs" : "Cart outputs"];
+            section <=> root.section;
+            section-chosen(i) => {
+                root.section-chosen(i);
+            }
+
+            // ---- General ----
+            if root.section == 0: VerticalLayout {
+                spacing: 8px;
+                Group {
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Audio Files" : "Audio files";
+                        Choice {
+                            value: root.audio-files;
+                            open(x, y) => {
+                                root.choice-menu("audio-files", 0, x, y);
+                            }
+                        }
+                    }
+                }
+                Note {
+                    text: "Convert to WAV is recommended for slower computers: sessions open faster.";
+                }
+                Heading {
+                    text: Theme.mac ? "Cart Defaults" : "Cart defaults";
+                }
+                Group {
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Fade-Out" : "Fade-out";
+                        Choice {
+                            value: root.fade;
+                            open(x, y) => {
+                                root.choice-menu("fade", 0, x, y);
+                            }
+                        }
+                    }
+                    if Theme.mac: Rule { }
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "On Retrigger" : "On retrigger";
+                        Choice {
+                            value: root.retrigger;
+                            open(x, y) => {
+                                root.choice-menu("retrigger", 0, x, y);
+                            }
+                        }
+                    }
+                }
+                Heading {
+                    text: "Triggers";
+                }
+                Group {
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Trigger Scope" : "Trigger scope";
+                        Choice {
+                            value: root.scope;
+                            open(x, y) => {
+                                root.choice-menu("scope", 0, x, y);
+                            }
+                        }
+                    }
+                    if Theme.mac: Rule { }
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Trigger Action" : "Trigger action";
+                        Choice {
+                            value: root.duplicates;
+                            open(x, y) => {
+                                root.choice-menu("duplicates", 0, x, y);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Tiles ----
+            if root.section == 1: VerticalLayout {
+                spacing: 8px;
+                Group {
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: "Typeface";
+                        Choice {
+                            value: root.typeface;
+                            open(x, y) => {
+                                root.choice-menu("typeface", 0, x, y);
+                            }
+                        }
+                    }
+                    if Theme.mac: Rule { }
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Label Size" : "Label size";
+                        SetupSlider {
+                            minimum: 0.5;
+                            maximum: 3;
+                            log-scale: true;
+                            value <=> root.label-size;
+                            changed(v) => {
+                                root.slider("label-size", v);
+                            }
+                            reset => {
+                                root.reset("label-size");
+                            }
+                        }
+                        Text {
+                            width: 48px;
+                            text: root.label-size-text;
+                            color: Theme.text;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if Theme.mac: Rule { }
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Small Text Size" : "Small text size";
+                        SetupSlider {
+                            minimum: 0.5;
+                            maximum: 3;
+                            log-scale: true;
+                            value <=> root.small-size;
+                            changed(v) => {
+                                root.slider("small-size", v);
+                            }
+                            reset => {
+                                root.reset("small-size");
+                            }
+                        }
+                        Text {
+                            width: 48px;
+                            text: root.small-size-text;
+                            color: Theme.text;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if Theme.mac: Rule { }
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: "Horizontal";
+                        HorizontalLayout {
+                            alignment: start;
+                            Segmented {
+                                y: (parent.height - self.height) / 2;
+                                model: ["Left", "Centre", "Right"];
+                                current: root.h-align;
+                                chosen(i) => {
+                                    root.chose("h-align", i);
+                                }
+                            }
+                        }
+                    }
+                    if Theme.mac: Rule { }
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: "Vertical";
+                        HorizontalLayout {
+                            alignment: start;
+                            Segmented {
+                                y: (parent.height - self.height) / 2;
+                                model: ["Top", "Centre", "Bottom"];
+                                current: root.v-align;
+                                chosen(i) => {
+                                    root.chose("v-align", i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Groups ----
+            if root.section == 2: VerticalLayout {
+                spacing: 8px;
+                Group {
+                    for g[i] in root.groups: VerticalLayout {
+                        if i > 0 && Theme.mac: Rule { }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            padding-left: Theme.mac ? 10px : 0px;
+                            padding-right: Theme.mac ? 10px : 0px;
+                            padding-top: Theme.mac ? 6px : 0px;
+                            padding-bottom: Theme.mac ? 6px : 0px;
+                            Text {
+                                width: 64px;
+                                text: g.label;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LabelField {
+                                single-line: true;
+                                text: g.name;
+                                edited(t) => {
+                                    root.edited("group", i, t);
+                                }
+                            }
+                            Text {
+                                width: 64px;
+                                text: g.carts;
+                                color: Theme.weak-text;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ClearX {
+                                    label: "Remove " + g.label;
+                                    clicked => {
+                                        root.action("remove-group", i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    SysButton {
+                        text: Theme.mac ? "Add Group" : "Add group";
+                        clicked => {
+                            root.action("add-group", 0);
+                        }
+                    }
+                }
+            }
+
+            // ---- Outputs ----
+            if root.section == 4: VerticalLayout {
+                spacing: 8px;
+                Group {
+                    for o[i] in root.output-uses: VerticalLayout {
+                        if i > 0 && Theme.mac: Rule { }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            padding-left: Theme.mac ? 10px : 0px;
+                            padding-right: Theme.mac ? 10px : 0px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    border-radius: 4px;
+                                    background: Theme.text.transparentize(85%);
+                                    Text {
+                                        text: o.letter;
+                                        font-weight: 700;
+                                        color: Theme.text;
+                                    }
+                                }
+                            }
+                            Text {
+                                width: 70px;
+                                text: o.carts;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if o.missing: SvgIcon {
+                                        y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+                                        files: ThemeIcons.warning;
+                                        dp: 16px;
+                                        colour: Theme.warning;
+                                    }
+                                    Text {
+                                        text: o.device;
+                                        color: o.missing ? Theme.warning : Theme.text;
+                                        font-weight: o.missing ? 600 : 400;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                Text {
+                                    text: o.missing ? o.note : o.channels;
+                                    font-size: Theme.mac ? 11px : 12px;
+                                    color: Theme.weak-text;
+                                    overflow: elide;
+                                }
+                            }
+                            SysButton {
+                                y: (parent.height - self.height) / 2;
+                                text: "Move…";
+                                clicked => {
+                                    root.action("move", i);
+                                }
+                            }
+                        }
+                    }
+                    if root.output-uses.length == 0: Text {
+                        x: Theme.mac ? 10px : 0px;
+                        height: 36px;
+                        text: "No carts play audio yet.";
+                        color: Theme.weak-text;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // ---- Pages ----
+            if root.section == 3: VerticalLayout {
+                spacing: 8px;
+                Group {
+                    for p[i] in root.pages: VerticalLayout {
+                        if i > 0 && Theme.mac: Rule { }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            padding-left: Theme.mac ? 10px : 0px;
+                            padding-right: Theme.mac ? 10px : 0px;
+                            padding-top: Theme.mac ? 6px : 0px;
+                            padding-bottom: Theme.mac ? 6px : 0px;
+                            LabelField {
+                                single-line: true;
+                                text: p.name;
+                                edited(t) => {
+                                    root.edited("page", i, t);
+                                }
+                            }
+                            Stepper {
+                                label: "Rows";
+                                value: p.rows;
+                                can-down: p.fewer-rows;
+                                can-up: p.rows < 16;
+                                step(d) => {
+                                    root.action(d > 0 ? "rows-up" : "rows-down", i);
+                                }
+                            }
+                            Stepper {
+                                label: Theme.mac ? "Columns" : "Columns";
+                                value: p.cols;
+                                can-down: p.fewer-cols;
+                                can-up: p.cols < 16;
+                                step(d) => {
+                                    root.action(d > 0 ? "cols-up" : "cols-down", i);
+                                }
+                            }
+                            Text {
+                                width: 64px;
+                                text: p.numbers;
+                                color: Theme.weak-text;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ClearX {
+                                    label: "Delete " + p.name;
+                                    clicked => {
+                                        root.action("delete-page", i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    SysButton {
+                        text: Theme.mac ? "Add Page" : "Add page";
+                        clicked => {
+                            root.action("add-page", 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Move…: which carts, to which output, and how many move, over the window.
+    if root.move-open: Rectangle {
+        background: #00000059;
+        TouchArea { }
+    }
+    if root.move-open: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: max(24px, (parent.height - self.height) / 2);
+        width: 440px;
+        height: dlg.preferred-height;
+        border-radius: Theme.mac ? 10px : 8px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: #00000070;
+        dlg := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: (Theme.mac ? "Move Carts from Output " : "Move carts from Output ") + root.move-from;
+                font-size: 15px;
+                font-weight: 700;
+                color: Theme.text;
+            }
+            Text {
+                text: Theme.mac ? "Which Carts" : "Which carts";
+                font-size: 12px;
+                color: Theme.weak-text;
+            }
+            for opt[i] in [
+                { text: "All carts on " + root.move-from, count: root.move-all, on: true },
+                { text: "Current page (" + root.move-page + ")", count: "", on: true },
+                { text: "One exclusive group:", count: root.move-group-count, on: root.has-groups },
+            ]: Rectangle {
+                height: 36px;
+                opacity: opt.on ? 1 : 0.45;
+                HorizontalLayout {
+                    spacing: 10px;
+                    // A radio button: a ring, or chosen a filled circle with a dot,
+                    // drawn as plain circles (no border to blur against the fill).
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        background: root.move-scope == i ? Theme.accent : Theme.control-border;
+                        Rectangle {
+                            width: root.move-scope == i ? 8px : 15px;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: root.move-scope == i ? Theme.on-accent : Theme.card;
+                        }
+                    }
+                    Text {
+                        text: opt.text;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    if i == 2: Choice {
+                        value: root.move-group;
+                        open(x, y) => {
+                            root.choice-menu("move-group", 0, x, y);
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: i == 1 ? root.move-page-count : opt.count;
+                        color: Theme.weak-text;
+                        vertical-alignment: center;
+                    }
+                }
+                TouchArea {
+                    enabled: opt.on;
+                    clicked => {
+                        root.action("move-scope", i);
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: Theme.mac ? "Move To" : "Move to";
+                    color: Theme.weak-text;
+                    vertical-alignment: center;
+                }
+                if root.move-to != "": Choice {
+                    value: root.move-to;
+                    open(x, y) => {
+                        root.choice-menu("move-to", 0, x, y);
+                    }
+                }
+                if root.move-to == "": Text {
+                    text: "–";
+                    color: Theme.weak-text;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+            Text {
+                text: root.move-summary;
+                color: Theme.text;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if Theme.mac: SysButton {
+                    text: "Cancel";
+                    clicked => {
+                        root.action("move-cancel", 0);
+                    }
+                }
+                SysButton {
+                    text: root.move-button;
+                    primary: true;
+                    enabled: root.move-enabled;
+                    clicked => {
+                        root.action("move-confirm", 0);
+                    }
+                }
+                if !Theme.mac: SysButton {
+                    text: "Cancel";
+                    clicked => {
+                        root.action("move-cancel", 0);
+                    }
+                }
+            }
+        }
+    }
+
+    ctx := ContextMenuArea {
+        enabled: false;
+        Menu {
+            for it in root.popup-rows: MenuItem {
+                title: it.text;
+                enabled: it.enabled;
+                checkable: it.checked;
+                checked: it.checked;
+                activated => {
+                    root.popup-chosen(it.id);
+                }
+            }
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+}

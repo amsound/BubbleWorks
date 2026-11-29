@@ -23,6 +23,9 @@ use super::{Command, CommandType, Params, RenderTarget, Renderer, ShaderType, Su
 mod program;
 use program::MainProgram;
 
+use crate::bubble_profile as prof;
+use std::sync::atomic::Ordering::Relaxed;
+
 mod gl_texture;
 use gl_texture::GlTexture;
 
@@ -50,6 +53,13 @@ pub struct OpenGl {
     // Made at the start, so a driver that can't compile them is found out there. Also stands
     // in if a later compile fails.
     fill_color_program: MainProgram,
+    // Bubble: `Some` when linked program binaries can be cached in this context (see
+    // `program::driver_key`).
+    program_driver: Option<String>,
+    // Bubble: measurement only. Programs bound so far (bit `index`, +16 with the glyph texture)
+    // and whether one was bound for the first time in the current command.
+    programs_bound: u32,
+    first_use_pending: bool,
     current_program: u8,
     current_program_needs_glyph_texture: bool,
     vert_arr: Option<<glow::Context as glow::HasContext>::VertexArray>,
@@ -58,6 +68,19 @@ pub struct OpenGl {
     context: Rc<glow::Context>,
     screen_target: Option<Framebuffer>,
     current_render_target: RenderTarget,
+}
+
+// Bubble: bit per program binary function the loader returned (all three: 7).
+fn binary_entry_point_bit(name: &str, ptr: *const std::ffi::c_void) -> u8 {
+    if ptr.is_null() {
+        return 0;
+    }
+    match name {
+        "glGetProgramBinary" => 1,
+        "glProgramBinary" => 2,
+        "glProgramParameteri" => 4,
+        _ => 0,
+    }
 }
 
 impl OpenGl {
@@ -71,10 +94,18 @@ impl OpenGl {
     where
         F: FnMut(&str) -> *const c_void,
     {
-        let context = glow::Context::from_loader_function(load_fn);
+        // Bubble: note whether the loader finds the program binary functions.
+        let found = std::rc::Rc::new(std::cell::Cell::new(0u8));
+        let seen = found.clone();
+        let mut load_fn = load_fn;
+        let context = glow::Context::from_loader_function(move |name| {
+            let ptr = load_fn(name);
+            seen.set(seen.get() | binary_entry_point_bit(name, ptr));
+            ptr
+        });
         let version = context.get_parameter_string(glow::VERSION);
         let is_opengles_2_0 = version.starts_with("OpenGL ES 2.");
-        Self::new_from_context(context, is_opengles_2_0)
+        Self::new_from_context(context, is_opengles_2_0, found.get() == 7)
     }
 
     /// Creates a new OpenGL renderer from a function loader that takes C-style strings.
@@ -87,10 +118,17 @@ impl OpenGl {
     where
         F: FnMut(&std::ffi::CStr) -> *const c_void,
     {
-        let context = glow::Context::from_loader_function_cstr(load_fn);
+        let found = std::rc::Rc::new(std::cell::Cell::new(0u8));
+        let seen = found.clone();
+        let mut load_fn = load_fn;
+        let context = glow::Context::from_loader_function_cstr(move |name| {
+            let ptr = load_fn(name);
+            seen.set(seen.get() | binary_entry_point_bit(name.to_str().unwrap_or(""), ptr));
+            ptr
+        });
         let version = context.get_parameter_string(glow::VERSION);
         let is_opengles_2_0 = version.starts_with("OpenGL ES 2.");
-        Self::new_from_context(context, is_opengles_2_0)
+        Self::new_from_context(context, is_opengles_2_0, found.get() == 7)
     }
 
     /// Creates a new OpenGL renderer from a Glutin display.
@@ -117,16 +155,18 @@ impl OpenGl {
         };
 
         let context = glow::Context::from_webgl2_context(webgl2_context);
-        Self::new_from_context(context, true)
+        Self::new_from_context(context, true, false)
     }
 
-    fn new_from_context(context: glow::Context, is_opengles_2_0: bool) -> Result<Self, ErrorKind> {
+    fn new_from_context(context: glow::Context, is_opengles_2_0: bool, binary_entry_points: bool) -> Result<Self, ErrorKind> {
         let debug = cfg!(debug_assertions);
         let antialias = true;
 
         let context = Rc::new(context);
 
-        let fill_color_program = MainProgram::new(&context, antialias, ShaderType::FillColor, false)?;
+        let program_driver = program::driver_key(&context, binary_entry_points);
+        let fill_color_program =
+            MainProgram::new(&context, antialias, ShaderType::FillColor, false, program_driver.as_deref())?;
 
         let mut opengl = Self {
             debug,
@@ -137,6 +177,9 @@ impl OpenGl {
             main_programs_with_glyph_texture: Default::default(),
             main_programs_without_glyph_texture: Default::default(),
             fill_color_program,
+            program_driver,
+            programs_bound: 0,
+            first_use_pending: false,
             current_program: 0,
             current_program_needs_glyph_texture: true,
             vert_arr: None,
@@ -154,12 +197,88 @@ impl OpenGl {
             opengl.vert_buff = opengl.context.create_buffer().ok();
         }
 
+        opengl.prewarm_programs();
+
         Ok(opengl)
     }
 
     /// Checks if the renderer is using OpenGL ES.
     pub fn is_opengles(&self) -> bool {
         self.is_opengles_2_0
+    }
+
+    // Bubble: the shader for a program slot, in the same order as `ShaderType::to_u8`
+    // (`None`: no such program; the fill colour program stands in).
+    fn program_shader(index: usize, with_glyphs: bool) -> Option<ShaderType> {
+        Some(match index {
+            0 => ShaderType::FillGradient,
+            1 => ShaderType::FillImage,
+            2 if !with_glyphs => ShaderType::Stencil,
+            3 => ShaderType::FillImageGradient,
+            4 if !with_glyphs => ShaderType::FilterImage,
+            5 => ShaderType::FillColor,
+            6 if !with_glyphs => ShaderType::TextureCopyUnclipped,
+            8 => ShaderType::FillGradientConic,
+            9 => ShaderType::FillImageGradientConic,
+            10 if !with_glyphs => ShaderType::FilterImageColorMatrix,
+            _ => return None,
+        })
+    }
+
+    // Bubble: optional (`BUBBLE_SHADER_PREWARM=1`): the first context builds every program at
+    // start-up to fill the binary cache. Off by default: measured on a Surface Go 3 (Intel UHD
+    // 615), it added ~0.3 s before the first frame and made Cart Setup slower to open
+    // (391/332 ms) than caching only the programs the main window actually uses (291/218 ms).
+    // Only where binaries can be cached (`program_driver`).
+    fn prewarm_programs(&self) {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.program_driver.is_none()
+            || !std::env::var_os("BUBBLE_SHADER_PREWARM").is_some_and(|v| v != "0" && !v.is_empty())
+            || DONE.swap(true, Relaxed)
+        {
+            return;
+        }
+        let start = std::time::Instant::now();
+        for with_glyphs in [true, false] {
+            let programs = if with_glyphs {
+                &self.main_programs_with_glyph_texture
+            } else {
+                &self.main_programs_without_glyph_texture
+            };
+            for (index, slot) in programs.iter().enumerate() {
+                if let Some(shader) = Self::program_shader(index, with_glyphs) {
+                    slot.get_or_init(|| {
+                        prof::PREWARM_COUNT.fetch_add(1, Relaxed);
+                        MainProgram::new(
+                            &self.context,
+                            self.antialias,
+                            shader,
+                            with_glyphs,
+                            self.program_driver.as_deref(),
+                        )
+                        .ok()
+                    });
+                }
+            }
+        }
+        prof::PREWARM_NANOS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        prof::log(format!(
+            "shader prewarm: {} programs in {:.1} ms (before the first frame)",
+            prof::PREWARM_COUNT.load(Relaxed),
+            start.elapsed().as_secs_f64() * 1000.0
+        ));
+    }
+
+    // Bubble: measurement only. Notes a program bound for the first time; the render loop then
+    // waits for the GPU after that command (`glFinish`, profiling only) and times the wait.
+    fn note_bind(&mut self) {
+        if prof::enabled() {
+            let bit = 1u32 << (self.current_program as u32 + if self.current_program_needs_glyph_texture { 16 } else { 0 });
+            if self.programs_bound & bit == 0 {
+                self.programs_bound |= bit;
+                self.first_use_pending = true;
+            }
+        }
     }
 
     fn check_error(&self, label: &str) {
@@ -479,10 +598,13 @@ impl OpenGl {
             (RenderTarget::Image(id), _) => {
                 let context = self.context.clone();
                 if let Some(texture) = images.get(id) {
-                    if let Ok(fb) = self
-                        .framebuffers
-                        .entry(id)
-                        .or_insert_with(|| Framebuffer::new(&context, texture))
+                    if let Ok(fb) = self.framebuffers.entry(id).or_insert_with(|| {
+                        let start = prof::begin();
+                        let fb = Framebuffer::new(&context, texture);
+                        prof::FBO_COUNT.fetch_add(1, Relaxed);
+                        prof::add(&prof::FBO_NANOS, start);
+                        fb
+                    })
                     {
                         fb.bind();
 
@@ -674,21 +796,15 @@ impl OpenGl {
         };
         programs[self.current_program as usize]
             .get_or_init(|| {
-                // The same order as `ShaderType::to_u8`.
-                let shader = match self.current_program {
-                    0 => ShaderType::FillGradient,
-                    1 => ShaderType::FillImage,
-                    2 if !with_glyphs => ShaderType::Stencil,
-                    3 => ShaderType::FillImageGradient,
-                    4 if !with_glyphs => ShaderType::FilterImage,
-                    5 => ShaderType::FillColor,
-                    6 if !with_glyphs => ShaderType::TextureCopyUnclipped,
-                    8 => ShaderType::FillGradientConic,
-                    9 => ShaderType::FillImageGradientConic,
-                    10 if !with_glyphs => ShaderType::FilterImageColorMatrix,
-                    _ => return None,
-                };
-                MainProgram::new(&self.context, self.antialias, shader, with_glyphs).ok()
+                let shader = Self::program_shader(self.current_program as usize, with_glyphs)?;
+                MainProgram::new(
+                    &self.context,
+                    self.antialias,
+                    shader,
+                    with_glyphs,
+                    self.program_driver.as_deref(),
+                )
+                .ok()
             })
             .as_ref()
             .unwrap_or(&self.fill_color_program)
@@ -716,6 +832,7 @@ impl OpenGl {
             program.set_tex(0);
             program.set_glyphtex(1);
             program.set_view(self.view);
+            self.note_bind();
         }
     }
 }
@@ -749,8 +866,10 @@ impl Renderer for OpenGl {
         verts: &[Vertex],
         commands: Vec<Command>,
     ) {
+        let render_start = prof::begin();
         self.current_program = 0;
         self.main_program().bind();
+        self.note_bind();
 
         unsafe {
             self.context.enable(glow::CULL_FACE);
@@ -826,6 +945,17 @@ impl Renderer for OpenGl {
                     self.render_filtered_image(images, cmd, target_image, filter)
                 }
             }
+
+            // Bubble: measurement only (profiling on).
+            if self.first_use_pending {
+                self.first_use_pending = false;
+                let start = prof::begin();
+                unsafe {
+                    self.context.finish();
+                }
+                prof::FIRST_USE_COUNT.fetch_add(1, Relaxed);
+                prof::add(&prof::FIRST_USE_NANOS, start);
+            }
         }
 
         unsafe {
@@ -841,10 +971,15 @@ impl Renderer for OpenGl {
         self.main_program().unbind();
 
         self.check_error("render done");
+        prof::add(&prof::RENDER_NANOS, render_start);
     }
 
     fn alloc_image(&mut self, info: ImageInfo) -> Result<Self::Image, ErrorKind> {
-        Self::Image::new(&self.context, info, self.is_opengles_2_0)
+        let start = prof::begin();
+        let image = Self::Image::new(&self.context, info, self.is_opengles_2_0);
+        prof::TEX_COUNT.fetch_add(1, Relaxed);
+        prof::add(&prof::TEX_NANOS, start);
+        image
     }
 
     fn create_image_from_native_texture(
@@ -870,7 +1005,11 @@ impl Renderer for OpenGl {
         x: usize,
         y: usize,
     ) -> Result<(), ErrorKind> {
-        image.update(&self.context, data, x, y, self.is_opengles_2_0)
+        let start = prof::begin();
+        let result = image.update(&self.context, data, x, y, self.is_opengles_2_0);
+        prof::TEXUP_COUNT.fetch_add(1, Relaxed);
+        prof::add(&prof::TEXUP_NANOS, start);
+        result
     }
 
     fn delete_image(&mut self, image: Self::Image, image_id: ImageId) {

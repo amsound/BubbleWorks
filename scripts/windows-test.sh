@@ -13,14 +13,14 @@ SSH=(ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o BatchMode=y
 build() {
     PATH="/opt/homebrew/opt/llvm/bin:$PATH" \
         CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
-        cargo xwin build --release --locked -p bubble-slint --target "$TARGET" 2>&1 |
+        cargo xwin build --release --locked -p bubble-ui --target "$TARGET" 2>&1 |
         grep -vE 'LNK4099|\.pdb|^ +\|?$' | tail -8
 }
 stop() { "${SSH[@]}" 'taskkill /im Bubble.exe >nul 2>&1 & exit /b 0'; }
 send() {
     stop
     "${SSH[@]}" "if not exist $DIR mkdir $DIR"
-    scp -q -o BatchMode=yes "target/$TARGET/release/bubble-slint.exe" "$PC:/BubbleTest/Bubble.exe"
+    scp -q -o BatchMode=yes "target/$TARGET/release/BubbleWorks.exe" "$PC:/BubbleTest/Bubble.exe"
 }
 # A task, because a program started over SSH alone would not reach the desktop.
 run() {

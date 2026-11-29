@@ -135,6 +135,11 @@ impl<R: femtovg::Renderer + TextureImporter> Texture<R> {
         scaling: ImageRendering,
         tiling: (ImageTiling, ImageTiling),
     ) -> Option<Rc<Self>> {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Upload);
+        if image.is_svg() {
+            crate::draw_profile::note_svg();
+        }
         let image_flags = base_image_flags(scaling, tiling);
 
         let image_id = match image {

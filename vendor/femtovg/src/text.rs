@@ -506,8 +506,11 @@ impl GlyphAtlas {
             let glyph_cache_entry = match glyph_cache_entry {
                 std::collections::hash_map::Entry::Occupied(occupied_entry) => occupied_entry,
                 std::collections::hash_map::Entry::Vacant(_) => {
+                    // Bubble: measurement only (`bubble_profile`).
+                    let profile_start = crate::bubble_profile::glyph_begin();
                     let result = self.render_glyph(
                         canvas,
+                        font_id,
                         font_size,
                         line_width,
                         mode,
@@ -517,6 +520,7 @@ impl GlyphAtlas {
                         subpixel_location / 10.0,
                         normalized_coords,
                     )?;
+                    crate::bubble_profile::glyph_end(profile_start);
                     glyph_cache_entry.insert_entry(result)
                 }
             };
@@ -574,6 +578,7 @@ impl GlyphAtlas {
     fn render_glyph<T: Renderer>(
         &self,
         canvas: &mut Canvas<T>,
+        font_id: FontId,
         font_size: f32,
         line_width: f32,
         mode: RenderMode,
@@ -583,10 +588,12 @@ impl GlyphAtlas {
         _subpixel_x: f32,
         normalized_coords: &[i16],
     ) -> Result<Option<RenderedGlyph>, ErrorKind> {
+        #[cfg(not(feature = "swash"))]
+        let _ = font_id;
         #[cfg(feature = "swash")]
         if mode == RenderMode::Fill {
             if let Some(result) =
-                self.render_glyph_swash(canvas, font, font_size, glyph_id, _subpixel_x, normalized_coords)?
+                self.render_glyph_swash(canvas, font_id, font, font_size, glyph_id, _subpixel_x, normalized_coords)?
             {
                 return Ok(Some(result));
             }
@@ -740,6 +747,7 @@ impl GlyphAtlas {
     fn render_glyph_swash<T: Renderer>(
         &self,
         canvas: &mut Canvas<T>,
+        font_id: FontId,
         font: &Font,
         font_size: f32,
         glyph_id: u16,
@@ -754,29 +762,48 @@ impl GlyphAtlas {
             None => return Ok(None),
         };
 
-        let image = {
-            let mut scale_context = self.swash_scale_context.borrow_mut();
-            let scaler_builder = scale_context
-                .builder(font_ref)
-                .size(font_size)
-                .hint(true)
-                .normalized_coords(normalized_coords);
-            let mut scaler = scaler_builder.build();
+        // Bubble: the rasterised bitmap comes from the process-wide glyph cache when another
+        // window (or an earlier atlas) already made it; the pixels are the same ones.
+        let cache_key = swash_cache::key(font_id, font, font_size, glyph_id, subpixel_x, normalized_coords);
+        let cached = cache_key.as_ref().and_then(swash_cache::get);
+        let image = if let Some(cached) = cached {
+            crate::bubble_profile::GLYPH_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cached
+        } else {
+            let swash_start = crate::bubble_profile::begin();
+            let rendered = {
+                let mut scale_context = self.swash_scale_context.borrow_mut();
+                let scaler_builder = scale_context
+                    .builder(font_ref)
+                    .size(font_size)
+                    .hint(true)
+                    .normalized_coords(normalized_coords);
+                let mut scaler = scaler_builder.build();
 
-            Render::new(&[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-                Source::Outline,
-            ])
-            .format(Format::Alpha)
-            .offset(swash::zeno::Vector::new(subpixel_x, 0.0))
-            .render(&mut scaler, glyph_id)
+                Render::new(&[
+                    Source::ColorOutline(0),
+                    Source::ColorBitmap(StrikeWith::BestFit),
+                    Source::Outline,
+                ])
+                .format(Format::Alpha)
+                .offset(swash::zeno::Vector::new(subpixel_x, 0.0))
+                .render(&mut scaler, glyph_id)
+            };
+            crate::bubble_profile::add(&crate::bubble_profile::SWASH_NANOS, swash_start);
+            let cached = std::sync::Arc::new(match rendered {
+                // Guard against glyphs with no visual (spaces)
+                Some(img) if img.placement.width > 0 && img.placement.height > 0 => Some(img),
+                _ => None,
+            });
+            if let Some(key) = cache_key {
+                crate::bubble_profile::GLYPH_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                swash_cache::put(key, cached.clone());
+            }
+            cached
         };
-
-        let image = match image {
-            // Guard against glyphs with no visual (spaces)
-            Some(img) if img.placement.width > 0 && img.placement.height > 0 => img,
-            _ => return Ok(None),
+        let image = match &*image {
+            Some(img) => img,
+            None => return Ok(None),
         };
 
         let padding = GLYPH_PADDING + GLYPH_MARGIN;
@@ -823,6 +850,8 @@ impl GlyphAtlas {
         let target_y = dst_y + GLYPH_MARGIN as usize;
 
         let img = imgref::Img::new(&pixels[..], padded_width, padded_height);
+        // Bubble: measurement only.
+        crate::bubble_profile::ATLAS_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
 
         Ok(Some(RenderedGlyph {
@@ -918,6 +947,8 @@ impl GlyphAtlas {
                 }
             }
 
+            // Bubble: measurement only.
+            crate::bubble_profile::ATLASES_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.glyph_textures.borrow_mut().push(FontTexture { atlas, image_id });
 
             let index = self.glyph_textures.borrow().len() - 1;
@@ -1019,4 +1050,116 @@ pub fn render_direct<T: Renderer>(
     }
 
     Ok(())
+}
+
+// Bubble: a process-wide cache of the bitmaps swash rasterises for glyphs (`render_glyph_swash`),
+// so a new window's atlas is filled by uploading cached bitmaps instead of rasterising again
+// (about 90 ms for the ~250 glyphs of Cart Setup on a Surface Go 3). The key is everything the
+// rasteriser sees: the font (id, data address and length, face index), the exact size bits, the
+// subpixel step, the variation coordinates. The entries are what swash returned, so the
+// pixels are identical. Bounded to `LIMIT` bytes, least recently used first out. On Windows
+// only (`BUBBLE_NO_GLYPH_CACHE=1` turns it off). Used from the interface thread only.
+#[cfg(feature = "swash")]
+mod swash_cache {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use super::{Font, FontId};
+
+    /// Bytes of bitmap kept (alpha glyphs are one byte per pixel, colour ones four).
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    pub(super) type Image = Option<swash::scale::image::Image>;
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub(super) struct Key {
+        font_id: FontId,
+        font_data: (usize, usize, u32),
+        size_bits: u32,
+        glyph_id: u16,
+        subpixel_bits: u32,
+        coords: Vec<i16>,
+    }
+
+    struct Cache {
+        map: HashMap<Key, (Arc<Image>, u64)>,
+        bytes: usize,
+        tick: u64,
+    }
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            cfg!(windows) && !std::env::var_os("BUBBLE_NO_GLYPH_CACHE").is_some_and(|v| v != "0" && !v.is_empty())
+        })
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            Mutex::new(Cache {
+                map: HashMap::new(),
+                bytes: 0,
+                tick: 0,
+            })
+        })
+    }
+
+    fn size_of(image: &Image) -> usize {
+        // A little for the entry itself, so many empty glyphs still count.
+        64 + image.as_ref().map_or(0, |i| i.data.len())
+    }
+
+    pub(super) fn key(
+        font_id: FontId,
+        font: &Font,
+        font_size: f32,
+        glyph_id: u16,
+        subpixel_x: f32,
+        coords: &[i16],
+    ) -> Option<Key> {
+        if !enabled() {
+            return None;
+        }
+        let data: &[u8] = font.data_ref();
+        Some(Key {
+            font_id,
+            font_data: (data.as_ptr() as usize, data.len(), font.face_index()),
+            size_bits: font_size.to_bits(),
+            glyph_id,
+            subpixel_bits: subpixel_x.to_bits(),
+            coords: coords.to_vec(),
+        })
+    }
+
+    pub(super) fn get(key: &Key) -> Option<Arc<Image>> {
+        let mut c = cache().lock().ok()?;
+        c.tick += 1;
+        let tick = c.tick;
+        let entry = c.map.get_mut(key)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
+    }
+
+    pub(super) fn put(key: Key, image: Arc<Image>) {
+        let Ok(mut c) = cache().lock() else { return };
+        let size = size_of(&image);
+        if size > LIMIT / 4 {
+            return;
+        }
+        c.tick += 1;
+        let tick = c.tick;
+        if let Some((old, _)) = c.map.insert(key, (image, tick)) {
+            c.bytes -= size_of(&old);
+        }
+        c.bytes += size;
+        while c.bytes > LIMIT {
+            let Some(oldest) = c.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some((old, _)) = c.map.remove(&oldest) {
+                c.bytes -= size_of(&old);
+            }
+        }
+    }
 }

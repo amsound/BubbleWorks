@@ -605,6 +605,12 @@ impl Font {
         FontFaceRef(std::marker::PhantomData)
     }
 
+    // Bubble: for the glyph bitmap cache key (`text.rs`, `swash_cache`).
+    #[cfg(feature = "swash")]
+    pub(crate) fn data_ref(&self) -> &[u8] {
+        self.data.as_ref().as_ref()
+    }
+
     #[cfg(feature = "swash")]
     pub(crate) fn swash_font_ref(&self) -> Option<swash::FontRef<'_>> {
         swash::FontRef::from_index(self.data.as_ref().as_ref(), self.face_index as usize)

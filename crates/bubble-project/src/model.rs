@@ -180,7 +180,7 @@ pub fn default_groups() -> Vec<ExclusiveGroup> {
 }
 
 pub fn app_version() -> String {
-    format!("Bubble {}", env!("CARGO_PKG_VERSION"))
+    format!("BubbleWorks {}", env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]

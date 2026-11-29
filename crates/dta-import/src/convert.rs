@@ -249,7 +249,7 @@ fn midi_source(m: &MidiMsg) -> Result<BindingSource, String> {
         0x80 => (MidiMessage::NoteOff, None),
         0xB0 => (MidiMessage::Cc, Some(64)),
         0xC0 => (MidiMessage::Program, None),
-        other => return Err(format!("MIDI status {other:#04x} has no Bubble equivalent")),
+        other => return Err(format!("MIDI status {other:#04x} has no BubbleWorks equivalent")),
     };
     Ok(BindingSource::Midi {
         device: "*".into(),
@@ -367,7 +367,7 @@ pub fn convert(
     let session_unsupported = Vec::new();
     if layout.reflowed {
         session_warnings.push(format!(
-            "reference grid {} × {} exceeds Bubble's 16 × 16; buttons were reflowed row by row into {} × {}",
+            "reference grid {} × {} exceeds BubbleWorks' 16 × 16; buttons were reflowed row by row into {} × {}",
             session.grid_columns, session.grid_rows, layout.cols, layout.rows
         ));
     }
@@ -376,7 +376,7 @@ pub fn convert(
     // the session, so it is reported rather than imported. Cart gains stay as stored.
     let offset = (-session.gain_offset as f32).clamp(GAIN_MIN_DB, GAIN_MAX_DB);
     session_warnings.push(format!(
-        "reference gain offset {offset} dB not imported: Bubble's output level is set on \
+        "reference gain offset {offset} dB not imported: BubbleWorks' output level is set on \
          each computer (Audio ▸ Output Level, −10 dB by default); cart gains kept as stored"
     ));
     if !session.options.hotkeys_on {
@@ -748,7 +748,7 @@ impl Converter<'_> {
             cart.play_delay_ms = ms.min(bubble_project::validate::MAX_PLAY_DELAY_MS);
             if ms > cart.play_delay_ms {
                 warnings.push(format!(
-                    "play delay {:.1} s shortened to {:.1} s, Bubble's longest",
+                    "play delay {:.1} s shortened to {:.1} s, BubbleWorks' longest",
                     ms as f32 / 1000.0,
                     cart.play_delay_ms as f32 / 1000.0
                 ));
@@ -1046,7 +1046,7 @@ impl Converter<'_> {
             unsupported.push(Unsupported {
                 field: "hotkey".into(),
                 value,
-                action: "dropped (key has no Bubble equivalent)".into(),
+                action: "dropped (key has no BubbleWorks equivalent)".into(),
             });
             return;
         };

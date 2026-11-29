@@ -29,6 +29,115 @@ use rgb::RGBA8;
 
 mod text;
 
+/// Bubble: counters for the first-frame cost of a new GL context, read by the Slint renderer's
+/// `BUBBLE_DRAW_PROFILE` log. The glyph counters, `PROG_*` (shader programs), `TEX_*`,
+/// `FBO_*`, `RENDER_*`, `FIRST_USE_*` and `SWASH_*` are measurement only; `*_HITS`,
+/// `*_MISSES`, `PROG_BIN_*` count the two process-wide caches (see `renderer/opengl/program.rs`
+/// and `text.rs`).
+pub mod bubble_profile {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// Set by the renderer when profiling is on; timing is skipped otherwise.
+    pub static ENABLED: AtomicBool = AtomicBool::new(false);
+    /// Glyphs rasterised (atlas misses) since start.
+    pub static GLYPHS_RASTERISED: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds spent rasterising glyphs and uploading them (profiling on only).
+    pub static GLYPH_RASTER_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Single-glyph texture uploads into an atlas since start.
+    pub static ATLAS_UPLOADS: AtomicU32 = AtomicU32::new(0);
+    /// Atlas textures created since start.
+    pub static ATLASES_CREATED: AtomicU32 = AtomicU32::new(0);
+    /// Of the glyph time: only the swash rasterising (cache miss), nanoseconds.
+    pub static SWASH_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Glyph bitmaps taken from the process-wide glyph bitmap cache.
+    pub static GLYPH_CACHE_HITS: AtomicU32 = AtomicU32::new(0);
+    /// Glyph bitmaps rasterised and added to the process-wide glyph bitmap cache.
+    pub static GLYPH_CACHE_MISSES: AtomicU32 = AtomicU32::new(0);
+    /// Shader programs built from source (create, compile, link, status, locations).
+    pub static PROG_COMPILED: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds spent building them.
+    pub static PROG_COMPILE_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// `glFinish` right after a program was built (profiling only): the driver's deferred work.
+    pub static PROG_FINISH_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Programs made from the process-wide binary cache.
+    pub static PROG_BIN_HITS: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds spent making them (create, load, status, locations).
+    pub static PROG_BIN_HIT_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Cached binaries the driver refused (the program was then built from source).
+    pub static PROG_BIN_FAILS: AtomicU32 = AtomicU32::new(0);
+    /// Binaries read back and stored in the cache.
+    pub static PROG_BIN_STORED: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds spent reading binaries back.
+    pub static PROG_BIN_STORE_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Programs built ahead at the first context.
+    pub static PREWARM_COUNT: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds that took in all.
+    pub static PREWARM_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Programs waited for (`glFinish`, profiling only) after their first draw.
+    pub static FIRST_USE_COUNT: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds of that waiting.
+    pub static FIRST_USE_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Textures created (`alloc_image`).
+    pub static TEX_COUNT: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds that took.
+    pub static TEX_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Texture updates (`update_image`).
+    pub static TEXUP_COUNT: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds that took.
+    pub static TEXUP_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Framebuffers created.
+    pub static FBO_COUNT: AtomicU32 = AtomicU32::new(0);
+    /// Nanoseconds that took.
+    pub static FBO_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// The OpenGL renderer's `render` (the GL commands for one flush), nanoseconds.
+    pub static RENDER_NANOS: AtomicU64 = AtomicU64::new(0);
+
+    /// Lines for the app's log (driver capabilities, prewarm cost), kept until the Slint
+    /// renderer's `draw_profile` takes them (profiling on only).
+    pub static LOG_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Queues a log line (profiling on only).
+    pub(crate) fn log(line: String) {
+        // `ENABLED` may not be set yet (a context can be made before the first frame): ask the
+        // environment.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("BUBBLE_DRAW_PROFILE").is_some_and(|v| v != "0" && !v.is_empty()));
+        if on {
+            if let Ok(mut l) = LOG_LINES.lock() {
+                l.push(line);
+            }
+        }
+    }
+
+    /// Start of a timed piece of work; `None` (free) when profiling is off.
+    pub(crate) fn begin() -> Option<Instant> {
+        ENABLED.load(Relaxed).then(Instant::now)
+    }
+
+    /// Adds the time since `begin` to `nanos`.
+    pub(crate) fn add(nanos: &AtomicU64, start: Option<Instant>) {
+        if let Some(start) = start {
+            nanos.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    pub(crate) fn enabled() -> bool {
+        ENABLED.load(Relaxed)
+    }
+
+    pub(crate) fn glyph_begin() -> Option<Instant> {
+        GLYPHS_RASTERISED.fetch_add(1, Relaxed);
+        ENABLED.load(Relaxed).then(Instant::now)
+    }
+
+    pub(crate) fn glyph_end(start: Option<Instant>) {
+        if let Some(start) = start {
+            GLYPH_RASTER_NANOS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+}
+
 mod error;
 pub use error::ErrorKind;
 

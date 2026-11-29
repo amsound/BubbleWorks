@@ -1,0 +1,75 @@
+[package]
+name = "bubble-ui"
+description = "BubbleWorks cart player: the interface (built with Slint), on top of bubble-core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "BubbleWorks"
+path = "src/main.rs"
+
+[dependencies]
+bubble-build = { path = "../bubble-build" }
+bubble-control = { path = "../bubble-control" }
+bubble-core = { path = "../bubble-core" }
+bubble-engine = { path = "../bubble-engine" }
+bubble-project = { path = "../bubble-project" }
+# Bubble is GPL-3.0-or-later, so Slint is used under its GPLv3 licence (D-38).
+# `unstable-winit-030`: OS file drops, physical keys and the window's place, which
+# Slint's own API does not report yet. Pinned: the winit accessor may change.
+# `renderer-femtovg-wgpu`: femtovg on Direct3D 12 (Windows) or Metal (Mac) through wgpu,
+# to compare with OpenGL (`BUBBLE_RENDERER=wgpu`).
+slint = { version = "=1.18.1", features = ["unstable-winit-030", "raw-window-handle-06", "renderer-femtovg-wgpu"] }
+mouse_position = "0.1.4"
+# "Copy Details" in a problem alert.
+arboard = "3"
+# The main window as the owner of native alerts and the Save panel.
+raw-window-handle = "0.6"
+rfd.workspace = true
+uuid.workspace = true
+jiff = "0.2"
+# The graphics audit's screenshots (audit.rs), already built for other libraries.
+png = "0.18"
+# The graphics audit's frame timing (a hook in the vendored copy, vendor/README.md).
+i-slint-backend-winit = { version = "=1.18.1", default-features = false }
+
+assert_no_alloc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Skia, to compare with femtovg (`BUBBLE_RENDERER=skia`).
+slint = { version = "=1.18.1", features = ["renderer-skia"] }
+# The app menu Slint creates (Quit routed through the unsaved-changes question,
+# Settings… and a Window menu) and native alerts (same versions winit already uses).
+objc2 = "0.6"
+dispatch2 = "0.3"
+block2 = "0.6"
+# San Francisco's Text design as a static font (fonts.rs).
+allsorts = { version = "0.15", default-features = false, features = ["flate2_rust"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAlert", "NSApplication", "NSAppearance", "NSButton", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSText", "NSTextField", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSGeometry", "NSString", "NSURL", "NSUserDefaults"] }
+
+[target.'cfg(unix)'.dependencies]
+# Processor time for the graphics audit (audit.rs).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# femtovg's hinted glyphs (off by default in Slint's build): text snaps to the pixel grid.
+femtovg = { version = "0.27", default-features = false, features = ["swash"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+slint-build = "=1.18.1"
+resvg.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# Model checking of the hand-written concurrency (`RUSTFLAGS="--cfg loom"`, see the loom
+# tests): only built when that flag is set, so ordinary builds never fetch or compile it.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

@@ -126,6 +126,11 @@ pub struct AudioOutput {
     pub device_rate: Option<u32>,
     /// Windows: what happened when the device's rate was set to Bubble's (for the log).
     pub rate_note: Option<String>,
+    /// The system's id for the device (Windows endpoint id, macOS device UID).
+    pub device_id: Option<String>,
+    /// The system's volume and mute for the device when it was opened; `None` when it
+    /// has no volume control of its own.
+    pub volume: Option<crate::device_volume::DeviceVolume>,
     problems: mpsc::Receiver<StreamProblem>,
 }
 
@@ -148,6 +153,10 @@ impl AudioOutput {
             .description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| "unknown".into());
+        let device_id = device.id().ok().map(|i| i.id().to_string());
+        let volume = device_id
+            .as_deref()
+            .and_then(crate::device_volume::check);
 
         // Windows: run the device at Bubble's rate, so Windows does not convert again.
         #[cfg(windows)]
@@ -247,6 +256,8 @@ impl AudioOutput {
                 sample_format: sample_format.to_string(),
                 device_rate,
                 rate_note,
+                device_id,
+                volume,
                 problems: prx,
             },
             handle,

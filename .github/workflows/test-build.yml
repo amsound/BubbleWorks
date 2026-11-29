@@ -1,15 +1,17 @@
-# Test builds: every push to main (or "Run workflow" on any branch) builds Bubble for
-# Windows (x64 and ARM64) and macOS (universal), runs the tests on Windows, and puts the
-# zips on one pre-release called "Test build", replaced each time. Released versions
-# (v0.1.0 and later) are left alone and stay marked Latest.
+# Test builds: every push to main, every pull request to main (or "Run workflow" on any
+# branch) builds BubbleWorks for Windows (x64), runs the tests on Windows, and, for pushes
+# to main, puts the zip on one pre-release called "Test build", replaced each time (pull
+# requests only build and test). Released versions (v0.1.0 and later) are left alone and
+# stay marked Latest.
 #
-# Builds are unsigned: Windows SmartScreen asks first (More info → Run anyway), and on a
-# Mac the app has to be allowed once in System Settings ▸ Privacy & Security.
+# Builds are unsigned: Windows SmartScreen asks first (More info → Run anyway).
 
 name: Test build
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -27,51 +29,43 @@ env:
 
 jobs:
   windows:
-    name: Windows ${{ matrix.arch }}
+    name: Windows x64
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: x86_64-pc-windows-msvc
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p bubble-slint --target ${{ matrix.target }}
+        run: cargo build --release --locked -p bubble-ui --target x86_64-pc-windows-msvc
       # The C runtime is linked in (.cargo/config.toml): a PC without the Visual C++
       # Redistributable must still run it.
       - name: Check no VC++ runtime DLL is needed
         shell: bash
         run: |
-          if llvm-objdump -p "target/${{ matrix.target }}/release/bubble-slint.exe" | grep -iE 'DLL Name: (vcruntime|msvcp)'; then
-            echo "::error::bubble-slint.exe needs the VC++ runtime"
+          if llvm-objdump -p "target/x86_64-pc-windows-msvc/release/BubbleWorks.exe" | grep -iE 'DLL Name: (vcruntime|msvcp)'; then
+            echo "::error::BubbleWorks.exe needs the VC++ runtime"
             exit 1
           fi
       - name: Zip
         shell: bash
         run: |
-          name="Bubble-test-${GITHUB_SHA::7}-Windows-${{ matrix.arch }}"
+          name="BubbleWorks-test-${GITHUB_SHA::7}-Windows-x64"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/bubble-slint.exe" "dist/$name/Bubble.exe"
+          cp "target/x86_64-pc-windows-msvc/release/BubbleWorks.exe" "dist/$name/BubbleWorks.exe"
           cd dist && 7z a -tzip -bso0 "$name.zip" "$name"
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-${{ matrix.arch }}
+          name: windows-x64
           path: dist/*.zip
           retention-days: 14
 
-  # The tests on Windows (on the Mac they run before each commit): a failure here shows
-  # on the run, but the builds above are still published.
+  # The tests on Windows: a failure here stops the "Test build" pre-release from being
+  # replaced (see publish).
   windows-tests:
     name: Tests on Windows
     runs-on: windows-latest
@@ -84,67 +78,9 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  macos:
-    name: macOS universal
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: |
-          for t in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked -p bubble-slint --target "$t"
-          done
-          cargo run --release --locked -q -p bubble-icon -- assets/logo.svg target/icon >/dev/null
-          iconutil -c icns target/icon/Bubble.iconset -o target/Bubble.icns
-      - name: Bundle and zip
-        run: |
-          version=$(cargo pkgid -p bubble-slint | sed 's/.*[#@]//')
-          short=${GITHUB_SHA::7}
-          mkdir -p dist
-          # app name, executable, bundle id
-          bundle() {
-            app="dist/$1.app"
-            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-            lipo -create "target/aarch64-apple-darwin/release/$2" \
-              "target/x86_64-apple-darwin/release/$2" -output "$app/Contents/MacOS/$2"
-            cp target/Bubble.icns "$app/Contents/Resources/Bubble.icns"
-            cat > "$app/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>$1</string>
-            <key>CFBundleDisplayName</key><string>$1</string>
-            <key>CFBundleIdentifier</key><string>$3</string>
-            <key>CFBundleExecutable</key><string>$2</string>
-            <key>CFBundleIconFile</key><string>Bubble</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>$version</string>
-            <key>CFBundleVersion</key><string>$version-$short</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict></plist>
-          PLIST
-            xattr -cr "$app"
-            codesign --force --sign - "$app"
-          }
-          bundle "Bubble" bubble-slint app.bubble.slint
-          name="Bubble-test-$short-macOS-universal"
-          mkdir "dist/$name"
-          mv dist/*.app "dist/$name/"
-          ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: dist/*.zip
-          retention-days: 14
-
   publish:
     name: Publish "Test build"
-    needs: [windows, macos]
+    needs: [windows, windows-tests]
     # Only main's builds replace the shared pre-release; other branches keep theirs on
     # the run page (Artifacts).
     if: github.ref == 'refs/heads/main'
@@ -172,6 +108,4 @@ jobs:
             --title "Test build ($short)" \
             --notes "Built automatically from main at $short ($(date -u '+%Y-%m-%d %H:%M UTC')). For testing only: unsigned, and replaced by the next build.
 
-          Windows: unzip, then run Bubble.exe. SmartScreen asks first: More info, then Run anyway. x64 is for Intel and AMD (Surface Go 2, ThinkPad); arm64 for Windows on ARM.
-
-          Mac: unzip, then Control-click the app and choose Open the first time."
+          Windows: unzip, then run BubbleWorks.exe. SmartScreen asks first: More info, then Run anyway."

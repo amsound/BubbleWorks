@@ -33,6 +33,8 @@ type PhysicalBorderRadius = BorderRadius<f32, PhysicalPx>;
 
 use self::itemrenderer::CanvasRc;
 
+// Bubble: measurement only (`BUBBLE_DRAW_PROFILE=1`).
+pub mod draw_profile;
 mod font_cache;
 mod images;
 mod itemrenderer;
@@ -171,6 +173,8 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
         surface_size: i_slint_core::api::PhysicalSize,
         post_render_cb: Option<&dyn Fn(&mut dyn ItemRenderer)>,
     ) -> Result<DrawOutcome, i_slint_core::platform::PlatformError> {
+        // Bubble: measurement only; logs a slow frame when this function returns.
+        let _frame = draw_profile::frame();
         let surface = match self.graphics_backend.begin_surface_rendering()? {
             BeginRendering::Acquired(s) => s,
             BeginRendering::Skipped(outcome) => return Ok(outcome),
@@ -244,18 +248,10 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
                 }
 
                 if let Some(notifier_fn) = self.rendering_notifier.borrow_mut().as_mut() {
-                    let mut femtovg_canvas = canvas.borrow_mut();
-                    // For the BeforeRendering rendering notifier callback it's important that this happens *after* clearing
-                    // the back buffer, in order to allow the callback to provide its own rendering of the background.
-                    // femtovg's clear_rect() will merely schedule a clear call, so flush right away to make it immediate.
-
-                    let commands = femtovg_canvas.flush_to_output(surface.render_output());
-                    self.graphics_backend.submit_commands(commands);
-
-                    femtovg_canvas.set_size(width.get(), height.get(), scale);
-                    select_render_target(&mut femtovg_canvas, render_target);
-                    drop(femtovg_canvas);
-
+                    // Bubble: no flush here. Slint flushes the scheduled clear before
+                    // BeforeRendering so that a callback can draw its own background;
+                    // Bubble's callback never draws, and the flush cost an extra GPU
+                    // submission and render pass on every frame.
                     self.with_graphics_api(|api| {
                         notifier_fn.notify(RenderingState::BeforeRendering, &api)
                     })?;
@@ -318,8 +314,11 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
                     collector.measure_frame_rendered(&mut item_renderer, metrics);
                 }
 
+                // Bubble: measurement only (`draw_profile`).
+                let flush_timer = draw_profile::scope(draw_profile::Kind::Flush);
                 let commands = canvas.borrow_mut().flush_to_output(surface.render_output());
                 self.graphics_backend.submit_commands(commands);
+                drop(flush_timer);
 
                 // Delete any images and layer images (and their FBOs) before making the context not current anymore, to
                 // avoid GPU memory leaks.
@@ -333,7 +332,9 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
             self.with_graphics_api(|api| callback.notify(RenderingState::AfterRendering, &api))?;
         }
 
+        let present_timer = draw_profile::scope(draw_profile::Kind::Present);
         self.graphics_backend.present_surface(surface)?;
+        drop(present_timer);
         Ok(DrawOutcome::Success)
     }
 

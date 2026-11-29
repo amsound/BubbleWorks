@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bubble_control::*;
-use bubble_engine::{Engine, EngineConfig, Mixer};
+use bubble_engine::{EndReason, Engine, EngineConfig, Mixer};
 use bubble_project::{
     Action, BindingSource, MidiChannel, MidiMessage, OutroStart, Retrigger, Section, Sections,
     StopScope, Trim,
@@ -143,7 +143,7 @@ fn gain_edit_applies_live_and_persists() {
 }
 
 #[test]
-fn key_learn_trigger_ignores_repeat_and_escape_stops_all() {
+fn key_learn_trigger_ignores_repeat_and_escape_is_an_ordinary_key() {
     if missing_test_files() {
         return;
     }
@@ -167,14 +167,37 @@ fn key_learn_trigger_ignores_repeat_and_escape_stops_all() {
             .count()
     };
     assert_eq!(started(&c), 1);
+    // The log names the key pressed, as it was then; a click names none.
+    let last_start = |c: &Controller| {
+        c.log()
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, LogKind::Started(_)))
+            .and_then(|e| e.input.clone())
+    };
+    assert_eq!(last_start(&c).as_deref(), Some("F1"));
     // Auto-repeat does not retrigger.
     c.handle_input(&key("F1", true, true));
     assert_eq!(started(&c), 1);
 
-    // Default project binding: Escape = stop all.
+    // A new project binds nothing to Escape: it does not stop anything by itself.
+    assert!(!c.handle_input(&key("Escape", true, false)));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, cart), CartState::Playing);
+    // Escape is learned like any other key (it does not cancel learning)...
+    c.start_learn(cart, Action::Stop);
+    assert!(c.handle_input(&key("Escape", true, false)));
+    assert!(c.learning().is_none());
+    assert_eq!(c.bindings_for(cart).len(), 2);
+    // ...and then triggers its cart.
     assert!(c.handle_input(&key("Escape", true, false)));
     run(&mut c, &mut m, 9600);
     assert_eq!(state(&c, cart), CartState::Ready);
+}
+
+#[test]
+fn a_new_project_has_no_bindings() {
+    assert!(Controller::new_project("x").bindings.is_empty());
 }
 
 #[test]
@@ -726,6 +749,56 @@ fn x0_halt_ends_the_cart_and_the_next_play_starts_from_in() {
 }
 
 #[test]
+fn a_play_on_an_output_that_does_not_come_back_is_ended_in_the_log() {
+    if missing_test_files() {
+        return;
+    }
+    let (ha, mut ma) = Engine::new(EngineConfig::new(SR, 2));
+    let (hb, mut mb) = Engine::new(EngineConfig::new(SR, 2));
+    let route = |engine| Route {
+        engine,
+        offset: 0,
+        channels: 2,
+    };
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    c.attach_outputs(vec![ha, hb], vec![route(0), route(1)]);
+    let a = c
+        .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
+        .unwrap();
+    let b = c
+        .assign_file(0, 0, 1, &test_file("1kHz_16_48_AB_M18.wav"))
+        .unwrap();
+    c.edit_cart(a, |x| x.looping = true);
+    c.edit_cart(b, |x| {
+        x.looping = true;
+        x.output = "B".into();
+    });
+    wait_ready(&mut c);
+    c.trigger(a, TriggerSource::Mouse, None);
+    c.trigger(b, TriggerSource::Mouse, None);
+    let mut out = vec![0.0; 960 * 2];
+    ma.process(&mut out);
+    mb.process(&mut out);
+    c.tick();
+    let lost = |c: &Controller, cart| {
+        c.log()
+            .iter()
+            .filter(|e| e.cart == Some(cart) && e.kind == LogKind::OutputLost)
+            .count()
+    };
+    // Device A unplugged: the outputs reopen with B alone (kept, so its id stays).
+    let mut engines = c.detach_engines();
+    let kept_b = engines.remove(1);
+    c.attach_outputs(vec![kept_b], vec![route(0), route(0)]);
+    assert_eq!(lost(&c, a), 1, "the play on the lost device is ended");
+    assert_eq!(lost(&c, b), 0, "the play on the kept device goes on");
+    // No outputs at all: B's play ends too, and A's is not ended twice.
+    let _ = c.detach_engines();
+    c.attach_outputs(Vec::new(), Vec::new());
+    assert_eq!((lost(&c, a), lost(&c, b)), (1, 1));
+}
+
+#[test]
 fn outputs_route_carts_to_devices_and_groups_span_devices() {
     if missing_test_files() {
         return;
@@ -837,6 +910,17 @@ fn stop_group_control_button_stops_its_group_only() {
     run(&mut c, &mut m, 48_000);
     assert_ne!(state(&c, a), CartState::Playing, "group 1 stopped");
     assert_eq!(state(&c, b), CartState::Playing, "group 2 untouched");
+    // The press plays nothing, so it is not in the playout log; the cart it stopped is.
+    assert!(
+        !c.log().iter().any(|e| e.cart == Some(stop)),
+        "a control button press is logged as if it played"
+    );
+    assert!(
+        c.log()
+            .iter()
+            .any(|e| e.cart == Some(a) && e.kind == LogKind::Ended(EndReason::Stopped)),
+        "the stopped cart's end is not logged"
+    );
 }
 
 #[test]
@@ -1525,4 +1609,736 @@ fn the_right_button_stops_only_in_left_plays_right_stops() {
     c.pointer_down(cart, MouseButton::Secondary);
     run(&mut c, &mut m, 480);
     assert_eq!(state(&c, cart), CartState::Stopping);
+}
+
+// ---- the engine's command ring running full ----
+
+/// A generated 16-bit mono tone of `seconds`, written with hound: no fixture file, so
+/// this runs from a cross-built test executable on any machine.
+fn tone_wav(path: &Path, seconds: f32) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SR,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for n in 0..(SR as f32 * seconds) as usize {
+        let s = ((n as f32 * 440.0 / SR as f32 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+/// How many "engine busy" rejections the playout log holds.
+fn busy_count(c: &Controller) -> usize {
+    c.log()
+        .iter()
+        .filter(|e| e.kind == LogKind::Rejected("engine busy".into()))
+        .count()
+}
+
+/// A controller whose command ring holds only `capacity` commands, with a mixer the test
+/// runs by hand: while the mixer is not run, nothing leaves the ring, so it can be filled.
+fn setup_small_ring(capacity: usize) -> (Controller, Mixer) {
+    let mut config = EngineConfig::new(SR, 2);
+    config.command_capacity = capacity;
+    let (h, m) = Engine::new(config);
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    c.attach_engine(h);
+    (c, m)
+}
+
+#[test]
+fn a_full_command_ring_rejects_loudly_keeps_state_and_lets_a_later_stop_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pa, pb) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+    tone_wav(&pa, 2.0);
+    tone_wav(&pb, 2.0);
+    let (mut c, mut m) = setup_small_ring(8);
+    let a = c.assign_file(0, 0, 0, &pa).unwrap();
+    let b = c.assign_file(0, 0, 1, &pb).unwrap();
+    wait_ready(&mut c);
+    // Whatever attaching sent has gone to the mixer: the ring starts empty.
+    run(&mut c, &mut m, 64);
+
+    // A is playing.
+    assert!(c.trigger(a, TriggerSource::Ui, None));
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert_eq!(busy_count(&c), 0);
+
+    // Fill the ring with stops of an empty page (they change nothing), without running
+    // the mixer, until a command is turned away. The ring holds 8 and every send is
+    // counted, so it must fill within a few more than that.
+    let mut sends = 0;
+    while busy_count(&c) == 0 {
+        c.stop_page(5);
+        sends += 1;
+        assert!(sends <= 64, "the ring never filled");
+    }
+    assert!(sends > 1 && sends <= 9, "{sends} sends before the ring was full");
+    let busy = busy_count(&c);
+
+    // A trigger now is refused and said so; B is left exactly as it was.
+    assert!(!c.trigger(b, TriggerSource::Key, None), "a Play was sent into a full ring");
+    assert!(busy_count(&c) > busy, "the refusal was not logged");
+    assert_eq!(state(&c, b), CartState::Ready);
+    assert!(
+        !c.log()
+            .iter()
+            .any(|e| e.cart == Some(b) && matches!(e.kind, LogKind::Started(_))),
+        "B is logged as started, but its Play never reached the engine"
+    );
+
+    // A Stop for A is refused too, and said so: the person is told, not left guessing.
+    let busy = busy_count(&c);
+    c.stop_cart(a, true);
+    assert!(busy_count(&c) > busy, "a dropped Stop was not logged");
+
+    // The audio thread catches up: what was in the ring is run. A is untouched (the
+    // refused Stop never arrived, so it is neither stopping nor ended) and B never started.
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert_eq!(state(&c, b), CartState::Ready);
+
+    // With room again, the same Stop gets through and A ends; and B can start.
+    c.stop_cart(a, true);
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Stopping);
+    run(&mut c, &mut m, 9600);
+    assert_eq!(state(&c, a), CartState::Ready);
+    assert!(c.trigger(b, TriggerSource::Key, None));
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, b), CartState::Playing);
+}
+
+#[test]
+fn a_burst_bigger_than_the_ring_is_accounted_for_trigger_by_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("t.wav");
+    tone_wav(&wav, 1.0);
+    let (mut c, mut m) = setup_small_ring(8);
+    // 24 carts (the whole page), all ready.
+    let carts: Vec<Uuid> = (0..24)
+        .map(|i| c.assign_file(0, i / 6, i % 6, &wav).unwrap())
+        .collect();
+    wait_ready(&mut c);
+    run(&mut c, &mut m, 64);
+
+    // The mixer does not run during the burst, so only what fits in the ring is taken.
+    let taken: Vec<bool> = carts
+        .iter()
+        .map(|id| c.trigger(*id, TriggerSource::Midi, None))
+        .collect();
+    let accepted = taken.iter().filter(|t| **t).count();
+    assert!(accepted >= 1 && accepted <= 8, "{accepted} accepted by a ring of 8");
+    // The ring takes the first ones and refuses the rest (no gaps that look like luck).
+    assert!(taken[..accepted].iter().all(|t| *t) && taken[accepted..].iter().all(|t| !*t));
+    // Every refusal is in the log, and every start that is logged was accepted.
+    assert_eq!(busy_count(&c), carts.len() - accepted);
+    let started: Vec<Uuid> = c
+        .log()
+        .iter()
+        .filter(|e| matches!(e.kind, LogKind::Started(_)))
+        .filter_map(|e| e.cart)
+        .collect();
+    assert_eq!(started, carts[..accepted], "the log started carts in the order triggered");
+
+    // After the audio thread catches up, exactly the accepted ones play.
+    run(&mut c, &mut m, 480);
+    for (i, id) in carts.iter().enumerate() {
+        let want = if i < accepted { CartState::Playing } else { CartState::Ready };
+        assert_eq!(state(&c, *id), want, "cart {i}");
+    }
+}
+
+// ---- undo and redo (audit T-006) --------------------------------------------------
+
+/// A small deterministic random source (xorshift), so a failing sequence is replayed
+/// from its seed. (The workspace's `proptest` is not a dev-dependency of this crate.)
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// A random cell on a random existing page.
+fn random_cell(c: &Controller, rng: &mut Rng) -> (usize, u16, u16) {
+    let pages = &c.project().pages;
+    let p = rng.below(pages.len());
+    (p, rng.below(pages[p].rows as usize) as u16, rng.below(pages[p].cols as usize) as u16)
+}
+
+/// One random edit, described for the failure message. Anything the controller offers
+/// that changes the session: assign, clear, label, colour, gain, mute, pan, loop, trim,
+/// move (swap), duplicate, add and rename a page.
+fn random_edit(c: &mut Controller, rng: &mut Rng, files: &[PathBuf]) -> String {
+    let carts: Vec<Uuid> = c.project().carts().map(|(_, cell)| cell.cart.id).collect();
+    // Nothing to edit yet: assign.
+    let op = if carts.is_empty() { 0 } else { rng.below(13) };
+    let pick = |rng: &mut Rng| carts[rng.below(carts.len())];
+    match op {
+        0 => {
+            let (p, r, col) = random_cell(c, rng);
+            let f = &files[rng.below(files.len())];
+            let res = c.assign_file(p, r, col, f).map(|_| ());
+            format!("assign {p},{r},{col} {f:?} -> {res:?}")
+        }
+        1 => {
+            let (p, r, col) = random_cell(c, rng);
+            c.clear_cell(p, r, col);
+            format!("clear {p},{r},{col}")
+        }
+        2 => {
+            let (id, l) = (pick(rng), format!("label {}", rng.below(5)));
+            c.edit_cart(id, |x| x.label = l.clone());
+            format!("{id} {l}")
+        }
+        3 => {
+            let id = pick(rng);
+            let col = (rng.below(2) == 0).then(|| format!("#{:06x}", rng.below(0x100_0000)));
+            c.edit_cart(id, |x| x.color = col.clone());
+            format!("{id} colour {col:?}")
+        }
+        4 => {
+            let (id, g) = (pick(rng), rng.below(27) as f32 - 20.0);
+            c.edit_cart(id, |x| x.gain_db = g);
+            format!("{id} gain {g}")
+        }
+        5 => {
+            let id = pick(rng);
+            c.edit_cart(id, |x| x.looping = !x.looping);
+            format!("{id} loop toggle")
+        }
+        6 => {
+            let id = pick(rng);
+            let (a, b) = (rng.below(2000) as u64, 2000 + rng.below(2000) as u64);
+            let trim = (rng.below(4) != 0).then_some(Trim { in_frames: a, out_frames: b });
+            c.edit_cart(id, |x| x.trim = trim);
+            format!("{id} trim {trim:?}")
+        }
+        7 => {
+            let (from, to) = (random_cell(c, rng), random_cell(c, rng));
+            c.move_cell(from, to);
+            format!("move {from:?} -> {to:?}")
+        }
+        8 => {
+            let id = pick(rng);
+            let (p, r, col) = random_cell(c, rng);
+            let clip = c.copy_cart(id).unwrap();
+            c.paste_cart(p, r, col, &clip);
+            format!("duplicate {id} to {p},{r},{col}")
+        }
+        9 => {
+            let id = pick(rng);
+            c.edit_cart(id, |x| {
+                x.muted = !x.muted;
+                x.pan = 0.5;
+            });
+            format!("{id} mute toggle and pan")
+        }
+        10 => {
+            c.add_page("Extra", 3, 4);
+            "add page".into()
+        }
+        11 => {
+            let p = rng.below(c.project().pages.len());
+            let n = format!("Page {}", rng.below(4));
+            c.rename_page(p, &n);
+            format!("rename page {p} {n}")
+        }
+        _ => {
+            let n = format!("Show {}", rng.below(3));
+            c.rename_project(&n);
+            format!("rename project {n}")
+        }
+    }
+}
+
+#[test]
+fn random_edits_undo_to_the_original_and_redo_to_the_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<PathBuf> = (0..3)
+        .map(|i| {
+            let p = dir.path().join(format!("t{i}.wav"));
+            tone_wav(&p, 0.1 + i as f32 * 0.05);
+            p
+        })
+        .collect();
+    // Each case is a few dozen edits; the history keeps 100 steps.
+    for seed in 0..64u64 {
+        let mut rng = Rng::new(seed);
+        let (mut c, _m) = setup();
+        let original = c.project().clone();
+        let mut log = Vec::new();
+        for _ in 0..(5 + rng.below(30)) {
+            log.push(random_edit(&mut c, &mut rng, &files));
+        }
+        let ctx = || format!("seed {seed}; edits:\n  {}", log.join("\n  "));
+        wait_ready(&mut c);
+        let last = c.project().clone();
+
+        // Undo all the way, remembering each step on the way down.
+        let mut down = vec![last.clone()];
+        while c.undo() {
+            down.push(c.project().clone());
+        }
+        assert!(!c.can_undo(), "{}", ctx());
+        assert_eq!(*c.project(), original, "undo all != original\n{}", ctx());
+
+        // Redo all the way: every step is the one undo passed, in reverse.
+        let mut steps = 0;
+        while c.redo() {
+            steps += 1;
+            let want = &down[down.len() - 1 - steps];
+            assert_eq!(c.project(), want, "redo step {steps} differs\n{}", ctx());
+        }
+        assert_eq!(steps, down.len() - 1, "{}", ctx());
+        assert!(!c.can_redo(), "{}", ctx());
+        assert_eq!(*c.project(), last, "redo all != final\n{}", ctx());
+        // Everything is still where it can be played from.
+        wait_ready(&mut c);
+        assert!(c.missing_assets().is_empty(), "{}", ctx());
+    }
+}
+
+#[test]
+fn undo_while_carts_play_resends_gain_and_loop_only_to_the_playing_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("long.wav");
+    tone_wav(&wav, 3.0);
+    // A ring of 16 commands. Two per cart for the whole page of 24 would be 48 and
+    // `Controller::undo` would be refused ("engine busy"); for one playing cart it is 2
+    // (plus the master level and limiter).
+    let (mut c, mut m) = setup_small_ring(16);
+    let carts: Vec<Uuid> = (0..24)
+        .map(|i| c.assign_file(0, i / 6, i % 6, &wav).unwrap())
+        .collect();
+    wait_ready(&mut c);
+    run(&mut c, &mut m, 64);
+    let a = carts[0];
+    let peak = |c: &mut Controller, m: &mut Mixer| {
+        run(c, m, 4800); // the ramp to a new gain settles
+        run(c, m, 480).iter().fold(0.0f32, |p, s| p.max(s.abs()))
+    };
+
+    assert!(c.trigger(a, TriggerSource::Ui, None));
+    let normal = peak(&mut c, &mut m);
+    assert!(normal > 0.05, "the tone is audible: {normal}");
+    // One edit (one undo step): quieter by 12 dB, and looping. Both reach the voice now.
+    c.edit_cart(a, |x| {
+        x.gain_db = -12.0;
+        x.looping = true;
+    });
+    let quiet = peak(&mut c, &mut m);
+    assert!((normal / quiet - 3.98).abs() < 0.4, "-12 dB: {normal} -> {quiet}");
+    // Past the end of the 3 s file, twice over: it loops, so it still plays.
+    run(&mut c, &mut m, 6 * SR as usize);
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert!(c.runtime()[&a].looping);
+    assert_eq!(busy_count(&c), 0);
+
+    // Undo: the playing cart gets its old gain and loop back; no other cart is sent
+    // anything (that would fill the ring and be logged), and none starts.
+    assert!(c.undo());
+    assert_eq!(c.project().cart(a).unwrap().gain_db, 0.0);
+    assert_eq!(busy_count(&c), 0, "undo sent commands for carts that are not playing");
+    let again = peak(&mut c, &mut m);
+    assert!((again / quiet - 3.98).abs() < 0.4, "gain back to 0 dB: {quiet} -> {again}");
+    assert!(!c.runtime()[&a].looping, "loop off again");
+    for id in &carts[1..] {
+        assert_eq!(state(&c, *id), CartState::Ready);
+    }
+    // Looping is off, so the voice runs to the end of the file and stops.
+    run(&mut c, &mut m, 4 * SR as usize);
+    assert_eq!(state(&c, a), CartState::Ready);
+
+    // Redo with nothing playing: the project changes, and still no command is refused.
+    assert!(c.redo());
+    assert_eq!(c.project().cart(a).unwrap().gain_db, -12.0);
+    assert_eq!(busy_count(&c), 0);
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Ready);
+    // The cart picks up what redo restored the next time it starts.
+    assert!(c.trigger(a, TriggerSource::Ui, None));
+    let started = peak(&mut c, &mut m);
+    assert!((started / normal - 0.251).abs() < 0.03, "{started} vs {normal}");
+}
+
+#[test]
+fn a_stop_a_full_ring_turned_away_is_kept_and_sent_when_there_is_room_but_a_trigger_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pa, pb, pc) = (
+        dir.path().join("a.wav"),
+        dir.path().join("b.wav"),
+        dir.path().join("c.wav"),
+    );
+    for p in [&pa, &pb, &pc] {
+        tone_wav(p, 4.0);
+    }
+    let (mut c, mut m) = setup_small_ring(8);
+    let a = c.assign_file(0, 0, 0, &pa).unwrap();
+    let b = c.assign_file(0, 0, 1, &pb).unwrap();
+    let late = c.assign_file(0, 0, 2, &pc).unwrap();
+    wait_ready(&mut c);
+    run(&mut c, &mut m, 64);
+
+    // A and B are playing.
+    assert!(c.trigger(a, TriggerSource::Ui, None));
+    assert!(c.trigger(b, TriggerSource::Ui, None));
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert_eq!(state(&c, b), CartState::Playing);
+
+    // Fill the ring without running the mixer, until a command is turned away.
+    let mut sends = 0;
+    while busy_count(&c) == 0 {
+        c.stop_page(5);
+        sends += 1;
+        assert!(sends <= 64, "the ring never filled");
+    }
+    // Keep it full: a few more turned-away page stops (the same one, kept once).
+    for _ in 0..3 {
+        c.stop_page(5);
+    }
+
+    // A trigger is refused and must never start late. Stop A, then Stop All, are turned
+    // away too, but kept: the later Stop All takes the place of the cart stop.
+    assert!(!c.trigger(late, TriggerSource::Key, None));
+    let busy = busy_count(&c);
+    c.stop_cart(a, true);
+    c.stop_all(true);
+    assert!(busy_count(&c) > busy, "a deferred stop was not logged");
+    let infos = |c: &Controller| {
+        c.log()
+            .iter()
+            .filter(|e| matches!(&e.kind, LogKind::Info(t) if t.contains("engine busy")))
+            .count()
+    };
+    // The page stop, the cart stop and the Stop All were each said once; the repeats
+    // of the page stop were not.
+    assert_eq!(infos(&c), 3, "{:?}", c.log());
+
+    // While the ring stays full nothing gets through: tick does not block or spin.
+    c.tick();
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert_eq!(state(&c, b), CartState::Playing);
+
+    // The audio thread catches up. The tick sends what was kept (the mixer has not run
+    // it yet), and the next block carries it out: both carts stop, the refused trigger
+    // never starts.
+    run(&mut c, &mut m, 480);
+    run(&mut c, &mut m, 480);
+    assert_eq!(infos(&c), 4, "the delivery was not logged once");
+    assert_eq!(state(&c, a), CartState::Stopping);
+    assert_eq!(state(&c, b), CartState::Stopping);
+    run(&mut c, &mut m, 19200);
+    assert_eq!(state(&c, a), CartState::Ready);
+    assert_eq!(state(&c, b), CartState::Ready);
+    assert_eq!(state(&c, late), CartState::Ready);
+    assert!(
+        !c.log()
+            .iter()
+            .any(|e| e.cart == Some(late) && matches!(e.kind, LogKind::Started(_))),
+        "the refused trigger was replayed"
+    );
+}
+
+// ---- relinking and moving files, worked out off the lock (T-007) ----
+
+/// A short mono 16-bit WAV of its own: `seed` changes the tone, so no two differ.
+fn relink_wav(path: &Path, seed: u32) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SR,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for n in 0..2400u32 {
+        let f = 220.0 + 110.0 * seed as f32;
+        let s = ((n as f32 * f / SR as f32 * std::f32::consts::TAU).sin() * 9_000.0) as i16;
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+/// A saved session in `<root>/Show` with three carts on files in `<root>/Audio`, then the
+/// audio folder moved to `<root>/Moved/Sounds` and the session reopened (so the assets
+/// are missing). Returns the controller, the asset ids in order and the session file.
+fn session_with_moved_audio(root: &Path) -> (Controller, Vec<Uuid>, PathBuf) {
+    let audio = root.join("Audio");
+    for (i, n) in ["a.wav", "b.wav", "c.wav"].iter().enumerate() {
+        relink_wav(&audio.join(n), i as u32);
+    }
+    let path = root.join("Show").join("Show.bubble");
+    let (mut c, _m) = setup();
+    c.save_as(&path).unwrap();
+    for (i, n) in ["a.wav", "b.wav", "c.wav"].iter().enumerate() {
+        c.assign_file(0, 0, i as u16, &audio.join(n)).unwrap();
+    }
+    c.save().unwrap();
+    let ids: Vec<Uuid> = c.project().assets.iter().map(|a| a.id).collect();
+    std::fs::create_dir_all(root.join("Moved")).unwrap();
+    std::fs::rename(&audio, root.join("Moved/Sounds")).unwrap();
+    let mut p = c.project().clone();
+    p.assets.iter_mut().for_each(|a| a.absolute_hint = None);
+    c.replace_project(p, Some(path.clone()));
+    wait_ready(&mut c);
+    assert_eq!(c.missing_assets().len(), 3);
+    (c, ids, path)
+}
+
+#[test]
+fn a_relink_is_worked_out_off_the_session_and_applied_in_one_quick_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, ids, _) = session_with_moved_audio(dir.path());
+    let before = c.project().clone();
+    let chosen = dir.path().join("Moved/Sounds/a.wav");
+
+    // Worked out from a shared copy, with no lock on the controller: the session itself
+    // is not touched until the result is applied.
+    let prepared =
+        Controller::prepare_relink(&c.project_shared(), c.project_dir().as_deref(), ids[0], &chosen)
+            .unwrap();
+    assert_eq!(*c.project(), before, "preparing changed the session");
+    assert!(!c.is_dirty());
+
+    let n = c.relink_prepared(prepared).unwrap();
+    assert_eq!(n, 3, "the rest of the moved folder is relinked with it");
+    assert!(c.is_dirty());
+    assert_eq!(c.project().assets[0].path, "../Moved/Sounds/a.wav");
+    assert_eq!(c.project().assets[2].path, "../Moved/Sounds/c.wav");
+    // Only the file chosen was fingerprinted again; the others kept theirs.
+    for i in 0..3 {
+        assert_eq!(c.project().assets[i].fingerprint, before.assets[i].fingerprint);
+    }
+    wait_ready(&mut c);
+    assert!(c.missing_assets().is_empty());
+    assert_eq!(c.asset_files().len(), 3);
+}
+
+#[test]
+fn a_relink_to_a_file_that_is_not_there_is_refused_and_leaves_the_session_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, ids, _) = session_with_moved_audio(dir.path());
+    let before = c.project().clone();
+    let nowhere = dir.path().join("Moved/Sounds/not-there.wav");
+    assert!(
+        Controller::prepare_relink(&c.project_shared(), c.project_dir().as_deref(), ids[0], &nowhere)
+            .is_err()
+    );
+    assert!(c.relink(ids[0], &nowhere).is_err());
+    assert_eq!(*c.project(), before);
+    assert_eq!(c.missing_assets().len(), 3);
+}
+
+#[test]
+fn a_relink_leaves_a_same_named_file_of_other_content_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, ids, _) = session_with_moved_audio(dir.path());
+    // b.wav in the moved folder is a different recording from the one the session has.
+    relink_wav(&dir.path().join("Moved/Sounds/b.wav"), 7);
+    let n = c
+        .relink(ids[0], &dir.path().join("Moved/Sounds/a.wav"))
+        .unwrap();
+    assert_eq!(n, 2, "a and c only");
+    wait_ready(&mut c);
+    assert_eq!(c.missing_assets(), vec![ids[1]], "b was taken though it differs");
+}
+
+#[test]
+fn a_relink_worked_out_for_another_session_folder_is_worked_out_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, ids, _) = session_with_moved_audio(dir.path());
+    let chosen = dir.path().join("Moved/Sounds/a.wav");
+    let prepared =
+        Controller::prepare_relink(&c.project_shared(), c.project_dir().as_deref(), ids[0], &chosen)
+            .unwrap();
+    // Meanwhile the session is saved somewhere deeper: its relative paths change.
+    let deeper = dir.path().join("Deeper/Still/Show.bubble");
+    std::fs::create_dir_all(deeper.parent().unwrap()).unwrap();
+    let p = c.project().clone();
+    c.replace_project(p, Some(deeper.clone()));
+    assert_eq!(c.relink_prepared(prepared).unwrap(), 3);
+    assert_eq!(c.project().assets[0].path, "../../Moved/Sounds/a.wav");
+    assert_eq!(c.asset_files().len(), 3, "paths made for the old folder were kept");
+}
+
+#[test]
+fn files_assets_are_to_move_to_are_looked_at_off_the_session_and_then_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("Show/Show.bubble");
+    let external = root.join("Elsewhere");
+    for (i, n) in ["a.wav", "b.wav", "c.wav"].iter().enumerate() {
+        relink_wav(&external.join(n), i as u32);
+    }
+    let (mut c, _m) = setup();
+    c.save_as(&path).unwrap();
+    for (i, n) in ["a.wav", "b.wav", "c.wav"].iter().enumerate() {
+        c.assign_file(0, 0, i as u16, &external.join(n)).unwrap();
+    }
+    c.save().unwrap();
+    wait_ready(&mut c);
+    let ids: Vec<Uuid> = c.project().assets.iter().map(|a| a.id).collect();
+    assert_eq!(c.external_assets().len(), 3);
+    let before = c.project().clone();
+
+    // Copies of a and b are made inside the session; c's copy is never made.
+    let audio = root.join("Show/Audio");
+    std::fs::create_dir_all(&audio).unwrap();
+    std::fs::copy(external.join("a.wav"), audio.join("a.wav")).unwrap();
+    std::fs::copy(external.join("b.wav"), audio.join("b.wav")).unwrap();
+    let moves = vec![
+        (ids[0], audio.join("a.wav")),
+        (ids[1], audio.join("b.wav")),
+        (ids[2], audio.join("c.wav")),
+    ];
+    let prepared = Controller::prepare_moves(c.project_dir().as_deref(), &moves);
+    assert_eq!(*c.project(), before, "preparing changed the session");
+    assert!(!c.is_dirty());
+
+    c.retarget_prepared(prepared);
+    assert!(c.is_dirty());
+    assert_eq!(c.project().assets[0].path, "Audio/a.wav");
+    assert_eq!(c.project().assets[1].path, "Audio/b.wav");
+    // The copy that does not exist is not followed: that asset stays where it was.
+    assert_eq!(c.project().assets[2], before.assets[2]);
+    // Same audio, so the fingerprints are those the assets already had.
+    assert_eq!(c.project().assets[0].fingerprint, before.assets[0].fingerprint);
+    assert_eq!(c.external_assets().len(), 1);
+
+    // Moving to where they already are changes nothing and is not an edit.
+    c.save().unwrap();
+    let again = Controller::prepare_moves(c.project_dir().as_deref(), &moves[..2]);
+    c.retarget_prepared(again);
+    assert!(!c.is_dirty());
+}
+
+#[test]
+fn moves_looked_at_for_another_session_folder_are_looked_at_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let external = root.join("Elsewhere");
+    relink_wav(&external.join("a.wav"), 1);
+    let path = root.join("Show/Show.bubble");
+    let (mut c, _m) = setup();
+    c.save_as(&path).unwrap();
+    let cart = c.assign_file(0, 0, 0, &external.join("a.wav")).unwrap();
+    let id = c.project().cart(cart).unwrap().asset.unwrap();
+    let copy = root.join("Show/Audio/a.wav");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(external.join("a.wav"), &copy).unwrap();
+
+    let prepared = Controller::prepare_moves(c.project_dir().as_deref(), &[(id, copy.clone())]);
+    // The session is saved elsewhere before the result is applied.
+    let other = root.join("Other/Deep/Show.bubble");
+    let p = c.project().clone();
+    c.replace_project(p, Some(other));
+    c.retarget_prepared(prepared);
+    assert_eq!(c.project().assets[0].path, "../../Show/Audio/a.wav");
+    assert!(c.asset_files().iter().any(|(a, f)| *a == id && f.ends_with("a.wav")));
+}
+
+/// A cart with a hot key, from a control button (no audio file needed).
+fn keyed_cart(c: &mut Controller, col: u16, key: &str) -> (Uuid, BindingSource) {
+    let id = c
+        .create_control(0, 0, col, bubble_project::Control::StopAll, None)
+        .unwrap();
+    let src = BindingSource::Key {
+        key: key.into(),
+        modifiers: vec![],
+    };
+    c.set_binding(id, src.clone(), Action::Toggle);
+    (id, src)
+}
+
+fn fires(c: &Controller, src: &BindingSource) -> Vec<Uuid> {
+    c.project()
+        .bindings
+        .iter()
+        .filter(|b| b.source == *src)
+        .flat_map(|b| b.targets.clone())
+        .collect()
+}
+
+#[test]
+fn cut_and_paste_keeps_the_hot_key_but_copy_and_paste_does_not_take_it() {
+    let mut c = Controller::new(Controller::new_project("x"), None);
+    let (a, src) = keyed_cart(&mut c, 0, "F5");
+    // Cut, then paste elsewhere: the pasted cart has the key.
+    let clip = c.cut_cart(a).unwrap();
+    c.clear_cell(0, 0, 0);
+    assert!(fires(&c, &src).is_empty(), "the cut cart's key goes with it");
+    let pasted = c.paste_cart(0, 1, 1, &clip).unwrap();
+    assert_eq!(fires(&c, &src), vec![pasted]);
+    // A copy pasted: the key stays with the original only.
+    let copy = c.copy_cart(pasted).unwrap();
+    let second = c.paste_cart(0, 1, 2, &copy).unwrap();
+    assert_eq!(fires(&c, &src), vec![pasted]);
+    assert_ne!(second, pasted);
+    // Undo the pastes (one step or two, as the clock merges them) and the cut: A is
+    // back with its key.
+    while c.project().cart(pasted).is_some() {
+        assert!(c.undo());
+    }
+    assert!(fires(&c, &src).is_empty(), "the pastes are undone");
+    assert!(c.undo());
+    assert_eq!(fires(&c, &src), vec![a], "the cut is undone, key and all");
+    // Pasting the cut cart now is a copy: A keeps F5, the paste has none.
+    let again = c.paste_cart(0, 2, 2, &clip).unwrap();
+    assert_eq!(fires(&c, &src), vec![a]);
+    assert_ne!(again, a);
+}
+
+#[test]
+fn pasting_over_a_cart_removes_its_hot_key() {
+    let mut c = Controller::new(Controller::new_project("x"), None);
+    let (a, _) = keyed_cart(&mut c, 0, "F7");
+    let (_, src_b) = keyed_cart(&mut c, 1, "F8");
+    let copy = c.copy_cart(a).unwrap();
+    c.paste_cart(0, 0, 1, &copy).unwrap();
+    assert!(fires(&c, &src_b).is_empty(), "F8 no longer points at a cart that is gone");
+}
+
+#[test]
+fn a_cut_cart_does_not_take_back_a_key_given_to_another_cart_meanwhile() {
+    let mut c = Controller::new(Controller::new_project("x"), None);
+    let (a, src) = keyed_cart(&mut c, 0, "F6");
+    let clip = c.cut_cart(a).unwrap();
+    c.clear_cell(0, 0, 0);
+    let (b, _) = keyed_cart(&mut c, 3, "F6");
+    c.paste_cart(0, 1, 1, &clip).unwrap();
+    assert_eq!(fires(&c, &src), vec![b], "F6 stays with the cart it was given to");
+}
+
+#[test]
+fn rearming_twice_in_a_row_still_prepares_every_file() {
+    if missing_test_files() {
+        return;
+    }
+    let (mut c, _m) = setup();
+    let a = c.assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav")).unwrap();
+    let b = c.assign_file(0, 0, 1, &test_file("ding_16_48_AB.wav")).unwrap();
+    // The first arming's jobs are left behind by the second; the loaders skip them.
+    c.refresh_assets();
+    c.refresh_assets();
+    wait_ready(&mut c);
+    for id in [a, b] {
+        assert_eq!(state(&c, id), CartState::Ready, "every file ends ready");
+    }
 }

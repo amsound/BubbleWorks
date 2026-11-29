@@ -18,7 +18,7 @@ pub const BUSY: &str = "session busy";
 const PENDING: &str = "pending";
 
 fn crash_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("app", "Bubble", "Bubble").map(|d| d.data_dir().join("Crashes"))
+    crate::dirs::data_dir().map(|d| d.join("Crashes"))
 }
 
 /// Installs the panic hook. Runs on whichever thread panics, including the audio
@@ -26,38 +26,93 @@ fn crash_dir() -> Option<PathBuf> {
 pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let saved = autosave_now(&ctrl, session_id);
-        let report = format!(
-            "Bubble {} crashed at {}\n\
-             OS: {} {}\n\
-             Thread: {}\n\
-             {info}\n\
-             Unsaved work: {}\n\n\
-             Backtrace:\n{}\n",
-            env!("CARGO_PKG_VERSION"),
-            jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %Z"),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            std::thread::current().name().unwrap_or("unnamed"),
-            saved,
-            std::backtrace::Backtrace::force_capture(),
-        );
-        // On another thread Bubble carries on, that thread's work contained or reopened,
-        // so the next launch has no crash to mention: the report is only kept on file.
-        if std::thread::current().name() == Some("main") {
-            write_report(&report_file(), &report);
-        } else if let Some(file) = report_file() {
-            let _ = std::fs::write(file, &report);
+        let on_main = std::thread::current().name() == Some("main");
+        // Another thread's panic is contained and Bubble carries on, so it must not
+        // slow that thread down: it may still hold the session lock (the hook runs
+        // before unwinding), and turning a backtrace into text can take seconds on
+        // Windows. Only the cheap capture happens here; a short-lived thread does the
+        // formatting and writing. If it cannot start, no report is written. The session
+        // is not saved either (the regular autosave covers it).
+        if !on_main {
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let what = info.to_string();
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+            let _ = std::thread::Builder::new()
+                .name("bubble-crash-report".into())
+                .spawn(move || {
+                    let report = format!(
+                        "BubbleWorks {} ({}) crashed at {}\n\
+                         OS: {} {}\n\
+                         Thread: {thread}\n\
+                         {what}\n\
+                         Unsaved work: not needed (a background thread; BubbleWorks carries on)\n\n\
+                         Backtrace:\n{backtrace}\n",
+                        env!("CARGO_PKG_VERSION"),
+                        crate::log::build(),
+                        jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %Z"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                    );
+                    if let Some(file) = report_file() {
+                        let _ = std::fs::write(file, &report);
+                    }
+                });
+            previous(info);
+            return;
+        }
+        // The unsaved work and the report go to disk on a helper thread, waited for at
+        // most a few seconds: a hung network folder or disk must not keep a crashed
+        // Bubble on screen. The hook thread only captures the text.
+        let (what, backtrace) = (info.to_string(), std::backtrace::Backtrace::force_capture());
+        let ctrl = ctrl.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("bubble-crash-save".into())
+            .spawn(move || {
+                let report = |saved: &str| {
+                    format!(
+                        "BubbleWorks {} ({}) crashed at {}\n\
+                         OS: {} {}\n\
+                         Thread: main\n\
+                         {what}\n\
+                         Unsaved work: {saved}\n\n\
+                         Backtrace:\n{backtrace}\n",
+                        env!("CARGO_PKG_VERSION"),
+                        crate::log::build(),
+                        jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %Z"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                    )
+                };
+                // On the interface thread the report is also marked for the next launch
+                // to mention. Written first without the unsaved work, in case saving hangs.
+                let file = report_file();
+                write_report(&file, &report("not reached"));
+                let saved = autosave_now(&ctrl, session_id);
+                write_report(&file, &report(&saved));
+                let _ = done.send(());
+            });
+        if spawned.is_ok() {
+            let _ = wait.recv_timeout(CRASH_WAIT);
         }
         previous(info);
         // A panic on the interface thread leaves nothing to run the window: on Windows it
         // could stay on screen, frozen. End it, for the next launch to offer recovery.
+        // The waits add up: the report and autosave (`CRASH_WAIT`), the log line in the
+        // earlier hook (at most 1.5 s) and this flush (the same): 6 s at most.
         #[cfg(windows)]
-        if std::thread::current().name() == Some("main") {
+        {
+            crate::log::flush();
             std::process::exit(101);
         }
     }));
 }
+
+/// How long a crash on the interface thread waits for its report and autosave. Kept at
+/// 3 s on Windows (5 s elsewhere, as before) so that, with the two 1.5 s log flushes either side, a crash ends within 6 s on
+/// Windows.
+const CRASH_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(windows) { 3 } else { 5 });
 
 /// Where a crash's report goes.
 fn report_file() -> Option<PathBuf> {
@@ -180,12 +235,13 @@ pub fn install_native(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
             };
             let report = |saved: &str| {
                 format!(
-                    "Bubble {} crashed (native) at {}\n\
+                    "BubbleWorks {} ({}) crashed (native) at {}\n\
                      OS: windows {}\n\
                      Exception: {code:#010x} at {address:#x}, thread {}\n\
                      Dump: {dumped}, beside this file\n\
                      Unsaved work: {saved}\n",
                     env!("CARGO_PKG_VERSION"),
+                    crate::log::build(),
                     jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %Z"),
                     std::env::consts::ARCH,
                     THREAD.load(Ordering::SeqCst),
@@ -195,7 +251,7 @@ pub fn install_native(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
             write_report(&report_to, &report("not reached"));
             let saved = autosave_now(&ctrl, session_id);
             write_report(&report_to, &report(&saved));
-            crate::log::info(&format!(
+            crate::log::info_now(&format!(
                 "NATIVE CRASH {code:#010x} at {address:#x}; unsaved work: {saved}"
             ));
             // SAFETY: the event made above.
@@ -259,4 +315,236 @@ pub fn take_unreported() -> Option<PathBuf> {
     let _ = std::fs::remove_file(&pending);
     let path = PathBuf::from(path.trim());
     path.exists().then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Names the scenario a re-run of this test executable plays (see `child_entry`).
+    const SCENARIO: &str = "BUBBLE_CRASH_TEST_SCENARIO";
+    const SESSION: u64 = 4242;
+
+    fn controller(path: Option<PathBuf>, dirty: bool) -> Arc<Mutex<Controller>> {
+        let mut c = Controller::new(Controller::new_project("T"), path);
+        if dirty {
+            c.set_dirty();
+        }
+        Arc::new(Mutex::new(c))
+    }
+
+    // The panic hook replaces the process-wide hook, so it is only ever installed in a
+    // child process: a re-run of this executable that plays one scenario.
+
+    /// The child's side. Does nothing in a normal test run (no scenario named).
+    #[test]
+    fn child_entry() {
+        let Ok(scenario) = std::env::var(SCENARIO) else {
+            return;
+        };
+        let home = PathBuf::from(std::env::var_os("BUBBLE_HOME").expect("BUBBLE_HOME"));
+        match scenario.as_str() {
+            // A panic on a thread named "main", the interface thread's name. On Windows
+            // the hook then ends the process (101); elsewhere the thread's join returns.
+            "main" | "main-dirty" | "main-busy" => {
+                let ctrl = controller(None, scenario != "main");
+                install(ctrl.clone(), SESSION);
+                let busy = scenario == "main-busy";
+                let t = std::thread::Builder::new()
+                    .name("main".into())
+                    .spawn(move || {
+                        // Held while the hook runs: the hook runs before unwinding.
+                        let _held = busy.then(|| ctrl.lock().unwrap());
+                        panic!("boom-on-main-thread");
+                    })
+                    .unwrap();
+                let _ = t.join();
+            }
+            // A panic on a background thread: contained, the caller carries on.
+            "background" => {
+                let ctrl = controller(None, true);
+                install(ctrl.clone(), SESSION);
+                let t = std::thread::Builder::new()
+                    .name("worker".into())
+                    .spawn(|| panic!("boom-on-worker-thread"))
+                    .unwrap();
+                assert!(t.join().is_err());
+                std::fs::write(home.join("caller-continued"), b"yes").unwrap();
+                // The report comes from a helper thread: wait (bounded) for it.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while reports(&home).is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            other => panic!("unknown scenario {other}"),
+        }
+    }
+
+    /// The crash reports under a BUBBLE_HOME.
+    fn reports(home: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(home.join("data").join("Crashes"))
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Re-runs this executable as the named scenario with `home` as BUBBLE_HOME. A
+    /// watchdog kills it if it has not ended in 20 s, which fails the test.
+    fn run_child(scenario: &str, home: &Path) -> (std::process::ExitStatus, Duration) {
+        let started = Instant::now();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::tests::child_entry", "--nocapture", "--test-threads=1"])
+            .env(SCENARIO, scenario)
+            .env("BUBBLE_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the test executable again");
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return (status, started.elapsed());
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the {scenario} scenario did not end within 20 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn one_report(home: &Path) -> String {
+        let all = reports(home);
+        assert_eq!(all.len(), 1, "reports: {all:?}");
+        std::fs::read_to_string(&all[0]).unwrap()
+    }
+
+    fn pending(home: &Path) -> Option<String> {
+        std::fs::read_to_string(home.join("data").join("Crashes").join(PENDING)).ok()
+    }
+
+    #[test]
+    fn a_main_thread_panic_writes_a_report_and_saves_unsaved_work() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, took) = run_child("main-dirty", home.path());
+        // On Windows the hook ends the process; elsewhere the program carries on.
+        if cfg!(windows) {
+            assert_eq!(status.code(), Some(101), "took {took:?}");
+        } else {
+            assert!(status.success());
+        }
+        let report = one_report(home.path());
+        assert!(report.contains("boom-on-main-thread"), "{report}");
+        assert!(report.contains("Thread: main"), "{report}");
+        assert!(report.contains("Backtrace:"), "{report}");
+        let saved = home.path().join("data").join("Recovered").join(format!("Untitled-{SESSION}.bubble"));
+        assert!(report.contains("autosaved to"), "{report}");
+        assert!(saved.exists(), "{report}");
+        // The next launch is pointed at the report.
+        let pointed = pending(home.path()).expect("pending file");
+        assert_eq!(PathBuf::from(pointed), reports(home.path())[0]);
+        // Both the exit and the report happen well inside the bounded waits.
+        assert!(took < CRASH_WAIT + Duration::from_secs(12), "took {took:?}");
+    }
+
+    #[test]
+    fn a_main_thread_panic_with_nothing_unsaved_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, _) = run_child("main", home.path());
+        assert_eq!(status.code(), if cfg!(windows) { Some(101) } else { Some(0) });
+        let report = one_report(home.path());
+        assert!(report.contains("boom-on-main-thread"), "{report}");
+        assert!(report.contains("Unsaved work: none"), "{report}");
+        assert!(!home.path().join("data").join("Recovered").exists());
+    }
+
+    #[test]
+    fn a_main_thread_panic_with_the_session_locked_skips_the_autosave() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, took) = run_child("main-busy", home.path());
+        assert_eq!(status.code(), if cfg!(windows) { Some(101) } else { Some(0) });
+        let report = one_report(home.path());
+        assert!(report.contains("boom-on-main-thread"), "{report}");
+        assert!(report.contains(&format!("Unsaved work: {BUSY}")), "{report}");
+        assert!(!home.path().join("data").join("Recovered").exists());
+        // try_lock: the hook did not wait for the lock held by the panicking thread.
+        assert!(took < CRASH_WAIT + Duration::from_secs(12), "took {took:?}");
+    }
+
+    #[test]
+    fn a_background_panic_is_contained_and_reported_from_a_helper_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, _) = run_child("background", home.path());
+        // No exit (not 101, not a crash), and the thread's caller carried on.
+        assert_eq!(status.code(), Some(0));
+        assert!(home.path().join("caller-continued").exists());
+        let report = one_report(home.path());
+        assert!(report.contains("boom-on-worker-thread"), "{report}");
+        assert!(report.contains("Thread: worker"), "{report}");
+        assert!(report.contains("not needed"), "{report}");
+        // Not marked for the next launch, and no autosave although the work is unsaved.
+        assert_eq!(pending(home.path()), None);
+        assert!(!home.path().join("data").join("Recovered").exists());
+    }
+
+    #[test]
+    fn the_crash_waits_fit_the_time_a_crashed_windows_bubble_may_stay_on_screen() {
+        // The report and autosave wait, and the two 1.5 s log flushes either side.
+        let flushes = Duration::from_millis(1500) * 2;
+        if cfg!(windows) {
+            assert_eq!(CRASH_WAIT, Duration::from_secs(3));
+            assert!(CRASH_WAIT + flushes <= Duration::from_secs(6));
+        } else {
+            assert_eq!(CRASH_WAIT, Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn autosave_now_skips_a_locked_session_without_waiting() {
+        let ctrl = controller(None, true);
+        let guard = ctrl.lock().unwrap();
+        let started = Instant::now();
+        let said = autosave_now(&ctrl, SESSION);
+        assert!(said.starts_with(BUSY), "{said}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(guard);
+    }
+
+    #[test]
+    fn autosave_now_reads_past_a_poisoned_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("show.bubble");
+        let ctrl = controller(Some(project.clone()), true);
+        let c2 = ctrl.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = c2.lock().unwrap();
+            panic!("poisoning the lock (on purpose, in a test)");
+        })
+        .join();
+        assert!(ctrl.is_poisoned());
+        let said = autosave_now(&ctrl, SESSION);
+        assert!(said.starts_with("autosaved to"), "{said}");
+        assert!(autosave_path(&project).exists());
+    }
+
+    #[test]
+    fn autosave_now_writes_beside_a_saved_project_only_when_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("show.bubble");
+        let clean = controller(Some(project.clone()), false);
+        assert_eq!(autosave_now(&clean, SESSION), "none");
+        assert!(!autosave_path(&project).exists());
+        let dirty = controller(Some(project.clone()), true);
+        let said = autosave_now(&dirty, SESSION);
+        assert!(said.starts_with("autosaved to"), "{said}");
+        assert!(autosave_path(&project).exists());
+    }
 }

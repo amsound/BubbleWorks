@@ -1,0 +1,2101 @@
+// Cart Setup: one cart in detail, in its own window (design "Bubble Cart Setup
+// design"). Edits go to a draft that OK keeps and Cancel drops; what you hear while
+// auditioning follows the draft at once. The waveform is drawn from paths Rust makes
+// for the visible part; every press, drag, scroll and key goes to Rust, which owns the
+// view, the handles and the audition (src/cartsetup.rs).
+//
+//   Morning News · file · 48 kHz · stereo · 0:41.20  [Replace…] [⟦⟧ fit − +] [Sections]  (icons, named in tips)
+//   [ ruler / waveform with IN, OUT, fades, cursor, playhead ]                  [meter]
+//   [ Intro · 0:19 ] [ Main ∞ · 0:25  v ] [ Outro · 0:14 ]     (with Sections on)
+//   [Trim In  0:03.12 − + Set] [0:12.08 −0:22.10  ⏮ ⟲ ▶ ■] [Trim Out 0:37.18 − + Set]
+//   Sound: Output, Gain, Pan, Speed, Play Delay, Fades, On Retrigger
+//   Cart:  Label, Colour, When It Starts, When It Ends, Group, Hotkey, MIDI, Audio File,
+//          Notes
+//                                                                       [Cancel] [OK]
+
+import { Theme, TextCommand, SysButton, PopButton, PopupRow, Clock, SetupSlider } from "theme.slint";
+import { LabelField, FieldRow, Card, Toggle, KeyChip } from "quickedit.slint";
+import { CS, Ic, IconFiles, SvgIcon, CsButton, CsNudge, CsTimeField, CsLcd, CsDrop, CsSlider, CsSegments, CsKey, CsSwatch, CsCustomSwatch, CsDashed, CsCard, CsRow, CsBarBox } from "cs.slint";
+
+// A time on the ruler.
+export struct WaveMark {
+    x: length,
+    text: string,
+}
+
+// A section on the waveform, in pixels of the wave area: tinted in its colour, or
+// hatched (the path) while switched off.
+export struct WaveRegion {
+    x: length,
+    w: length,
+    colour: color,
+    on: bool,
+    selected: bool,
+    hatch: string,
+}
+
+export struct SetupInfo {
+    // The audio file's name ("Morning News v2.wav"), and its details.
+    name: string,
+    details: string,
+    // A waveform to show (otherwise `message`, e.g. the file is missing).
+    has-audio: bool,
+    message: string,
+    // Pop-up buttons: what each shows now.
+    output: string,
+    // The cart's output letter is not set up on this computer.
+    output-warn: bool,
+    fade-in: string,
+    fade-out: string,
+    retrigger: string,
+    // On play: stop the page or everything else (neither: stop nothing); at the end,
+    // play the next cart.
+    play-next: bool,
+    stop-page: bool,
+    stop-all: bool,
+    group: string,
+    gain-text: string,
+    pan-text: string,
+    speed-text: string,
+    looping: bool,
+    muted: bool,
+    hold: bool,
+    swatches: [color],
+    // Index into `swatches`; -1 for any other colour.
+    colour: int,
+    // The learned key, drawn as on the tile, and the cart's colour for its text.
+    hotkey: string,
+    cart-color: color,
+    // That colour is light (the eyedropper on it is drawn black).
+    cart-light: bool,
+    midi: string,
+    show-midi: bool,
+    learning: bool,
+    missing: bool,
+    // Sections: on, the section edited (0 Intro, 1 Main, 2 Outro) and its colour, the
+    // In and Out boxes' titles, the Intro and Outro (0 none, 1 off, 2 on), the chips'
+    // words, and the Outro's options and trigger.
+    sections: bool,
+    part: int,
+    part-colour: color,
+    in-title: string,
+    out-title: string,
+    intro: int,
+    outro: int,
+    intro-text: string,
+    main-text: string,
+    outro-text: string,
+    outro-own: bool,
+    outro-instant: bool,
+    outro-key: string,
+    outro-learning: bool,
+    // The transport's loop: the cart's Loop, or with Sections on the audition's.
+    transport-loop: bool,
+}
+
+// Section colours: Intro, Main, Outro (as in cartsetup.rs).
+global Parts {
+    out property <[color]> colours: [#bf5af2, #30d158, #ff9f0a];
+}
+
+// A dashed outline (a section not added yet, or switched off; Add output).
+export component Dashed inherits Rectangle {
+    in property <color> colour;
+    // Every measure below is in whole physical pixels. In dp, a 1 dp line is 1.5 pixels
+    // at 150 % and the edges at `width - 1px` land between pixels, so the top and right
+    // lines were drawn thinner (or cut short) than the others. Here each side is
+    // exactly one pixel, the right and bottom ones the last pixel inside the box.
+    property <float> s: 1px / 1phx;
+    property <int> w: floor(root.width / 1phx);
+    property <int> h: floor(root.height / 1phx);
+    property <int> dash: max(1, round(4 * root.s));
+    property <int> period: max(2, round(8 * root.s));
+    property <int> lead: round(2 * root.s);
+    for i in floor(root.w / root.period): Rectangle {
+        x: (i * root.period + root.lead) * 1phx;
+        y: 0;
+        width: root.dash * 1phx;
+        height: 1phx;
+        background: root.colour;
+    }
+    for i in floor(root.w / root.period): Rectangle {
+        x: (i * root.period + root.lead) * 1phx;
+        y: (root.h - 1) * 1phx;
+        width: root.dash * 1phx;
+        height: 1phx;
+        background: root.colour;
+    }
+    for i in floor(root.h / root.period): Rectangle {
+        x: 0;
+        y: (i * root.period + root.lead) * 1phx;
+        width: 1phx;
+        height: root.dash * 1phx;
+        background: root.colour;
+    }
+    for i in floor(root.h / root.period): Rectangle {
+        x: (root.w - 1) * 1phx;
+        y: (i * root.period + root.lead) * 1phx;
+        width: 1phx;
+        height: root.dash * 1phx;
+        background: root.colour;
+    }
+}
+
+// The Intro's or Outro's switch: Settings' switch (Windows 11's), with a touch area
+// a finger can find (48 × 32 round it).
+component ChipSwitch inherits Rectangle {
+    in property <bool> on;
+    in property <color> colour;
+    in property <string> label;
+    callback toggled();
+    width: 40px;
+    height: 20px;
+    border-radius: self.height / 2;
+    background: root.on ? root.colour : transparent;
+    border-width: root.on ? 0px : 1phx;
+    border-color: CS.ctl-line;
+    accessible-role: switch;
+    accessible-checked: root.on;
+    accessible-label: root.label;
+    Rectangle {
+        property <length> d: root.on ? 12px : 10px;
+        width: d;
+        height: d;
+        x: root.on ? parent.width - d - (parent.height - d) / 2 : (parent.height - d) / 2;
+        y: (parent.height - d) / 2;
+        border-radius: d / 2;
+        background: root.on ? #ffffff : CS.text2;
+        animate x { duration: 120ms; }
+    }
+    TouchArea {
+        x: -4px;
+        y: -6px;
+        width: parent.width + 8px;
+        height: parent.height + 12px;
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+// A section under the waveform: Intro and Outro with a switch, Main with its loop
+// mark and a chevron for its options; "+ Intro" before there is one. The section
+// being edited has a ring in its colour.
+component PartChip inherits Rectangle {
+    in property <string> text;
+    in property <string> add-text;
+    in property <color> colour;
+    // 0 not added, 1 switched off, 2 on.
+    in property <int> state;
+    in property <bool> selected;
+    in property <bool> main;
+    callback chosen();
+    callback switched();
+    callback open-menu();
+    // The spec's 2 dp ring, in whole physical pixels.
+    property <length> ring: max(2, round(2 * (1px / 1phx))) * 1phx;
+    height: 32px;
+    horizontal-stretch: 1;
+    min-width: 0;
+    preferred-width: 0;
+    border-radius: 4px;
+    background: root.state == 2 ? root.colour.transparentize(CS.dark ? 84% : 88%) : ta.has-hover ? CS.hover(CS.base) : transparent;
+    border-width: root.selected ? root.ring : root.state == 2 ? 1phx : 0px;
+    border-color: root.colour;
+    accessible-role: button;
+    accessible-label: root.state == 0 ? root.add-text : root.text;
+    // Not added (or switched off and not edited): a dashed outline.
+    if root.state < 2 && !root.selected: CsDashed {
+        width: parent.width;
+        height: parent.height;
+        colour: CS.ctl-line;
+    }
+    ta := TouchArea {
+        clicked => {
+            root.chosen();
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: root.main ? center : start;
+        // Intro and Outro always show their switch: off is the same as not there.
+        if !root.main: ChipSwitch {
+            y: (parent.height - self.height) / 2;
+            on: root.state == 2;
+            colour: root.colour;
+            label: root.text;
+            toggled => {
+                root.switched();
+            }
+        }
+        if root.main: SvgIcon {
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            files: Ic.repeat;
+            dp: 16px;
+            colour: CS.text;
+        }
+        Text {
+            text: root.state == 0 ? root.add-text : root.text;
+            color: root.state == 2 ? CS.text : CS.text2;
+            font-weight: root.main ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: root.main ? 0 : 1;
+        }
+        if root.main: Rectangle {
+            width: 24px;
+            accessible-role: button;
+            accessible-label: "Main options";
+            border-radius: 4px;
+            background: menu-ta.has-hover ? CS.text.transparentize(88%) : transparent;
+            SvgIcon {
+                files: Ic.chevron;
+                dp: 12px;
+                has12: true;
+                colour: CS.text;
+            }
+            menu-ta := TouchArea {
+                clicked => {
+                    root.open-menu();
+                }
+            }
+        }
+    }
+}
+
+// One choice of three, joined: equal parts in one outline, the chosen one in the
+// accent (On Play: Nothing, Stop Page, Stop All).
+component Segments inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    callback chose(int);
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    background: Theme.control;
+    // No clip: the end parts round their own outer corners (see Filter in playoutlog).
+    HorizontalLayout {
+        for t[i] in root.labels: Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0;
+            preferred-width: 0;
+            border-top-left-radius: i == 0 ? 4px : 0px;
+            border-bottom-left-radius: i == 0 ? 4px : 0px;
+            border-top-right-radius: i == root.labels.length - 1 ? 4px : 0px;
+            border-bottom-right-radius: i == root.labels.length - 1 ? 4px : 0px;
+            background: i == root.current ? Theme.accent : seg-ta.has-hover ? Theme.button-hover : transparent;
+            accessible-role: button;
+            accessible-label: t;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            if i > 0: Rectangle {
+                x: 0;
+                width: 1px;
+                background: Theme.control-border;
+            }
+            Text {
+                text: t;
+                color: i == root.current ? Theme.on-accent : Theme.text;
+                font-weight: i == root.current ? 600 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            seg-ta := TouchArea {
+                clicked => {
+                    root.chose(i);
+                }
+            }
+        }
+    }
+}
+
+// A pop-up button that only shows its value; the choices come from Rust as a native
+// menu (`choice-menu`).
+export component Choice inherits HorizontalLayout {
+    in property <string> value;
+    // A warning triangle (an output not set up here).
+    in property <bool> warn;
+    callback open(length, length);
+    // A Mac pop-up button is as wide as its choice; Windows fills the row.
+    alignment: Theme.mac ? LayoutAlignment.start : LayoutAlignment.stretch;
+    PopButton {
+        y: (parent.height - self.height) / 2;
+        warn: root.warn;
+        model: [root.value];
+        current-index: 0;
+        open(x, y) => {
+            root.open(x, y);
+        }
+    }
+}
+
+// The settings card's chevron: 48 × 20 dp (a 32 dp tall hit area), pointing down while
+// the card is shown, right while it is hidden (Fluent's chevron turned a quarter,
+// exactly, so still on the pixel grid).
+component SettingsChevron inherits Rectangle {
+    in property <bool> shown;
+    callback toggled();
+    width: 48px;
+    height: 20px;
+    border-radius: 4px;
+    border-width: 1phx;
+    border-color: CS.ctl-line;
+    background: ta.pressed ? CS.press(CS.ctl) : ta.has-hover ? CS.hover(CS.ctl) : CS.ctl;
+    accessible-role: button;
+    accessible-label: root.shown ? "Hide settings" : "Show settings";
+    SvgIcon {
+        files: Ic.chevron;
+        dp: 12px;
+        has12: true;
+        colour: CS.text;
+        transform-rotation: root.shown ? 0deg : -90deg;
+    }
+    ta := TouchArea {
+        y: -6px;
+        height: 32px;
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+export component CartSetupWindow inherits Window {
+    in property <image> window-icon;
+    in property <string> window-title: "Cart Setup";
+    title: window-title;
+    icon: window-icon;
+    // The client area (board "Cart Setup round 5"): 860 × 652 dp, Sections on or off (the
+    // tabs row takes its height from the waveform).
+    preferred-width: 860px;
+    min-width: 860px;
+    // 652 dp with the settings shown or hidden (board "Cart Setup round 5"): hiding them
+    // gives the waveform the room.
+    preferred-height: 652px;
+    min-height: 652px;
+    property <length> label-width: 84px;
+    background: CS.base;
+    default-font-family: Theme.ui-font;
+    // The size Windows 11 and macOS draw their own controls' text at; otherwise Slint
+    // uses the system message font (12 px on Windows), smaller than our buttons.
+    default-font-size: Theme.mac ? 13px : 14px;
+
+    in property <SetupInfo> info;
+    // Sliders and text, two-way so Rust can set them (a reset) and read them.
+    in-out property <float> gain;
+    // The settings card shown (the chevron hides it, and the waveform takes the room).
+    in-out property <bool> settings-shown: true;
+    in-out property <float> pan;
+    in-out property <float> speed;
+    in-out property <string> label-text;
+    in-out property <string> notes-text;
+    // Play delay, as typed ("12.3 s").
+    in-out property <string> delay-text;
+    // Why the delay as typed cannot be used ("" when it can).
+    in property <string> delay-error;
+
+    // ---- the waveform, all from Rust, in pixels of the wave area ----
+    // The waveform, drawn by Bubble at the screen's resolution (white; tinted here).
+    in property <image> wave-image;
+    in property <string> fade-path;
+    in property <[WaveMark]> ruler;
+    in property <length> in-x: -100px;
+    in property <length> out-x: -100px;
+    // The darker shade outside these (In and Out, or all the sections).
+    in property <length> shade-in-x: -100px;
+    in property <length> shade-out-x: -100px;
+    in property <[WaveRegion]> regions;
+    // Main's options, open under its chip.
+    in-out property <bool> menu-open;
+    property <length> menu-x;
+    property <length> menu-y;
+    // The point the panel's beak points at (the middle of Main's chip).
+    property <length> menu-anchor;
+    // Off screen: a tab pinned to that edge (drag it to bring the handle in).
+    in property <bool> in-tab;
+    in property <bool> out-tab;
+    in property <string> in-time;
+    in property <string> out-time;
+    in property <[string]> in-chars;
+    in property <[string]> out-chars;
+    // In or Out being typed in.
+    property <bool> in-editing;
+    property <bool> out-editing;
+    property <string> in-draft;
+    property <string> out-draft;
+    // Anything else used while In or Out is being typed in (a click on the waveform
+    // or a button takes no keyboard, so the field would never hear of it): Rust takes
+    // the typed time first, as "in|0:12.50", then does what was asked.
+    public function end-typing() -> string {
+        if root.in-editing {
+            root.in-editing = false;
+            keys.focus();
+            return "in|" + root.in-draft;
+        }
+        if root.out-editing {
+            root.out-editing = false;
+            keys.focus();
+            return "out|" + root.out-draft;
+        }
+        return "";
+    }
+    // The readouts as text, for Copy.
+    in property <string> elapsed-text;
+    in property <string> remaining-text;
+    in property <length> cursor-x: -100px;
+    in property <length> playhead-x: -100px;
+    // The meter: level and hold per channel, 0 (−60 dBFS) to 1 (0 dBFS); each hold
+    // mark takes its zone's colour.
+    in property <float> level-l;
+    in property <float> level-r;
+    in property <float> hold-l;
+    in property <float> hold-r;
+    in property <color> hold-l-colour;
+    in property <color> hold-r-colour;
+    // Transport readouts and state (one string per character, see Clock).
+    in property <[string]> elapsed;
+    in property <[string]> remaining;
+    in property <bool> running;
+
+    // Native menu rows for the pop-up buttons, and where it opens.
+    in property <[PopupRow]> popup-rows;
+    in property <length> popup-x;
+    in property <length> popup-y;
+
+    out property <length> wave-width: wave-area.width;
+    out property <length> wave-height: wave-area.height;
+
+    callback ok();
+    callback cancel();
+    // A pop-up button: its field and where its menu opens.
+    callback choice-menu(string, length, length);
+    callback popup-chosen(int);
+    callback gain-changed(float);
+    callback pan-changed(float);
+    callback speed-changed(float);
+    // "gain", "pan" or "speed" back to its default.
+    callback reset(string);
+    // "loop", "mute", "hold".
+    callback toggle(string);
+    callback label-edited(string);
+    callback notes-edited(string);
+    callback delay-edited(string);
+    // A number is being typed (In, Out or Play delay) or no longer is: Windows asks
+    // the touch keyboard for its number layout.
+    callback numeric-keys(bool);
+    property <bool> typing-number: root.in-editing || root.out-editing || delay-field.has-focus;
+    // A field here has the keyboard (hot keys leave typing alone). Asked live: each
+    // field setting a shared flag as focus moves straight from one to another left
+    // the answer to whichever spoke last.
+    public pure function typing() -> bool {
+        root.in-editing || root.out-editing || delay-field.has-focus || label-field.has-focus || notes-field.has-focus
+    }
+    changed typing-number => {
+        root.numeric-keys(self.typing-number);
+    }
+    public function focus-delay() {
+        // The field is on the settings card: shown first if it was hidden.
+        root.settings-shown = true;
+        delay-field.focus-field();
+    }
+    callback colour(int);
+    callback pick-colour();
+    // "learn", "clear-key", "clear-midi", "replace", "locate", "top-and-tail",
+    // "zoom-fit", "to-in", "loop", "play", "stop", "in-set", "out-set", "in-clear",
+    // "out-clear"; with Sections: "sections", "part-intro", "part-main", "part-outro",
+    // "switch-intro", "switch-outro", "outro-this", "outro-new", "outro-end",
+    // "outro-instant", "learn-outro", "clear-outro".
+    callback action(string);
+    callback nudge(string, float);
+    // In or Out typed or pasted ("in" or "out", the text).
+    callback trim-typed(string, string);
+    // The waveform: press (x, y, touch), move, release, double-click, scroll
+    // (dx, dy, zoom modifier, shift) and a new size.
+    callback wave-down(length, length, bool);
+    callback wave-move(length, length);
+    callback wave-up(length, length);
+    callback wave-double(length);
+    callback wave-scroll(length, length, bool, bool);
+    callback wave-resized();
+    // Keys not taken by a text field: "space", "i", "o", "p", "left", "right",
+    // "zoom-in", "zoom-out", "return" (OK) and ⌘. (Cancel); shift held.
+    callback key(string, bool);
+
+    public function open-popup() {
+        ctx.show({ x: root.popup-x, y: root.popup-y });
+    }
+    // Main's options, opened (or closed) under the point given: the middle of the
+    // bottom of Main's chip (a test aid opens them too).
+    public function open-main-menu(x: length, y: length) {
+        root.menu-anchor = x;
+        root.menu-x = max(16px, x - 180px);
+        root.menu-y = y + 9px;
+        root.menu-open = !root.menu-open;
+    }
+    // Edit menu commands for the text field being typed in.
+    public function text-command(name: string) {
+        TextCommand.name = name;
+        TextCommand.seq += 1;
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.repeat && e.text != Key.LeftArrow && e.text != Key.RightArrow {
+                return accept;
+            }
+            // Slint reports ⌘ as `control` on a Mac, so this is ⌘ there and Ctrl elsewhere.
+            let zoom-mod = e.modifiers.control;
+            if zoom-mod && (e.text == "=" || e.text == "+") {
+                root.key("zoom-in", false);
+                return accept;
+            }
+            if zoom-mod && e.text == "-" {
+                root.key("zoom-out", false);
+                return accept;
+            }
+            if zoom-mod && e.text == "." {
+                root.key("cancel", false);
+                return accept;
+            }
+            if e.modifiers.meta || e.modifiers.control || e.modifiers.alt {
+                return reject;
+            }
+            if e.text == " " {
+                root.key("space", false);
+                return accept;
+            }
+            if e.text == "i" || e.text == "I" {
+                root.key("i", false);
+                return accept;
+            }
+            if e.text == "o" || e.text == "O" {
+                root.key("o", false);
+                return accept;
+            }
+            if e.text == "p" || e.text == "P" {
+                root.key("p", false);
+                return accept;
+            }
+            if e.text == Key.LeftArrow {
+                root.key("left", e.modifiers.shift);
+                return accept;
+            }
+            if e.text == Key.RightArrow {
+                root.key("right", e.modifiers.shift);
+                return accept;
+            }
+            // Escape is only for ending a trim being typed (a text edit); it is no
+            // longer Cancel.
+            if e.text == Key.Escape && (root.in-editing || root.out-editing) {
+                root.in-editing = false;
+                root.out-editing = false;
+                keys.focus();
+                return accept;
+            }
+            if e.text == Key.Return {
+                root.key("return", false);
+                return accept;
+            }
+            reject
+        }
+
+        // The spec's stack (section 1): header 32, waveform (flexible, a multiple of
+        // 4 dp), [sections tabs 32], band 86, cards 284, then the footer; 8 dp apart,
+        // 16 dp at the sides, 12 dp at the bottom, none at the top.
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            // Room under the menu bar for the header's buttons (the spec had none).
+            padding-top: 16px;
+            padding-bottom: 12px;
+            spacing: 8px;
+
+            // ---- header: name and details; Replace… and Sections ----
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+                file-name := Text {
+                    text: info.name;
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: CS.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 40px;
+                    max-width: self.preferred-width;
+                    name-hover := TouchArea {
+                        changed has-hover => {
+                            root.name-tip = false;
+                        }
+                    }
+                }
+                // On the name's baseline.
+                details := Text {
+                    text: info.details;
+                    font-size: 13px;
+                    color: CS.text2;
+                    horizontal-stretch: 0;
+                    height: self.preferred-height;
+                    y: round((file-name.y + (file-name.height - file-name.preferred-height) / 2 + file-name.font-metrics.ascent - self.font-metrics.ascent) / 1phx) * 1phx;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 0;
+                    CsButton {
+                        text: "Replace…";
+                        icon: Ic.swap;
+                        has-icon: true;
+                        clicked => {
+                            root.action("replace");
+                        }
+                    }
+                    if info.missing: CsButton {
+                        text: "Locate…";
+                        clicked => {
+                            root.action("locate");
+                        }
+                    }
+                    CsButton {
+                        text: "Sections";
+                        on: info.sections;
+                        on-fill: false;
+                        enabled: info.has-audio;
+                        clicked => {
+                            root.menu-open = false;
+                            root.action("sections");
+                        }
+                    }
+                }
+            }
+
+            // ---- sections: Intro, Main, Outro, under the header, above the waveform (board) ----
+            if info.sections: HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                PartChip {
+                    // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                    text: info.intro-text;
+                    add-text: "Intro";
+                    colour: Parts.colours[0];
+                    state: info.intro;
+                    selected: info.part == 0;
+                    chosen => {
+                        root.action("part-intro");
+                    }
+                    switched => {
+                        root.action("switch-intro");
+                    }
+                }
+                main-chip := PartChip {
+                    // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                    text: info.main-text;
+                    colour: CS.sec;
+                    state: 2;
+                    main: true;
+                    selected: info.part == 1;
+                    chosen => {
+                        root.action("part-main");
+                    }
+                    open-menu => {
+                        root.open-main-menu(self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height);
+                    }
+                }
+                PartChip {
+                    // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                    text: info.outro-text;
+                    add-text: "Outro";
+                    colour: Parts.colours[2];
+                    state: info.outro;
+                    selected: info.part == 2;
+                    chosen => {
+                        root.action("part-outro");
+                    }
+                    switched => {
+                        root.action("switch-outro");
+                    }
+                }
+            }
+
+            // ---- the waveform and meter, one box: all the height the rest leaves ----
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 64px;
+                preferred-height: 0;
+                Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        // A multiple of 4 dp of the room given; the rest stays below it.
+                        height: floor(parent.height / 4px) * 4px;
+                        border-radius: 8px;
+                    background: Theme.wave-bg;
+                    // Clipped square, with the rounded corners and the border drawn over the
+                    // top: a rounded clip made OpenGL draw everything inside off-screen and
+                    // paste it back, landing a fraction of a pixel off on play and restart.
+                    HorizontalLayout {
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            clip: true;
+                            VerticalLayout {
+                                // Time ruler (a double-click zooms to fit).
+                                Rectangle {
+                                    height: 22px;
+                                    for m in root.ruler: Text {
+                                        x: m.x + 4px;
+                                        text: m.text;
+                                        font-size: 11px;
+                                        color: CS.text2;
+                                        vertical-alignment: center;
+                                        height: parent.height;
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1phx;
+                                        height: 1phx;
+                                        background: CS.card-line;
+                                    }
+                                    TouchArea {
+                                        double-clicked => {
+                                            root.action("zoom-fit");
+                                        }
+                                    }
+                                }
+                                wave-area := Rectangle {
+                                    vertical-stretch: 1;
+                                    changed width => {
+                                        root.wave-resized();
+                                    }
+                                    changed height => {
+                                        root.wave-resized();
+                                    }
+                                    if !info.has-audio: Text {
+                                        text: info.message;
+                                        color: Theme.weak-text;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    // One image pixel per screen pixel: never smoothed or scaled.
+                                    Image {
+                                        x: 0;
+                                        y: 0;
+                                        // Exactly its own pixels (made at the screen's scale):
+                                        // stretched to the box by a fraction of a pixel at 150 %,
+                                        // a column could shift as other things redrew.
+                                        width: root.wave-image.width * 1phx;
+                                        height: root.wave-image.height * 1phx;
+                                        source: root.wave-image;
+                                        image-fit: fill;
+                                        image-rendering: pixelated;
+                                        colorize: Theme.accent;
+                                    }
+                                    // Outside In and Out: a darker shade of the accent (the wave
+                                    // background over it, so the shade follows any accent).
+                                    Rectangle {
+                                        x: 0;
+                                        width: clamp(root.shade-in-x, 0, parent.width);
+                                        background: Theme.wave-bg.transparentize(Theme.dark ? 45% : 40%);
+                                    }
+                                    Rectangle {
+                                        x: clamp(root.shade-out-x, 0, parent.width);
+                                        width: parent.width - self.x;
+                                        background: Theme.wave-bg.transparentize(Theme.dark ? 45% : 40%);
+                                    }
+                                    // Sections: a tint each (stronger for the one edited), and a
+                                    // hatch over one switched off.
+                                    for r in root.regions: Rectangle {
+                                        x: r.x;
+                                        width: r.w;
+                                        clip: true;
+                                        // The section being edited (drawn last, on top): its tint and a
+                                        // solid bar along the top. The others: a faint tint only.
+                                        background: r.colour.transparentize(r.selected ? 82% : 93%);
+                                        if r.selected: Rectangle {
+                                            y: 0;
+                                            height: 3px;
+                                            background: r.colour;
+                                        }
+                                        if r.hatch != "": Path {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            // Drawn as given, in points: the default fit keeps the viewbox's proportions
+                                            // inside the box less the line width, which shifted and shrank the drawing.
+                                            fit: preserve;
+                                            viewbox-width: parent.width / 1px;
+                                            viewbox-height: parent.height / 1px;
+                                            commands: r.hatch;
+                                            stroke: r.colour.transparentize(55%);
+                                            stroke-width: 1px;
+                                        }
+                                    }
+                                    Path {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        // Drawn as given, in points: the default fit keeps the viewbox's proportions
+                                        // inside the box less the line width, which shifted and shrank the drawing.
+                                        fit: preserve;
+                                        viewbox-width: parent.width / 1px;
+                                        viewbox-height: parent.height / 1px;
+                                        commands: root.fade-path;
+                                        stroke: #ff9f0a;
+                                        stroke-width: 2px;
+                                    }
+                                    // The cursor (where Space plays from), and while playing the
+                                // playhead: the same line, bolder. (No drop shadow or halo: a
+                                // shadow is drawn off-screen when it appears, which blurred
+                                // the window for a moment.)
+                                Rectangle {
+                                    x: root.cursor-x - 1px;
+                                    width: 2px;
+                                    visible: root.cursor-x >= 0;
+                                    background: Theme.text.transparentize(30%);
+                                }
+                                Rectangle {
+                                    x: root.playhead-x - 1.5px;
+                                    width: 3px;
+                                    visible: root.playhead-x >= 0;
+                                    background: Theme.text;
+                                }
+                                // In and Out: a line with its flag, or a tab at the edge.
+                                    if root.in-x >= 0 && root.in-x <= parent.width: Rectangle {
+                                        x: root.in-x - 1px;
+                                        width: 2px;
+                                        background: Theme.trim-flag;
+                                    }
+                                    if root.in-x >= 0 && root.in-x <= parent.width: Rectangle {
+                                        x: root.in-x;
+                                        y: 0;
+                                        width: in-flag.preferred-width + 12px;
+                                        height: 16px;
+                                        border-bottom-right-radius: 4px;
+                                        background: Theme.trim-flag;
+                                        in-flag := Text {
+                                            text: "IN";
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: Theme.dark ? #1a1a1a : #ffffff;
+                                        }
+                                    }
+                                    if root.out-x >= 0 && root.out-x <= parent.width: Rectangle {
+                                        x: root.out-x - 1px;
+                                        width: 2px;
+                                        background: Theme.trim-flag;
+                                    }
+                                    if root.out-x >= 0 && root.out-x <= parent.width: Rectangle {
+                                        x: root.out-x - self.width;
+                                        y: 0;
+                                        width: out-flag.preferred-width + 12px;
+                                        height: 16px;
+                                        border-bottom-left-radius: 4px;
+                                        background: Theme.trim-flag;
+                                        out-flag := Text {
+                                            text: "OUT";
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: Theme.dark ? #1a1a1a : #ffffff;
+                                        }
+                                    }
+                                    if root.in-tab: Rectangle {
+                                        x: 0;
+                                        y: 0;
+                                        width: in-tab-text.preferred-width + 12px;
+                                        height: 16px;
+                                        border-bottom-right-radius: 4px;
+                                        background: Theme.trim-flag;
+                                        in-tab-text := Text {
+                                            text: "◀ IN " + root.in-time;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: Theme.dark ? #1a1a1a : #ffffff;
+                                        }
+                                    }
+                                    if root.out-tab: Rectangle {
+                                        x: parent.width - self.width;
+                                        y: 0;
+                                        width: out-tab-text.preferred-width + 12px;
+                                        height: 16px;
+                                        border-bottom-left-radius: 4px;
+                                        background: Theme.trim-flag;
+                                        out-tab-text := Text {
+                                            text: "OUT " + root.out-time + " ▶";
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: Theme.dark ? #1a1a1a : #ffffff;
+                                        }
+                                    }
+                                    TouchArea {
+                                        enabled: info.has-audio;
+                                        mouse-cursor: default;
+                                        pointer-event(e) => {
+                                            if e.button == PointerEventButton.left {
+                                                if e.kind == PointerEventKind.down {
+                                                    root.wave-down(self.mouse-x, self.mouse-y, e.touch-finger-id != 0);
+                                                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                                    root.wave-up(self.mouse-x, self.mouse-y);
+                                                }
+                                            }
+                                        }
+                                        moved => {
+                                            root.wave-move(self.mouse-x, self.mouse-y);
+                                        }
+                                        double-clicked => {
+                                            root.wave-double(self.mouse-x);
+                                        }
+                                        scroll-event(e) => {
+                                            root.wave-scroll(e.delta-x, e.delta-y, e.modifiers.control, e.modifiers.shift);
+                                            accept
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: 1phx;
+                            background: CS.card-line;
+                        }
+                        // Meter: two bars, a hold mark on each.
+                        Rectangle {
+                            width: 36px;
+                        HorizontalLayout {
+                            padding: 6px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 4px;
+                            // Green to −18 dBFS (half way up), orange to −10 (three
+                            // quarters), red above: each bar lit up to its level, in solid
+                            // zones with hard edges. No clip and no gradient: a rounded clip
+                            // was drawn off-screen and pasted back (soft at 150 %).
+                            for ch in [
+                                { level: root.level-l, hold: root.hold-l, hold-colour: root.hold-l-colour },
+                                { level: root.level-r, hold: root.hold-r, hold-colour: root.hold-r-colour },
+                            ]: bar := Rectangle {
+                                border-radius: 3px;
+                                background: CS.text.transparentize(90%);
+                                property <float> lv: clamp(ch.level, 0, 1);
+                                // Green, from the bottom (its lower corners round with the bar).
+                                Rectangle {
+                                    y: parent.height * (1 - min(bar.lv, 0.5));
+                                    height: parent.height * min(bar.lv, 0.5);
+                                    border-bottom-left-radius: 3px;
+                                    border-bottom-right-radius: 3px;
+                                    background: #30d158;
+                                }
+                                Rectangle {
+                                    y: parent.height * (1 - min(bar.lv, 0.75));
+                                    height: parent.height * clamp(bar.lv - 0.5, 0, 0.25);
+                                    background: #ff9f0a;
+                                }
+                                Rectangle {
+                                    y: parent.height * (1 - bar.lv);
+                                    height: parent.height * clamp(bar.lv - 0.75, 0, 0.25);
+                                    border-top-left-radius: bar.lv > 0.99 ? 3px : 0px;
+                                    border-top-right-radius: bar.lv > 0.99 ? 3px : 0px;
+                                    background: #ff453a;
+                                }
+                                Rectangle {
+                                    visible: ch.hold > 0.01;
+                                    y: parent.height * (1 - ch.hold) - 1px;
+                                    height: 2px;
+                                    background: ch.hold-colour;
+                                }
+                            }
+                        }
+                        }
+                    }
+                    // Corners: what lies outside the rounded box, in the window's colour.
+                    Path {
+                        x: 0;
+                        y: 0;
+                        width: 8px;
+                        height: 8px;
+                        fit: preserve;
+                        viewbox-width: 8;
+                        viewbox-height: 8;
+                        commands: "M0 0H8A8 8 0 0 0 0 8Z";
+                        fill: CS.base;
+                    }
+                    Path {
+                        x: parent.width - 8px;
+                        y: 0;
+                        width: 8px;
+                        height: 8px;
+                        fit: preserve;
+                        viewbox-width: 8;
+                        viewbox-height: 8;
+                        commands: "M0 0H8V8A8 8 0 0 0 0 0Z";
+                        fill: CS.base;
+                    }
+                    Path {
+                        x: 0;
+                        y: parent.height - 8px;
+                        width: 8px;
+                        height: 8px;
+                        fit: preserve;
+                        viewbox-width: 8;
+                        viewbox-height: 8;
+                        commands: "M0 0A8 8 0 0 0 8 8H0Z";
+                        fill: CS.base;
+                    }
+                    Path {
+                        x: parent.width - 8px;
+                        y: parent.height - 8px;
+                        width: 8px;
+                        height: 8px;
+                        fit: preserve;
+                        viewbox-width: 8;
+                        viewbox-height: 8;
+                        commands: "M8 0V8H0A8 8 0 0 0 8 0Z";
+                        fill: CS.base;
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1phx;
+                        border-color: CS.card-line;
+                    }
+                }
+            }
+
+            // ---- the band: three equal columns, two 40 dp rows 6 dp apart ----
+            VerticalLayout {
+                height: 86px;
+                spacing: 6px;
+                // Row 1: Trim in | zoom to fit · LCD · top and tail | Trim out.
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 8px;
+                    Rectangle {
+                        // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                        // Close above the field it names.
+                        Text {
+                            x: 0;
+                            y: 4px;
+                            height: parent.height;
+                            vertical-alignment: bottom;
+                            text: info.in-title;
+                            font-size: 15px;
+                            font-weight: info.sections ? 600 : 400;
+                            // The section's own colour (Intro purple, Outro orange); Main in the spec's green.
+                            color: !info.sections ? CS.text2 : info.part == 1 ? CS.sec : info.part-colour;
+                        }
+                    }
+                    HorizontalLayout {
+                        // Exactly as wide as the transport (48 + 78 + 78 + 48 and three
+                        // 8 dp gaps), in both rows, with the trim columns sharing the rest
+                        // equally: it sits exactly in the middle (a third of the width was
+                        // 5 dp too narrow, and it spilled to the right).
+                        width: 276px;
+                        horizontal-stretch: 0;
+                        spacing: 8px;
+                        alignment: center;
+                        zoom-btn := CsButton {
+                            width: 48px;
+                            height: 40px;
+                            icon: Ic.zoom-fit;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: Theme.mac ? "Zoom to Fit" : "Zoom to fit";
+                            enabled: info.has-audio;
+                            clicked => {
+                                root.action("zoom-fit");
+                            }
+                        }
+                        // 164 dp, so this row (48 + 8 + 164 + 8 + 48) is exactly as wide as
+                            // the transport row below (48 + 78 + 78 + 48 and three 8 dp gaps):
+                            // Zoom and Top and tail stand right over Back and Stop.
+                        CsLcd {
+                            width: 164px;
+                            elapsed-text: root.elapsed-text;
+                            remaining-text: root.remaining-text;
+                            copy(t) => {
+                                root.copy-text(t);
+                            }
+                        }
+                        tt-btn := CsButton {
+                            width: 48px;
+                            height: 40px;
+                            icon: Ic.top-tail;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: Theme.mac ? "Top and Tail" : "Top and tail";
+                            enabled: info.has-audio;
+                            clicked => {
+                                root.action("top-and-tail");
+                            }
+                        }
+                    }
+                    Rectangle {
+                        // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                        Text {
+                            x: parent.width - self.width;
+                            y: 4px;
+                            height: parent.height;
+                            vertical-alignment: bottom;
+                            text: info.out-title;
+                            font-size: 15px;
+                            font-weight: info.sections ? 600 : 400;
+                            // The section's own colour (Intro purple, Outro orange); Main in the spec's green.
+                            color: !info.sections ? CS.text2 : info.part == 1 ? CS.sec : info.part-colour;
+                        }
+                    }
+                }
+                // Row 2: time · −|+ · set | transport | set · −|+ · time.
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                        spacing: 8px;
+                        alignment: start;
+                        in-time-field := CsTimeField {
+                            time: root.in-chars;
+                            enabled: info.has-audio;
+                            edit-text: root.in-time;
+                            editing <=> root.in-editing;
+                            draft <=> root.in-draft;
+                            typed(t) => {
+                                root.trim-typed("in", t);
+                            }
+                            done => {
+                                keys.focus();
+                            }
+                            clear => {
+                                root.action("in-clear");
+                            }
+                        }
+                        in-nudge := CsNudge {
+                            minus => {
+                                root.nudge("in", -0.01);
+                            }
+                            plus => {
+                                root.nudge("in", 0.01);
+                            }
+                        }
+                        in-set := CsButton {
+                            width: 40px;
+                            height: 40px;
+                            icon: Ic.set-playhead;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: "Set to playhead";
+                            clicked => {
+                                root.action("in-set");
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        // Exactly as wide as the transport (48 + 78 + 78 + 48 and three
+                        // 8 dp gaps), in both rows, with the trim columns sharing the rest
+                        // equally: it sits exactly in the middle (a third of the width was
+                        // 5 dp too narrow, and it spilled to the right).
+                        width: 276px;
+                        horizontal-stretch: 0;
+                        spacing: 8px;
+                        // Back and Stop 48 dp, Loop and Play 78 dp (board round 5), centred.
+                        alignment: center;
+                        back-btn := CsButton {
+                            height: 40px;
+                            width: 48px;
+                            icon: Ic.previous;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: "Back to start";
+                            clicked => {
+                                root.action("to-in");
+                            }
+                        }
+                        loop-btn := CsButton {
+                            height: 40px;
+                            width: 78px;
+                            icon: Ic.repeat;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: "Loop preview";
+                            on: info.transport-loop;
+                            clicked => {
+                                root.action("loop");
+                            }
+                        }
+                        play-btn := CsButton {
+                            height: 40px;
+                            width: 78px;
+                            icon: root.running ? Ic.pause : Ic.play;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: root.running ? "Pause" : "Play";
+                            primary: root.running;
+                            clicked => {
+                                root.action("play");
+                            }
+                        }
+                        stop-btn := CsButton {
+                            height: 40px;
+                            width: 48px;
+                            icon: Ic.stop;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: "Stop";
+                            clicked => {
+                                root.action("stop");
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        // One of three equal columns: no minimum of its own, so the layout shares the
+                        // width equally (reading the window's width here was a binding loop).
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 0;
+                        spacing: 8px;
+                        alignment: end;
+                        out-set := CsButton {
+                            width: 40px;
+                            height: 40px;
+                            icon: Ic.set-playhead;
+                            has-icon: true;
+                            icon-dp: 20px;
+                            label: "Set to playhead";
+                            clicked => {
+                                root.action("out-set");
+                            }
+                        }
+                        out-nudge := CsNudge {
+                            minus => {
+                                root.nudge("out", -0.01);
+                            }
+                            plus => {
+                                root.nudge("out", 0.01);
+                            }
+                        }
+                        out-time-field := CsTimeField {
+                            mirrored: true;
+                            time: root.out-chars;
+                            enabled: info.has-audio;
+                            edit-text: root.out-time;
+                            editing <=> root.out-editing;
+                            draft <=> root.out-draft;
+                            typed(t) => {
+                                root.trim-typed("out", t);
+                            }
+                            done => {
+                                keys.focus();
+                            }
+                            clear => {
+                                root.action("out-clear");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- the settings: one card, two columns of seven 32 dp rows on a 36 dp
+            // pitch, no header. The chevron on its top hairline hides it (the waveform
+            // takes the room) or shows it: a short slide and fade, nothing jarring.
+            Rectangle {
+                vertical-stretch: 0;
+                height: root.settings-shown ? 284px : 0px;
+                animate height { duration: 120ms; easing: ease-out; }
+                // Not clipped while open (a clip would soften what is inside); only the
+                // slide itself is clipped, as the card goes.
+                clip: !root.settings-shown || self.height < 284px;
+                card := Rectangle {
+                    y: 10px;
+                    // Seven 32 dp rows 4 dp apart, 14 above and 12 below.
+                    height: 274px;
+                    border-radius: 8px;
+                    border-width: 1phx;
+                    border-color: CS.card-line;
+                    background: CS.card;
+                    opacity: root.settings-shown ? 1 : 0;
+                    animate opacity { duration: 120ms; easing: ease-out; }
+                    // Hidden: gone, so nothing on it takes the keyboard or a screen reader.
+                    visible: root.settings-shown || self.opacity > 0;
+                    HorizontalLayout {
+                        padding-top: 14px;
+                        padding-bottom: 12px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 16px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            preferred-width: 0;
+                            min-width: 0;
+                            spacing: 4px;
+                    CsRow {
+                        label: "Output";
+                        CsDrop {
+                            value: info.output;
+                            warn: info.output-warn;
+                            open(x, y) => {
+                                root.choice-menu("output", x, y);
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: "Gain";
+                        CsBarBox {
+                            label: "Gain";
+                            minimum: -12;
+                            maximum: 12;
+                            step: 0.5;
+                            log-scale: false;
+                            value <=> root.gain;
+                            text: info.gain-text;
+                            changed(v) => {
+                                root.gain-changed(v);
+                            }
+                            reset => {
+                                root.reset("gain");
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: "Pan";
+                        CsBarBox {
+                            label: "Pan";
+                            minimum: -1;
+                            maximum: 1;
+                            step: 0.05;
+                            log-scale: false;
+                            value <=> root.pan;
+                            text: info.pan-text;
+                            changed(v) => {
+                                root.pan-changed(v);
+                            }
+                            reset => {
+                                root.reset("pan");
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: "Speed";
+                        CsBarBox {
+                            label: "Speed";
+                            minimum: 0.25;
+                            maximum: 4;
+                            step: 0.05;
+                            log-scale: true;
+                            value <=> root.speed;
+                            text: info.speed-text;
+                            changed(v) => {
+                                root.speed-changed(v);
+                            }
+                            reset => {
+                                root.reset("speed");
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: "Fades";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CsDrop {
+                                preferred-width: 0;
+                                prefix: "In";
+                                value: info.fade-in;
+                                open(x, y) => {
+                                    root.choice-menu("fade-in", x, y);
+                                }
+                            }
+                            CsDrop {
+                                preferred-width: 0;
+                                prefix: "Out";
+                                value: info.fade-out;
+                                open(x, y) => {
+                                    root.choice-menu("fade-out", x, y);
+                                }
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: Theme.mac ? "On Retrigger" : "On retrigger";
+                        CsDrop {
+                            value: info.retrigger;
+                            open(x, y) => {
+                                root.choice-menu("retrigger", x, y);
+                            }
+                        }
+                    }
+                    // Seconds between the trigger and the audio (the cart shows as
+                    // playing meanwhile).
+                    CsRow {
+                        label: Theme.mac ? "Play Delay" : "Play delay";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            // The column's full width (owner, 2026-11-27); a reason it
+                            // cannot be used shares the row.
+                            delay-field := LabelField {
+                                horizontal-stretch: 1;
+                                min-width: 0;
+                                spec: true;
+                                single-line: true;
+                                placeholder: "0.0 s";
+                                invalid: root.delay-error != "";
+                                text <=> root.delay-text;
+                                edited(t) => {
+                                    root.delay-edited(t);
+                                }
+                                accepted => {
+                                    root.ok();
+                                }
+                            }
+                            if root.delay-error != "": Text {
+                                text: root.delay-error;
+                                color: Theme.danger-text;
+                                vertical-alignment: center;
+                                font-size: 13px;
+                            }
+                        }
+                    }
+                        }
+                        Rectangle {
+                            width: 1phx;
+                            background: CS.card-line;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            preferred-width: 0;
+                            min-width: 0;
+                            spacing: 4px;
+                    CsRow {
+                        label: "Label";
+                        label-field := LabelField {
+                            spec: true;
+                            single-line: true;
+                            text <=> root.label-text;
+                            edited(t) => {
+                                root.label-edited(t);
+                            }
+                            accepted => {
+                                root.ok();
+                            }
+                        }
+                    }
+                    // Seven colours and the custom colour, spread across the row so the
+                    // custom colour ends exactly at its right edge; a wider window spreads
+                    // them further (they stay square).
+                    CsRow {
+                        label: "Colour";
+                        // Placed by hand, each on a whole pixel (spread gaps fall between
+                        // pixels at 150 %): the first at the left, the custom colour at the
+                        // right edge, the rest evenly between (32 dp squares).
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0;
+                            preferred-width: 0;
+                            property <int> n: info.swatches.length;
+                            for c[i] in info.swatches: CsSwatch {
+                                x: round(i * (parent.width - 32px) / parent.n / 1phx) * 1phx;
+                                y: 0;
+                                colour: c;
+                                chosen: i == info.colour;
+                                label: "Colour " + (i + 1);
+                                pressed => {
+                                    root.colour(i);
+                                }
+                            }
+                            CsCustomSwatch {
+                                x: round((parent.width - 32px) / 1phx) * 1phx;
+                                y: 0;
+                                colour: info.cart-color;
+                                picked: info.colour < 0;
+                                light: info.cart-light;
+                                pressed => {
+                                    root.pick-colour();
+                                }
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: "Group";
+                        CsDrop {
+                            value: info.group;
+                            open(x, y) => {
+                                root.choice-menu("group", x, y);
+                            }
+                        }
+                    }
+                    // Playback, On play and Trigger in one grid, so their columns line up
+                    // exactly under Loop | Play next | Hold (the label column and its 12 dp
+                    // gap as in the other rows: 94 + 6). Three equal columns (as the board),
+                    // whatever their text, so nothing moves when Learn turns to Cancel.
+                    GridLayout {
+                        spacing-horizontal: 6px;
+                        spacing-vertical: 4px;
+                        Text {
+                            width: 94px;
+                            row: 0;
+                            col: 0;
+                            text: "Playback";
+                            font-size: 13px;
+                            color: CS.text2;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+                        // With Sections on, Main loops: the cart's Loop is disabled.
+                        CsButton {
+                            row: 0;
+                            col: 1;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            text: "Loop";
+                            on: info.looping && !info.sections;
+                            enabled: !info.sections;
+                            clicked => {
+                                root.toggle("loop");
+                            }
+                        }
+                        CsButton {
+                            col: 2;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            text: Theme.mac ? "Play Next" : "Play next";
+                            on: info.play-next;
+                            clicked => {
+                                root.toggle("next");
+                            }
+                        }
+                        CsButton {
+                            col: 3;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            text: "Hold";
+                            on: info.hold;
+                            clicked => {
+                                root.toggle("hold");
+                            }
+                        }
+                        Text {
+                            row: 1;
+                            col: 0;
+                            text: Theme.mac ? "On Play" : "On play";
+                            font-size: 13px;
+                            color: CS.text2;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+                        Rectangle {
+                            row: 1; col: 1;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            // One half of the joined Page stop | All stop: it reaches into
+                            // the gap to meet the other half there.
+                            Rectangle {
+                                x: 0;
+                                width: parent.width + 3px;
+                                height: parent.height;
+                                border-top-left-radius: 4px;
+                                border-bottom-left-radius: 4px;
+                                border-top-right-radius: 0;
+                                border-bottom-right-radius: 0;
+                                border-width: 1phx;
+                                border-color: CS.ctl-line;
+                                background: info.stop-page && !info.stop-all ? CS.accent : pstop-ta.pressed ? CS.press(CS.ctl) : pstop-ta.has-hover ? CS.hover(CS.ctl) : CS.ctl;
+                                accessible-role: button;
+                                accessible-label: "Page stop";
+                                accessible-checkable: true;
+                                accessible-checked: info.stop-page && !info.stop-all;
+                                Text {
+                                    text: Theme.mac ? "Page Stop" : "Page stop";
+                                    color: info.stop-page && !info.stop-all ? CS.on-accent : CS.text;
+                                }
+                                pstop-ta := TouchArea {
+                                    clicked => {
+                                        root.toggle(info.stop-page && !info.stop-all ? "stop-none" : "stop-page");
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            col: 2;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            // One half of the joined Page stop | All stop: it reaches into
+                            // the gap to meet the other half there.
+                            Rectangle {
+                                x: -3px;
+                                width: parent.width + 3px;
+                                height: parent.height;
+                                border-top-left-radius: 0;
+                                border-bottom-left-radius: 0;
+                                border-top-right-radius: 4px;
+                                border-bottom-right-radius: 4px;
+                                border-width: 1phx;
+                                border-color: CS.ctl-line;
+                                background: info.stop-all ? CS.accent : astop-ta.pressed ? CS.press(CS.ctl) : astop-ta.has-hover ? CS.hover(CS.ctl) : CS.ctl;
+                                accessible-role: button;
+                                accessible-label: "All stop";
+                                accessible-checkable: true;
+                                accessible-checked: info.stop-all;
+                                Text {
+                                    text: Theme.mac ? "All Stop" : "All stop";
+                                    color: info.stop-all ? CS.on-accent : CS.text;
+                                }
+                                astop-ta := TouchArea {
+                                    clicked => {
+                                        root.toggle(info.stop-all ? "stop-none" : "stop-all");
+                                    }
+                                }
+                            }
+                        }
+                        CsButton {
+                            col: 3;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            text: "Mute";
+                            on: info.muted;
+                            clicked => {
+                                root.toggle("mute");
+                            }
+                        }
+                        Text {
+                            row: 2;
+                            col: 0;
+                            text: "Trigger";
+                            font-size: 13px;
+                            color: CS.text2;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+                        // The hotkey, the MIDI note (each with its ✕) and Learn, as quick
+                        // edit's: empty boxes when none is set; Learn turns to Cancel while it
+                        // waits, and the columns stay where they are.
+                        Rectangle {
+                            row: 2; col: 1;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            if info.hotkey != "": CsKey {
+                                width: parent.width;
+                                fill: true;
+                                text: info.hotkey;
+                                clear-label: "Clear hotkey";
+                                clear => {
+                                    root.action("clear-key");
+                                }
+                            }
+                            // None set: an empty box, as in quick edit.
+                            if info.hotkey == "": Rectangle {
+                                border-radius: 4px;
+                                background: CS.field;
+                                border-width: 1phx;
+                                border-color: CS.ctl-line;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 12px;
+                                    text: "Hotkey";
+                                    color: CS.text3;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            col: 2;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            if info.midi != "": CsKey {
+                                width: parent.width;
+                                fill: true;
+                                text: info.midi;
+                                clear-label: "Clear MIDI";
+                                clear => {
+                                    root.action("clear-midi");
+                                }
+                            }
+                            // None set: an empty box, as in quick edit.
+                            if info.midi == "": Rectangle {
+                                border-radius: 4px;
+                                background: CS.field;
+                                border-width: 1phx;
+                                border-color: CS.ctl-line;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 12px;
+                                    text: "MIDI";
+                                    color: CS.text3;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        CsButton {
+                            col: 3;
+                            height: 32px;
+                            min-width: 0;
+                            preferred-width: 0;
+                            horizontal-stretch: 1;
+                            text: info.learning ? "Cancel" : "Learn";
+                            clicked => {
+                                root.action("learn");
+                            }
+                        }
+                    }
+                    CsRow {
+                        label: "Notes";
+                        notes-field := LabelField {
+                            spec: true;
+                            single-line: true;
+                            text <=> root.notes-text;
+                            edited(t) => {
+                                root.notes-edited(t);
+                            }
+                        }
+                    }
+                        }
+                    }
+                }
+                // The chevron on the card's top hairline while it is shown (hidden, it
+                // sits on the footer's line instead, as the board shows).
+                if root.settings-shown: SettingsChevron {
+                    x: 16px;
+                    y: 0;
+                    shown: true;
+                    toggled => {
+                        root.settings-shown = false;
+                        // A field on the card that had the keyboard gives it back.
+                        keys.focus();
+                    }
+                }
+            }
+
+            // ---- the rest of the height, then the footer (1phx line, 12 dp, buttons) ----
+            VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 0px;
+                // 12 dp above the line as below it (8 from the layout, and 4 more), so the
+                // card's edge and the line sit evenly.
+                Rectangle {
+                    height: 4px;
+                }
+                Rectangle {
+                    height: 1phx;
+                    background: CS.card-line;
+                    // Settings hidden: the chevron that shows them, on this line.
+                    if !root.settings-shown: SettingsChevron {
+                        x: 16px;
+                        y: round(-10px / 1phx) * 1phx;
+                        shown: false;
+                        toggled => {
+                            root.settings-shown = true;
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 12px;
+                }
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 8px;
+                    alignment: end;
+                    if Theme.mac: CsButton {
+                        text: "Cancel";
+                        min-width: 96px;
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+                    CsButton {
+                        text: "OK";
+                        min-width: 96px;
+                        primary: true;
+                        bold: true;
+                        clicked => {
+                            root.ok();
+                        }
+                    }
+                    if !Theme.mac: CsButton {
+                        text: "Cancel";
+                        min-width: 96px;
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Main's options, under its chip; a press anywhere else closes them.
+    if root.menu-open && info.sections: TouchArea {
+        clicked => {
+            root.menu-open = false;
+        }
+    }
+    if root.menu-open && info.sections: Rectangle {
+        x: min(root.menu-x, root.width - self.width - 16px);
+        y: root.menu-y;
+        width: 360px;
+        height: menu.preferred-height;
+        border-radius: 8px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000060;
+        // Swallows presses on the panel itself.
+        TouchArea { }
+        // The beak, pointing up at Main's chip: the panel's colour over its top
+        // border, then the border's two sides.
+        Path {
+            x: clamp(root.menu-anchor - parent.x - 9px, 12px, parent.width - 30px);
+            y: -8px;
+            width: 18px;
+            height: 10px;
+            viewbox-width: 18;
+            viewbox-height: 10;
+            commands: "M0 9.5L9 0.5L18 9.5V10H0Z";
+            fill: Theme.card;
+        }
+        Path {
+            x: clamp(root.menu-anchor - parent.x - 9px, 12px, parent.width - 30px);
+            y: -8px;
+            width: 18px;
+            height: 10px;
+            viewbox-width: 18;
+            viewbox-height: 10;
+            commands: "M0 9.5L9 0.5L18 9.5";
+            stroke: Theme.card-border;
+            stroke-width: 1px;
+        }
+        menu := VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    width: 100px;
+                    text: Theme.mac ? "Outro Trigger" : "Outro trigger";
+                    color: Theme.weak-text;
+                    vertical-alignment: center;
+                }
+                Segments {
+                    labels: [Theme.mac ? "This Cart" : "This cart", Theme.mac ? "New Trigger" : "New trigger"];
+                    current: info.outro-own ? 1 : 0;
+                    chose(i) => {
+                        root.action(i == 1 ? "outro-new" : "outro-this");
+                    }
+                }
+            }
+            if info.outro-own: HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    width: 100px;
+                    text: "Trigger";
+                    color: Theme.weak-text;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    if info.outro-learning: Text {
+                        text: info.show-midi ? "Waiting for MIDI or key…" : "Waiting for a key…";
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        min-width: 0;
+                        horizontal-stretch: 1;
+                    }
+                    if !info.outro-learning && info.outro-key != "": KeyChip {
+                        text: info.outro-key;
+                        clear-label: "Clear the Outro trigger";
+                        clear => {
+                            root.action("clear-outro");
+                        }
+                    }
+                    if !info.outro-learning && info.outro-key == "": Text {
+                        text: "–";
+                        color: Theme.weak-text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    SysButton {
+                        y: (parent.height - self.height) / 2;
+                        text: info.outro-learning ? "Cancel" : "Learn";
+                        clicked => {
+                            root.action("learn-outro");
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    width: 100px;
+                    text: Theme.mac ? "Outro Starts" : "Outro starts";
+                    color: Theme.weak-text;
+                    vertical-alignment: center;
+                }
+                Segments {
+                    labels: [Theme.mac ? "End of Main" : "End of main", "Instantly"];
+                    current: info.outro-instant ? 1 : 0;
+                    chose(i) => {
+                        root.action(i == 1 ? "outro-instant" : "outro-end");
+                    }
+                }
+            }
+        }
+    }
+
+    // Icon-only buttons are named in a tip after a moment's hover, or on press and hold
+    // for Zoom to fit, Top and tail and Set to playhead (spec 9).
+    property <bool> tip-held: zoom-btn.held || tt-btn.held || in-set.held || out-set.held;
+    property <string> view-tip-text: zoom-btn.hovered || zoom-btn.held ? zoom-btn.label
+        : tt-btn.hovered || tt-btn.held ? tt-btn.label
+        : in-set.hovered || in-set.held ? in-set.label + " (I)"
+        : out-set.hovered || out-set.held ? out-set.label + " (O)"
+        : in-nudge.minus-hovered || out-nudge.minus-hovered ? "Earlier (−10 ms)"
+        : in-nudge.plus-hovered || out-nudge.plus-hovered ? "Later (+10 ms)"
+        : in-time-field.clear-hovered || out-time-field.clear-hovered ? "Clear"
+        : back-btn.hovered ? back-btn.label
+        : loop-btn.hovered ? loop-btn.label
+        : play-btn.hovered ? play-btn.label
+        : stop-btn.hovered ? stop-btn.label
+        : "";
+    property <length> view-tip-x: zoom-btn.hovered || zoom-btn.held ? zoom-btn.absolute-position.x
+        : tt-btn.hovered || tt-btn.held ? tt-btn.absolute-position.x
+        : in-set.hovered || in-set.held ? in-set.absolute-position.x
+        : out-set.hovered || out-set.held ? out-set.absolute-position.x
+        : in-nudge.minus-hovered || in-nudge.plus-hovered ? in-nudge.absolute-position.x
+        : out-nudge.minus-hovered || out-nudge.plus-hovered ? out-nudge.absolute-position.x
+        : in-time-field.clear-hovered ? in-time-field.absolute-position.x + 64px
+        : out-time-field.clear-hovered ? out-time-field.absolute-position.x + 64px
+        : back-btn.hovered ? back-btn.absolute-position.x
+        : loop-btn.hovered ? loop-btn.absolute-position.x
+        : play-btn.hovered ? play-btn.absolute-position.x
+        : stop-btn.absolute-position.x;
+    property <length> view-tip-y: zoom-btn.hovered || zoom-btn.held || tt-btn.hovered || tt-btn.held
+        ? zoom-btn.absolute-position.y + 40px : in-set.absolute-position.y + 40px;
+    property <bool> view-tip;
+    changed view-tip-text => {
+        root.view-tip = false;
+    }
+    Timer {
+        interval: root.tip-held ? 1ms : 600ms;
+        running: root.view-tip-text != "" && !root.view-tip;
+        triggered => {
+            root.view-tip = true;
+        }
+    }
+    if root.view-tip && root.view-tip-text != "": Rectangle {
+        x: clamp(root.view-tip-x - root.absolute-position.x, 4px, max(4px, root.width - self.width - 4px));
+        y: root.view-tip-y - root.absolute-position.y + 4px;
+        width: view-tip-label.preferred-width + 16px;
+        height: view-tip-label.preferred-height + 10px;
+        border-radius: 4px;
+        background: CS.card;
+        border-width: 1phx;
+        border-color: CS.ctl-line;
+        view-tip-label := Text {
+            x: 8px;
+            y: 5px;
+            text: root.view-tip-text;
+            color: Theme.text;
+            font-size: 12px;
+        }
+    }
+
+    // The file's whole name, after a moment's hover over it.
+    property <bool> name-tip;
+    Timer {
+        interval: 600ms;
+        running: name-hover.has-hover && !root.name-tip && info.name != "";
+        triggered => {
+            root.name-tip = true;
+        }
+    }
+    if root.name-tip && name-hover.has-hover: Rectangle {
+        x: clamp(file-name.absolute-position.x - root.absolute-position.x, 4px, max(4px, root.width - self.width - 4px));
+        y: file-name.absolute-position.y - root.absolute-position.y + file-name.height + 4px;
+        width: min(root.width - 8px, name-tip-text.preferred-width + 16px);
+        height: name-tip-text.preferred-height + 10px;
+        border-radius: 4px;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.panel-border;
+        name-tip-text := Text {
+            x: 8px;
+            width: parent.width - 16px;
+            text: info.name;
+            wrap: word-wrap;
+            color: Theme.text;
+            font-size: 12px;
+        }
+    }
+
+    // Copies text to the clipboard: put in a hidden field, selected, copied.
+    clip-field := TextInput {
+        visible: false;
+        width: 0;
+        height: 0;
+    }
+    function copy-text(t: string) {
+        clip-field.text = t;
+        clip-field.select-all();
+        clip-field.copy();
+    }
+
+    // The pop-up buttons' choices as a native menu (opened from Rust).
+    ctx := ContextMenuArea {
+        enabled: false;
+        Menu {
+            for it in root.popup-rows: MenuItem {
+                title: it.text;
+                enabled: it.enabled;
+                checkable: it.checked;
+                checked: it.checked;
+                activated => {
+                    root.popup-chosen(it.id);
+                }
+            }
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+}

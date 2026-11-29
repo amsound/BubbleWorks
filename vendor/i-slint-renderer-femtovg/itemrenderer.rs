@@ -104,6 +104,49 @@ pub struct GLItemRenderer<'a, R: femtovg::Renderer + TextureImporter> {
     metrics: RenderingMetrics,
 }
 
+/// Bubble: a rounded rectangle's path, kept between frames for the same size, corners
+/// and place on screen. femtovg keeps a path's tessellation (keyed by its transform),
+/// but Slint built a new path for every rectangle on every frame, so every rounded
+/// corner on the screen was tessellated again 30 times a second while carts played:
+/// the largest single cost found by profiling.
+fn cached_rect_path(
+    at: u64,
+    rect: PhysicalRect,
+    border_radius: PhysicalBorderRadius,
+) -> std::rc::Rc<femtovg::Path> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static PATHS: core::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<femtovg::Path>>> =
+            Default::default();
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    at.hash(&mut h);
+    for v in [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+        border_radius.top_left,
+        border_radius.top_right,
+        border_radius.bottom_right,
+        border_radius.bottom_left,
+    ] {
+        v.to_bits().hash(&mut h);
+    }
+    let key = h.finish();
+    PATHS.with(|paths| {
+        let mut paths = paths.borrow_mut();
+        // Shapes come and go (pages, windows, resizes): start again past a bound.
+        if paths.len() > 8192 {
+            paths.clear();
+        }
+        paths
+            .entry(key)
+            .or_insert_with(|| std::rc::Rc::new(rect_with_radius_to_path(rect, border_radius)))
+            .clone()
+    })
+}
+
 fn rect_with_radius_to_path(
     rect: PhysicalRect,
     border_radius: PhysicalBorderRadius,
@@ -171,6 +214,8 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         size: LogicalSize,
         _cache: &CachedRenderingData,
     ) {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Rect);
         let size = self.pixel_size(size);
         let geometry = PhysicalRect::from(size * self.scale_factor);
         if geometry.is_empty() {
@@ -195,6 +240,8 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         size: LogicalSize,
         _: &CachedRenderingData,
     ) {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Rect);
         let size = self.pixel_size(size);
         let Some(mut layout) = BorderRectLayout::new(rect, size, self.scale_factor) else {
             return;
@@ -224,13 +271,15 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         };
 
         let mut canvas = self.canvas.borrow_mut();
+        // Bubble: the paths are kept between frames (see `cached_rect_path`).
+        let at = canvas.transform().cache_key();
         if let Some(paint) = fill_paint {
             let background_path =
-                rect_with_radius_to_path(layout.background_rect, layout.background_radius);
+                cached_rect_path(at, layout.background_rect, layout.background_radius);
             canvas.fill_path(&background_path, &paint);
         }
         if let Some(border_paint) = border_paint {
-            let border_path = rect_with_radius_to_path(layout.border_rect, layout.border_radius);
+            let border_path = cached_rect_path(at, layout.border_rect, layout.border_radius);
             canvas.stroke_path(&border_path, &border_paint);
         }
     }
@@ -253,6 +302,7 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         size: LogicalSize,
         _cache: &CachedRenderingData,
     ) {
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Image);
         self.draw_image_impl(item_rc, image, size);
     }
 
@@ -263,6 +313,7 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         size: LogicalSize,
         _cache: &CachedRenderingData,
     ) {
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Text);
         sharedparley::draw_text(self, text, Some(self_rc), size, Some(self.text_layout_cache));
     }
 
@@ -272,10 +323,13 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         self_rc: &ItemRc,
         size: LogicalSize,
     ) {
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Text);
         sharedparley::draw_text_input(self, text_input, self_rc, size, self.text_layout_cache);
     }
 
     fn draw_path(&mut self, path: Pin<&items::Path>, item_rc: &ItemRc, size: LogicalSize) {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Path);
         let (offset, path_events) = match path.fitted_path_events(item_rc) {
             Some(offset_and_events) => offset_and_events,
             None => return,
@@ -411,6 +465,8 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         item_rc: &ItemRc,
         _size: LogicalSize,
     ) {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Shadow);
         if box_shadow.color().alpha() == 0
             || (box_shadow.blur() == LogicalLength::zero()
                 && box_shadow.offset_x() == LogicalLength::zero()
@@ -600,6 +656,7 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
         }
 
         if !clip_radius.is_zero() {
+            let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Layer);
             if let Some((layer_origin, layer_image)) =
                 i_slint_core::item_rendering::render_layer(self, item_rc)
                 && let Some(layer_image_size) = layer_image.size()
@@ -728,6 +785,8 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
     }
 
     fn draw_string(&mut self, string: &str, color: Color) {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Text);
         sharedparley::draw_text(
             self,
             std::pin::pin!((SharedString::from(string), Brush::from(color))),
@@ -738,6 +797,8 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
     }
 
     fn draw_image_direct(&mut self, image: i_slint_core::graphics::Image) {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Image);
         let target_size = LogicalSize::from_untyped(image.size().cast()) * self.scale_factor;
         if target_size.is_empty() {
             return;
@@ -909,6 +970,7 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GlyphRenderer for GLItemRendere
         y_offset: sharedparley::PhysicalLength,
         glyphs_it: &mut dyn Iterator<Item = parley::layout::Glyph>,
     ) {
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Glyphs);
         let font_id = font_cache::FONT_CACHE.with(|cache| cache.borrow_mut().font(font));
 
         let glyphs_it = glyphs_it.map(|glyph| femtovg::PositionedGlyph {
@@ -1028,7 +1090,11 @@ impl<'a, R: femtovg::Renderer + TextureImporter> LayerRenderer<'a> for GLItemRen
         let render_target = layer_image.as_render_target();
         let size = layer_image.size().unwrap_or_default();
         let previous_render_target = self.current_render_target();
-        let physical_origin = bounding_rect.origin.cast() * self.scale_factor;
+        // Bubble: the layer's origin on a whole pixel. The blit (`render_and_blend_layer`)
+        // rounds the origin with `f32::round`; drawing the contents at the unrounded origin
+        // put them half a pixel off the blit's grid (soft) whenever it was fractional, e.g.
+        // an 18 px shadow at 125 %. `round` is symmetric, so -round(o) == round(-o).
+        let physical_origin = (bounding_rect.origin.cast() * self.scale_factor).round();
 
         self.save_state();
         *self.state.last_mut().unwrap() = State {
@@ -1158,6 +1224,8 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GLItemRenderer<'a, R> {
     }
 
     fn render_and_blend_layer(&mut self, alpha_tint: f32, item_rc: &ItemRc) -> RenderingResult {
+        // Bubble: measurement only (`draw_profile`).
+        let _timer = crate::draw_profile::scope(crate::draw_profile::Kind::Layer);
         if let Some((layer_origin, layer_image)) =
             i_slint_core::item_rendering::render_layer(self, item_rc)
             && let Some(layer_size) = layer_image.size()
@@ -1315,6 +1383,14 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GLItemRenderer<'a, R> {
                 })
                 .map(ItemGraphicsCacheEntry::Texture)
                 .map(|cache_entry| {
+                    // Bubble: a plain colour is applied as the image is drawn (a tint,
+                    // below), not by rendering a coloured copy into a texture first: that
+                    // render-to-texture went wrong on Qualcomm's OpenGL-on-Direct3D 12
+                    // (icons glitched, then the window could no longer be presented).
+                    // Bubble's tinted images are drawn white, which a tint colours exactly.
+                    if matches!(item.colorize(), Brush::SolidColor(_)) {
+                        return cache_entry;
+                    }
                     self.colorize_image(cache_entry, item.colorize(), image_rendering, tiling)
                 })
             });
@@ -1331,7 +1407,10 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GLItemRenderer<'a, R> {
             // It's possible that our item cache contains an image but it's not colorized yet because it was only
             // placed there via the `image_size` function (which doesn't colorize). So we may have to invalidate our
             // item cache and try again.
-            if !cached_image.is_colorized_image() && !item.colorize().is_transparent() {
+            if !cached_image.is_colorized_image()
+                && !item.colorize().is_transparent()
+                && !matches!(item.colorize(), Brush::SolidColor(_))
+            {
                 self.graphics_cache.release(item_rc);
                 continue;
             }
@@ -1433,14 +1512,19 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GLItemRenderer<'a, R> {
                     (image_id, fit.clip_rect.origin.cast::<f32>(), buf_size)
                 };
             let tiled = fit.tiled.unwrap_or_default();
-            let fill_paint = femtovg::Paint::image(
+            // Bubble: a plain colorize colour as a tint (see where the texture is cached).
+            let tint = match item.colorize() {
+                Brush::SolidColor(c) => to_femtovg_color(&c),
+                _ => femtovg::Color::rgbaf(1.0, 1.0, 1.0, 1.0),
+            };
+            let fill_paint = femtovg::Paint::image_tint(
                 image_id,
                 -origin.x - tiled.x as f32,
                 -origin.y - tiled.y as f32,
                 texture_size.width,
                 texture_size.height,
                 0.0,
-                1.0,
+                tint,
             )
             .with_anti_alias(fit.source_to_target_x != 1. || fit.source_to_target_y != 0.);
 

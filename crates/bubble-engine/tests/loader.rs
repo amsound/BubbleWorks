@@ -168,3 +168,89 @@ fn tempfile_dir() -> PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     d
 }
+
+/// A 1 kHz tone at −6 dBFS, `secs` long, written as a WAV of `bits` at `rate`.
+fn tone_wav(path: &std::path::Path, rate: u32, bits: u16, secs: f32) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: rate,
+        bits_per_sample: bits,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    let full = (1i32 << (bits - 1)) as f32 - 1.0;
+    for n in 0..(rate as f32 * secs) as usize {
+        let v = (0.5 * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / rate as f32).sin() * full) as i32;
+        w.write_sample(v).unwrap();
+        w.write_sample(v).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn sixteen_bit_sources_stay_sixteen_bit_even_when_resampled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [(48_000, 16, true), (44_100, 16, true), (44_100, 24, false), (48_000, 24, false)];
+    for (rate, bits, sixteen) in cases {
+        let path = dir.path().join(format!("t-{rate}-{bits}.wav"));
+        tone_wav(&path, rate, bits, 0.5);
+        let (buf, info) =
+            bubble_engine::loader::load_for_engine_limited(&path, 48_000, u64::MAX).unwrap();
+        assert_eq!(buf.is_16_bit(), sixteen, "{rate} Hz {bits}-bit");
+        assert_eq!(info.sample_rate, rate);
+        // The level survives (about −6 dBFS peak), resampled or not.
+        let peak = (0..buf.frames()).map(|f| buf.sample(f * 2).abs()).fold(0.0f32, f32::max);
+        assert!((dbfs(peak) + 6.0).abs() < 0.3, "{rate} Hz {bits}-bit peak {} dBFS", dbfs(peak));
+    }
+}
+
+#[test]
+fn a_resampled_source_that_overshoots_full_scale_stays_float() {
+    // A full-scale 1 kHz square wave at 44.1 kHz: resampled to 48 kHz its edges ring
+    // past full scale, which 16-bit would clip.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("square.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(&path, spec).unwrap();
+    for n in 0..22_050 {
+        let v: i16 = if (n / 22) % 2 == 0 { i16::MAX } else { -i16::MAX };
+        w.write_sample(v).unwrap();
+        w.write_sample(v).unwrap();
+    }
+    w.finalize().unwrap();
+    let (buf, _) = bubble_engine::loader::load_for_engine_limited(&path, 48_000, u64::MAX).unwrap();
+    assert!(!buf.is_16_bit(), "overshoot must not be clipped into 16-bit");
+    let peak = (0..buf.frames()).map(|f| buf.sample(f * 2).abs()).fold(0.0f32, f32::max);
+    assert!(peak > 1.0, "the resampled peak is kept: {peak}");
+}
+
+#[test]
+fn twenty_four_bit_sources_stay_twenty_four_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    for rate in [48_000, 44_100] {
+        let path = dir.path().join(format!("t24-{rate}.wav"));
+        tone_wav(&path, rate, 24, 0.5);
+        let (buf, _) =
+            bubble_engine::loader::load_for_engine_limited(&path, 48_000, u64::MAX).unwrap();
+        assert!(buf.is_24_bit() && !buf.is_16_bit(), "{rate} Hz 24-bit kept as 24-bit");
+        assert_eq!(buf.bytes(), buf.len() as u64 * 3, "three bytes a sample");
+        let peak = (0..buf.frames()).map(|f| buf.sample(f * 2).abs()).fold(0.0f32, f32::max);
+        assert!((dbfs(peak) + 6.0).abs() < 0.3, "{rate} Hz 24-bit peak {} dBFS", dbfs(peak));
+    }
+}
+
+#[test]
+fn packed_24_bit_samples_read_back_exactly() {
+    use bubble_engine::buffer::SampleBuffer;
+    let vals = vec![0, 1, -1, 8_388_607, -8_388_608, 123_456, -654_321, 4_000_000];
+    let buf = SampleBuffer::from_interleaved_i24(48_000, 2, vals.clone());
+    for (i, v) in vals.iter().enumerate() {
+        assert_eq!(buf.sample(i), *v as f32 / 8_388_608.0, "sample {i}");
+        assert_eq!(buf.frame(i / 2).get(i % 2), *v as f32 / 8_388_608.0, "frame read {i}");
+    }
+}

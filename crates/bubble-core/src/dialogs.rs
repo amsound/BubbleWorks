@@ -77,6 +77,11 @@ impl FileDialogs {
         *self.busy.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A dialog is asked for or open.
+    pub fn in_progress(&self) -> bool {
+        !self.queue.is_empty() || self.is_open()
+    }
+
     /// Shows the next queued dialog (one at a time). Call from the UI thread.
     /// `parent` owns the dialog, so Windows shows it in front of Bubble rather than
     /// behind a (maximised) main window.
@@ -126,7 +131,7 @@ impl FileDialogs {
             Purpose::Open => {
                 let f = rfd::AsyncFileDialog::new()
                     .set_parent(parent)
-                    .add_filter("Bubble session or SpotOn session/package", OPEN_EXTS)
+                    .add_filter("BubbleWorks session or SpotOn session/package", OPEN_EXTS)
                     .pick_file();
                 Box::pin(async move {
                     f.await
@@ -162,12 +167,10 @@ impl FileDialogs {
             .expect("spawn dialog thread");
     }
 
-    /// Finished dialogs with at least one chosen path.
+    /// Finished dialogs, with the paths chosen (none when cancelled).
     pub fn poll(&mut self) -> Vec<(Purpose, Vec<PathBuf>)> {
-        self.rx
-            .try_iter()
-            .filter(|(_, paths)| !paths.is_empty())
-            .collect()
+        // Cancelled dialogs too (no paths), so a caller can end what waited on them.
+        self.rx.try_iter().collect()
     }
 }
 
@@ -188,6 +191,24 @@ fn block_on<F: Future>(f: F) -> F::Output {
         }
         thread::park();
     }
+}
+
+/// Opens a file in its usual app, or a web address in the browser.
+pub fn open(target: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(target).spawn();
+    // `start` is a cmd built-in; its first quoted argument is the window title.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes up.
+        let _ = std::process::Command::new("cmd")
+            .raw_arg(format!("/c start \"\" \"{target}\""))
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
 }
 
 /// Shows a file in the platform's file manager (Finder, Explorer), or opens its folder.
