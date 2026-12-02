@@ -1082,6 +1082,55 @@ fn converting_to_wav_keeps_the_trimmed_duration() {
     assert_eq!(state(&c, a), CartState::Playing);
 }
 
+/// A 2 s stereo tone at `path` (16-bit), for tests that need real audio.
+fn tone(path: &std::path::Path) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: SR,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for n in 0..SR as usize * 2 {
+        let s = ((n as f32 * 440.0 / SR as f32 * std::f32::consts::TAU).sin() * 16_000.0) as i16;
+        w.write_sample(s).unwrap();
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn a_removed_playing_cart_stops_at_once_and_an_undo_never_leaves_one_playing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    tone(&path);
+    let (mut c, mut m) = setup();
+    let cart = c.assign_file(0, 0, 0, &path).unwrap();
+    // A long fade-out, which a removal must not wait for.
+    c.edit_cart(cart, |x| x.fade_out = Some(bubble_project::FadeSpec::ms(1000)));
+    wait_ready(&mut c);
+    let silent = |o: &[f32]| o.iter().all(|s| s.abs() < 1e-6);
+
+    // Delete while playing: silent within the 2 ms ramp, not after a 1 s fade.
+    c.trigger(cart, TriggerSource::Mouse, None);
+    run(&mut c, &mut m, 960);
+    c.clear_cell(0, 0, 0);
+    run(&mut c, &mut m, 480);
+    assert!(silent(&run(&mut c, &mut m, 480)), "silent 10 ms after Delete");
+
+    // Undo brings it back; playing it and then redoing the delete takes the tile away:
+    // its audio must stop too (it played on with no tile).
+    assert!(c.undo());
+    wait_ready(&mut c);
+    c.trigger(cart, TriggerSource::Mouse, None);
+    run(&mut c, &mut m, 960);
+    run(&mut c, &mut m, 960);
+    assert!(!silent(&run(&mut c, &mut m, 480)), "playing again after the undo");
+    assert!(c.redo(), "redo the delete");
+    run(&mut c, &mut m, 480);
+    assert!(silent(&run(&mut c, &mut m, 480)), "silent after the redo took the tile away");
+}
+
 #[test]
 fn long_files_stream_with_a_head_at_each_in_point() {
     let dir = tempfile::tempdir().unwrap();

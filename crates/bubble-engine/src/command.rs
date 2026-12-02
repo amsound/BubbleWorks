@@ -27,6 +27,10 @@ pub enum FadeCurve {
     EqualPower,
     /// Linear in decibels from −60 dB.
     Exponential,
+    /// The S-curve: (1 − cos(π·t)) / 2 on the level, as the reference player's
+    /// sample-accurate "Log" fades: slow to leave full level, steep in the middle, a
+    /// soft tail into silence. Every cart fade uses it (D-69).
+    RaisedCosine,
 }
 
 /// A fade of a given length in frames at the engine sample rate.

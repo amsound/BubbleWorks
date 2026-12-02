@@ -74,6 +74,14 @@ pub static DRAW_TROUBLE_HOOK: std::sync::OnceLock<
 pub static MAY_RECREATE_HOOK: std::sync::OnceLock<fn(&i_slint_core::api::Window) -> bool> =
     std::sync::OnceLock::new();
 
+/// Bubble: called just before a winit window is first shown: every window, each time
+/// its winit window is made (also when it is remade after a drawing failure), but not
+/// when an existing one is shown again. The hook must decide which window it is for. The app may show it itself here (Windows: already maximised, in one step,
+/// where winit would show it and then maximise it); winit's own show that follows
+/// changes nothing then.
+pub static FIRST_SHOW_HOOK: std::sync::OnceLock<fn(&winit::window::Window)> =
+    std::sync::OnceLock::new();
+
 /// Bubble: a test aid. When set and it returns true for a window, that window's frame is
 /// reported as a drawing error instead of being drawn. Only asked once a first frame has
 /// been presented (the start-up fallback to another renderer is left alone).

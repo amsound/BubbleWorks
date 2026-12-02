@@ -24,6 +24,10 @@ marked `Bubble:`:
 `i-slint-backend-winit` is Slint's winit backend at 1.18.1, unchanged apart from the lines
 marked `Bubble:`:
 
+- `lib.rs` (`FIRST_SHOW_HOOK`), `winitwindowadapter.rs` (`set_visibility`): the app is
+  called just before each winit window is first shown (every window, also when remade), so
+  Bubble can show its main window already maximised in one step (winit shows a window,
+  then maximises it); the app's hook acts only once, for the main window.
 - `muda.rs`: when the menu bar keeps its layout, its native items are updated in place
   instead of the menu being rebuilt. The rebuild turned drawing off for the whole window
   on Windows (WM_SETREDRAW), which flashed it when drawn through Direct3D 12. When only

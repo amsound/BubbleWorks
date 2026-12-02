@@ -230,6 +230,10 @@ export component MainWindow inherits Window {
         }
         r * cols + c
     }
+    // The page tab at a point in the window (-1: none), for file drops.
+    public pure function tab-at(x: length, y: length) -> int {
+        bar.tab-at(x - bar.x, y - bar.y)
+    }
     public pure function cell-x(i: int) -> length {
         root.pixel(pad + mod(i, max(cols, 1)) * (tile-w + gap))
     }
@@ -581,7 +585,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    BottomBar {
+    bar := BottomBar {
         unit: 1px / root.scale;
         size: root.bar-size;
         plus-dashes: root.plus-dashes;

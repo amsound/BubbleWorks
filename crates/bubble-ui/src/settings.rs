@@ -808,17 +808,29 @@ const TYPEFACES: &[&str] = &[
     "Verdana",
     "Menlo",
 ];
+/// Windows: only the typefaces built into Bubble (ui/fonts), so a session looks the
+/// same on every machine; the first entry, the default, is Segoe UI Variable (Selawik
+/// where Windows does not have it).
 #[cfg(not(target_os = "macos"))]
 const TYPEFACES: &[&str] = &[
-    "Segoe UI",
-    "Segoe UI Bold",
-    "Arial",
-    "Arial Bold",
-    "Calibri",
-    "Tahoma",
-    "Verdana",
-    "Consolas",
+    "Atkinson Hyperlegible Next",
+    "Inter",
+    "Noto Sans",
+    "Selawik",
+    "Source Sans 3",
 ];
+
+/// The name of the face a session with no typeface of its own draws in.
+fn default_typeface() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return "System";
+    #[cfg(not(target_os = "macos"))]
+    if crate::fonts::segoe_variable() {
+        "Segoe UI Variable"
+    } else {
+        "Selawik"
+    }
+}
 
 /// Ending warnings offered (seconds; 0 = off).
 const WARNINGS: [f32; 9] = [0.0, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 30.0];
@@ -1072,7 +1084,7 @@ impl SessionSettings {
         w.set_scope(scope_text(s.binding_scope).into());
 
         let d = &s.display;
-        w.set_typeface(d.font.clone().unwrap_or_else(|| "System".into()).into());
+        w.set_typeface(d.font.clone().unwrap_or_else(|| default_typeface().into()).into());
         if self.shown_label != Some(d.label_size) {
             self.shown_label = Some(d.label_size);
             w.set_label_size(d.label_size);
@@ -1225,13 +1237,16 @@ impl SessionSettings {
             }
             "typeface" => {
                 let current = s.display.font.clone();
+                // The default, named after the face it draws; a session naming that
+                // same face (saved where it was not the default) ticks it too.
+                let default = default_typeface();
                 add(
                     SessionPick::Typeface(None),
-                    "System".into(),
+                    default.into(),
                     true,
-                    current.is_none(),
+                    current.as_deref().is_none_or(|c| c == default),
                 );
-                for f in TYPEFACES {
+                for f in TYPEFACES.iter().filter(|f| **f != default) {
                     add(
                         SessionPick::Typeface(Some(f.to_string())),
                         f.to_string(),

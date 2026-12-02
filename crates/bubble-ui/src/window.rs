@@ -34,33 +34,131 @@ pub fn place(ui: &MainWindow) -> Option<WindowPlace> {
 
 /// Opens the window where it was last closed (call before showing it).
 ///
-/// Windows: a window created maximised is shown, hidden and shown again (winit
-/// maximises it on creation with `ShowWindow(SW_MAXIMIZE)`, which shows it, then hides
-/// it because it is not visible yet; Slint shows it after its first frame). So a
-/// maximised window opens instead filling the screen's work area, not maximised, and
-/// `finish_restore` maximises it after the first frame and puts back the size it
-/// returns to.
+/// Windows: a window to open maximised is shown once, already maximised: it waits
+/// hidden at the size of the screen's work area, and `show_maximised` shows it with
+/// Windows' own placement call just before Slint first shows it (winit's own way shows
+/// the window, then maximises it, which flashed and could leave a maximised window
+/// drawn with a restored window's frame, B-065). It opens maximised even when the size
+/// to return to is unusable; that gets a default.
 pub fn restore_place(ui: &MainWindow, place: Option<WindowPlace>) {
+    let w = ui.window();
+    #[cfg(windows)]
+    if let Some(p) = place.filter(|p| p.maximized) {
+        let probe = if p.usable() {
+            p
+        } else {
+            WindowPlace {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+                maximized: true,
+            }
+        };
+        if let Some((x, y, width, height)) = work_area_at(&probe) {
+            w.set_position(slint::PhysicalPosition::new(x, y));
+            w.set_size(slint::PhysicalSize::new(width, height));
+            MAXIMISE_LATER.with(|m| m.set(Some(p)));
+            let _ = i_slint_backend_winit::FIRST_SHOW_HOOK.set(show_maximised);
+            return;
+        }
+    }
     let Some(p) = place.filter(WindowPlace::usable) else {
         first_place(ui);
         return;
     };
-    let w = ui.window();
-    #[cfg(windows)]
-    if p.maximized
-        && let Some((x, y, width, height)) = work_area_at(&p)
-    {
-        w.set_position(slint::PhysicalPosition::new(x, y));
-        w.set_size(slint::PhysicalSize::new(width, height));
-        MAXIMISE_LATER.with(|m| m.set(Some(p)));
-        return;
-    }
     w.set_size(slint::LogicalSize::new(p.w, p.h));
     w.set_position(slint::LogicalPosition::new(p.x, p.y));
     #[cfg(windows)]
     RESIZE_LATER.with(|r| r.set(Some((p.w, p.h))));
     if p.maximized {
         w.set_maximized(true);
+    }
+}
+
+/// Windows: called just before each window is first shown. Acts once, for the main
+/// window: it is the first window made (shown before the event loop starts), and it
+/// takes the waiting place; later windows find none and are left to winit. Shows it
+/// maximised in one step, with the place un-maximising returns to.
+#[cfg(windows)]
+fn show_maximised(ww: &winit::window::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Some(p) = MAXIMISE_LATER.with(|m| m.take()) else {
+        return;
+    };
+    // The frame (title bar, menu bar and borders) as it is now, unmaximised.
+    let (o, i) = (ww.outer_size(), ww.inner_size());
+    let frame = (
+        o.width.saturating_sub(i.width) as i32,
+        o.height.saturating_sub(i.height) as i32,
+    );
+    let placed = match ww.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => {
+            place_maximised(h.hwnd.get(), &p, frame, ww.scale_factor() as f32)
+        }
+        _ => false,
+    };
+    if placed {
+        bubble_core::log::info("window opened maximised");
+    } else {
+        // Winit's own way: it shows the window, then maximises it.
+        ww.set_maximized(true);
+    }
+}
+
+/// Windows: maximises the window (showing it if hidden) with the place un-maximising
+/// returns to: the saved place, or 85 % of the work area, centred, when the saved place
+/// is unusable or fills the screen (a size saved while Windows had stretched the window
+/// over the screen, with the keyboard cover off, B-065). Returns false if Windows
+/// refused.
+#[cfg(windows)]
+fn place_maximised(hwnd: isize, p: &WindowPlace, frame: (i32, i32), s: f32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMAXIMIZED, SetWindowPlacement, WINDOWPLACEMENT,
+    };
+    let hwnd = hwnd as _;
+    // SAFETY: the window's own handle; the structures are sized before use.
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut wp) == 0 {
+            return false;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let area = (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+            != 0)
+            .then_some(info.rcWork);
+        let fills = |r: &windows_sys::Win32::Foundation::RECT| {
+            p.w * s >= (r.right - r.left) as f32 * 0.97
+                && p.h * s >= (r.bottom - r.top) as f32 * 0.85
+        };
+        // The restore rectangle is in workspace coordinates; with the taskbar at the
+        // bottom or right they are screen coordinates, and Windows moves a window that
+        // would sit under a taskbar on the top or left itself.
+        match area {
+            Some(r) if !p.usable() || fills(&r) => {
+                let (w, h) = ((r.right - r.left) * 85 / 100, (r.bottom - r.top) * 85 / 100);
+                let (x, y) = (r.left + (r.right - r.left - w) / 2, r.top + (r.bottom - r.top - h) / 2);
+                wp.rcNormalPosition.left = x;
+                wp.rcNormalPosition.top = y;
+                wp.rcNormalPosition.right = x + w;
+                wp.rcNormalPosition.bottom = y + h;
+            }
+            _ => {
+                // The saved size is the inside of the window; the restore rectangle is
+                // its outside, so the frame is added.
+                wp.rcNormalPosition.left = (p.x * s) as i32;
+                wp.rcNormalPosition.top = (p.y * s) as i32;
+                wp.rcNormalPosition.right = (p.x * s) as i32 + (p.w * s) as i32 + frame.0;
+                wp.rcNormalPosition.bottom = (p.y * s) as i32 + (p.h * s) as i32 + frame.1;
+            }
+        }
+        wp.showCmd = SW_SHOWMAXIMIZED as u32;
+        SetWindowPlacement(hwnd, &wp) != 0
     }
 }
 
@@ -153,9 +251,6 @@ pub fn finish_restore(ui: &MainWindow) {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowPlacement, SW_SHOWMAXIMIZED, SetWindowPlacement, WINDOWPLACEMENT,
-        };
         // The menu bar is added once the window exists, and takes its height from the
         // drawing area: the window opened a menu bar's height short of its saved size,
         // and on some graphics drivers its surface kept the old height (a black band
@@ -167,6 +262,8 @@ pub fn finish_restore(ui: &MainWindow) {
         if let Some((width, height)) = FIRST_SIZE_LATER.with(|r| r.take()) {
             ui.window().set_size(slint::PhysicalSize::new(width, height));
         }
+        // Only if the window was shown some other way than `show_maximised` (it takes
+        // the place when it runs): maximised now, after the first frame.
         let Some(p) = MAXIMISE_LATER.with(|m| m.take()) else {
             return;
         };
@@ -176,11 +273,8 @@ pub fn finish_restore(ui: &MainWindow) {
             w.set_maximized(true);
             return;
         };
-        let hwnd = h.hwnd.get() as _;
-        let s = w.scale_factor();
-        // The saved size is the inside of the window; the restore rectangle is its
-        // outside, so add the frame (title bar and borders) as it is now, unmaximised.
-        let (fw, fh) = w
+        let hwnd = h.hwnd.get();
+        let frame = w
             .with_winit_window(|ww| {
                 let (o, i) = (ww.outer_size(), ww.inner_size());
                 (
@@ -189,33 +283,15 @@ pub fn finish_restore(ui: &MainWindow) {
                 )
             })
             .unwrap_or((0, 0));
-        // SAFETY: the window's own handle; WINDOWPLACEMENT is sized before use.
-        unsafe {
-            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            if GetWindowPlacement(hwnd, &mut wp) == 0 {
-                w.set_maximized(true);
-                return;
-            }
-            // The restore rectangle is in workspace coordinates; with the taskbar at
-            // the bottom or right they are screen coordinates, and Windows moves a
-            // window that would sit under a taskbar on the top or left itself.
-            wp.rcNormalPosition.left = (p.x * s) as i32;
-            wp.rcNormalPosition.top = (p.y * s) as i32;
-            wp.rcNormalPosition.right = (p.x * s) as i32 + (p.w * s) as i32 + fw;
-            wp.rcNormalPosition.bottom = (p.y * s) as i32 + (p.h * s) as i32 + fh;
-            wp.showCmd = SW_SHOWMAXIMIZED as u32;
-            // Without Windows' maximise animation (a half blink as the frame and the
-            // rounded corners change), on for this moment only.
-            set_transitions(hwnd as isize, false);
-            if SetWindowPlacement(hwnd, &wp) == 0 {
-                w.set_maximized(true);
-            }
-            let h = hwnd as isize;
-            slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
-                set_transitions(h, true)
-            });
+        // Without Windows' maximise animation (a half blink as the frame and the
+        // rounded corners change), on for this moment only.
+        set_transitions(hwnd, false);
+        if !place_maximised(hwnd, &p, frame, w.scale_factor()) {
+            w.set_maximized(true);
         }
+        slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
+            set_transitions(hwnd, true)
+        });
     }
     #[cfg(not(windows))]
     let _ = ui;
@@ -311,6 +387,8 @@ pub fn set_title_bar_theme(ui: &MainWindow, a: Appearance) {
             Appearance::Dark => Some(winit::window::Theme::Dark),
         })
     });
+    #[cfg(windows)]
+    set_menu_theme(a);
     #[cfg(target_os = "macos")]
     {
         use objc2::MainThreadMarker;
@@ -330,6 +408,89 @@ pub fn set_title_bar_theme(ui: &MainWindow, a: Appearance) {
         };
         let appearance = name.and_then(NSAppearance::appearanceNamed);
         NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
+    }
+}
+
+/// Windows: the drop-down and right-click menus follow Bubble's appearance (Windows
+/// otherwise draws every menu of a desktop program light). Windows has no documented
+/// way to ask for this; Explorer, Notepad++ and Chromium use these uxtheme.dll calls by
+/// number, which have stayed the same since Windows 10 1903. On older Windows, or if
+/// the calls are missing, the menus simply stay light.
+#[cfg(windows)]
+pub fn set_menu_theme(a: Appearance) {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    /// SetPreferredAppMode: 1 follow the system, 2 always dark, 3 always light.
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    /// FlushMenuThemes: menus drawn from now on use the new mode.
+    type FlushMenuThemes = unsafe extern "system" fn();
+    // Before 1903 the same number is another call with another meaning.
+    if windows_build() < 18362 {
+        return;
+    }
+    let mode = match a {
+        Appearance::System => 1,
+        Appearance::Dark => 2,
+        Appearance::Light => 3,
+    };
+    let name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+    // SAFETY: uxtheme.dll from the Windows folder only (never a copy beside the
+    // program); it stays loaded. The calls are looked up by their numbers and called
+    // with the arguments they take since 1903.
+    unsafe {
+        let lib = LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if lib.is_null() {
+            return;
+        }
+        if let Some(f) = GetProcAddress(lib, 135 as *const u8) {
+            let f =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(f);
+            f(mode);
+        }
+        if let Some(f) = GetProcAddress(lib, 136 as *const u8) {
+            let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemes>(f);
+            f();
+        }
+    }
+}
+
+/// Windows' build number (19045, 22631 ...), or 0 if it cannot be read.
+#[cfg(windows)]
+fn windows_build() -> u32 {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // RtlGetVersion tells the truth whatever the program's manifest says.
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+    type RtlGetVersion = unsafe extern "system" fn(*mut OsVersionInfo) -> i32;
+    let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll.dll is always loaded; the structure is sized before the call.
+    unsafe {
+        let lib = GetModuleHandleW(name.as_ptr());
+        if lib.is_null() {
+            return 0;
+        }
+        let Some(f) = GetProcAddress(lib, c"RtlGetVersion".as_ptr().cast()) else {
+            return 0;
+        };
+        let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersion>(f);
+        let mut v: OsVersionInfo = std::mem::zeroed();
+        v.size = std::mem::size_of::<OsVersionInfo>() as u32;
+        if f(&mut v) != 0 {
+            return 0;
+        }
+        v.build
     }
 }
 
@@ -727,6 +888,61 @@ fn tallest_allowed(parent: &slint::Window) -> f32 {
 
 /// The tallest a Settings or Session Settings window opens (its pages scroll beyond).
 const TOOL_MAX_HEIGHT: f32 = 720.0;
+
+/// Whether the window, not maximised, has its visible frame exactly on the work area of
+/// its screen (within 2 pixels): how Windows stretches windows in tablet posture. A
+/// window the owner has made big by hand is never exactly there. Always false elsewhere.
+pub fn stretched_over_screen(ui: &MainWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        };
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+        let Ok(RawWindowHandle::Win32(h)) =
+            ui.window().window_handle().window_handle().map(|h| h.as_raw())
+        else {
+            return false;
+        };
+        let hwnd = h.hwnd.get() as _;
+        // SAFETY: plain queries on the window's own handle; the structures are sized
+        // before the calls.
+        unsafe {
+            if IsZoomed(hwnd) != 0 {
+                return false;
+            }
+            let mut f: RECT = std::mem::zeroed();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut f as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            ) != 0
+            {
+                return false;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0
+            {
+                return false;
+            }
+            let r = info.rcWork;
+            let near = |a: i32, b: i32| (a - b).abs() <= 2;
+            near(f.left, r.left) && near(f.top, r.top) && near(f.right, r.right) && near(f.bottom, r.bottom)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ui;
+        false
+    }
+}
 
 /// The work area (the screen without the taskbar or Dock) of the monitor holding
 /// `win`, in logical points: (x, y, width, height).

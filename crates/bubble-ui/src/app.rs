@@ -217,6 +217,9 @@ pub struct App {
     refusals_logged: u32,
     /// Files dragged over the window, and files dropped (handled together).
     drag_hover: bool,
+    /// Files dragged over a page tab: which one, and since when (it comes to the front
+    /// after a moment, so they can be dropped on its carts).
+    drag_tab: Option<(usize, Instant)>,
     drops: Vec<PathBuf>,
     last_title: String,
     exited: bool,
@@ -233,6 +236,9 @@ pub struct App {
     /// The next refresh, chosen after each tick (input ticks too, so a cart that just
     /// started gets the playing rate at once, not after the idle interval).
     interval: Duration,
+    /// How finely the tiles' progress is drawn (see `show`), for working out when a
+    /// bar or dial next moves.
+    progress_steps: u32,
     last_tick: Instant,
     /// Until then, a stall is expected and not logged (a Cart Setup window being made).
     stall_expected_until: Option<Instant>,
@@ -245,6 +251,10 @@ pub struct App {
     /// The last input: the engine reports a cart as playing a moment after the press,
     /// so the window refreshes at the playing rate for a while after any input.
     last_input: Instant,
+    /// When another thread last woke the window (see `WAKE`).
+    last_wake: Instant,
+    /// The last update saw a cart playing.
+    was_playing: bool,
     /// A refresh is due once the input waiting now is taken in (see `act_soon`).
     refresh_due: bool,
     /// When something last played. Play Next starts the next cart as the last one
@@ -353,7 +363,14 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
         };
         let tick: Rc<dyn Fn()> = Rc::new(tick);
         let t2 = tick.clone();
-        WAKE.with(|w| *w.borrow_mut() = Some(Box::new(move || t2())));
+        let a2 = app.clone();
+        WAKE.with(|w| {
+            *w.borrow_mut() = Some(Box::new(move || {
+                // Woken by another thread (a hot key, MIDI, an engine event, a job).
+                with(&a2, |app| app.last_wake = Instant::now());
+                t2()
+            }))
+        });
         timer.start(slint::TimerMode::Repeated, IDLE, move || tick());
     }
     wire(&ui, &app);
@@ -487,6 +504,9 @@ impl Drop for EnableOnDrop {
         }
     }
 }
+
+/// Updates run so far (the graphics audit counts them: each is a wake-up).
+pub(crate) static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the renderer reports frames (the software one and Skia may not).
 static REPORTS_FRAMES: AtomicBool = AtomicBool::new(true);
@@ -1835,12 +1855,21 @@ fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                 act(&app, |a, _| a.drag_hover = true);
             }
             WindowEvent::HoveredFileCancelled => {
-                act(&app, |a, _| a.drag_hover = false);
+                act(&app, |a, _| {
+                    a.drag_hover = false;
+                    a.drag_tab = None;
+                });
             }
             WindowEvent::DroppedFile(p) => {
                 // One event per file; take them all together once they have arrived.
                 let p = p.clone();
-                with(&app, move |a| a.drops.push(p));
+                // Dropped: no longer hovering, so a hold over a tab can't switch the page
+                // in the moment before the drop is taken.
+                with(&app, move |a| {
+                    a.drops.push(p);
+                    a.drag_hover = false;
+                    a.drag_tab = None;
+                });
                 let a2 = app.clone();
                 slint::Timer::single_shot(Duration::from_millis(10), move || {
                     act(&a2, |a, i| a.finish_drop(i));
@@ -1851,6 +1880,11 @@ fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                 with(&app, move |a| {
                     if let Some(ui) = a.ui.upgrade() {
                         ui.global::<Theme>().set_system_dark(dark);
+                        // Menus following the system pick up its new mode.
+                        #[cfg(windows)]
+                        if matches!(a.prefs.appearance, bubble_core::prefs::Appearance::System) {
+                            window::set_menu_theme(a.prefs.appearance);
+                        }
                     }
                 });
             }
@@ -1941,6 +1975,7 @@ impl App {
             gate_shut_logged: false,
             refusals_logged: 0,
             drag_hover: false,
+            drag_tab: None,
             drops: Vec::new(),
             last_title: String::new(),
             exited: false,
@@ -1951,12 +1986,15 @@ impl App {
             accent: None,
             accent_read: None,
             interval: IDLE,
+            progress_steps: 0,
             last_tick: Instant::now(),
             stall_expected_until: None,
             load_since: None,
             reloading: None,
             timer: std::rc::Weak::new(),
             last_input: Instant::now(),
+            last_wake: Instant::now(),
+            was_playing: false,
             refresh_due: false,
             last_playing: Instant::now(),
         }
@@ -2045,6 +2083,7 @@ impl App {
     fn tick(&mut self) {
         let _phase = crate::stall::enter(crate::stall::Phase::Update);
         let Some(ui) = self.ui.upgrade() else { return };
+        TICKS.fetch_add(1, Ordering::Relaxed);
         if self.exited {
             return;
         }
@@ -2187,6 +2226,7 @@ impl App {
             self.save_open = false;
             self.save_chosen(choice, &mut intents);
         }
+        self.drag_over_tabs(&ui, &snap, &mut intents);
         if !intents.is_empty() {
             self.apply_intents(intents);
             snap = self.core.snapshot();
@@ -2223,31 +2263,31 @@ impl App {
             .runtime
             .values()
             .any(|r| matches!(r.state, Cs::Playing | Cs::Stopping));
-        if playing {
+        // While playing, and once more as the last cart stops: the 2 s tail below
+        // counts from the stop, however long the updates before it were apart.
+        if playing || self.was_playing {
             self.last_playing = Instant::now();
         }
+        self.was_playing = playing;
         self.interval = if self.drag_hover || self.setup.as_ref().is_some_and(|s| s.is_dragging()) {
             DRAGGING
-        } else if self.last_playing.elapsed() < Duration::from_secs(2)
-            || self.last_input.elapsed() < Duration::from_millis(600)
+        } else if self.last_input.elapsed() < Duration::from_millis(600)
+            // A hot key, MIDI or engine event: the audio thread applies a trigger a
+            // moment after it is sent, so the steady rate for a moment catches what it
+            // changed (a cart starting, a fade beginning, an Outro queued).
+            || self.last_wake.elapsed() < Duration::from_millis(250)
             // Cart Setup's meter falls, and its view follows scrolling, for a while after.
             || (self.setup.is_some() && self.last_input.elapsed() < Duration::from_secs(2))
+            // Just stopped: the tiles settle back.
+            || (!playing && self.last_playing.elapsed() < Duration::from_secs(2))
         {
             PLAYING
-        } else if snap.pending > 0
-            || self.core.job.is_some()
-            || self.core.is_preparing()
-            || self.core.opening.is_some()
-            || self.picker.is_open()
-        {
-            BUSY
-        } else if self.core.midi.active_recently(150) {
-            // Clears the MIDI activity light.
-            Duration::from_millis(200)
-        } else if self.place.pending() {
-            Duration::from_millis(500)
+        } else if playing {
+            // Only when something shown next changes (a countdown's next second, a bar's
+            // next pixel), not 30 times a second; anything sooner still wakes it.
+            self.playing_wake(&snap).min(self.other_wake(&snap))
         } else {
-            IDLE
+            self.other_wake(&snap)
         };
         if let Some(d) = audio_wake {
             self.interval = self.interval.min(d);
@@ -2466,6 +2506,18 @@ impl App {
 
         // Cart wall.
         let built = Instant::now();
+        // How finely a playing cart's progress is passed on: only as finely as it is
+        // drawn, so a tile is redrawn only when its bar or dial visibly moves; with the
+        // countdown only, just when its time changes, once a second (B-070).
+        let steps = match self.core.prefs.tile_progress {
+            // The bar: one step per device pixel of its width.
+            0 => (ui.invoke_cell_w() * ui.window().scale_factor()).round().max(1.0) as u32,
+            // The dial: 3° at a time. It is the figures' height across, so its edge is
+            // some 60 device pixels round: still under a pixel a step.
+            1 => 120,
+            _ => 0,
+        };
+        self.progress_steps = steps;
         let view = model::page_view(
             &self.core,
             snap,
@@ -2474,6 +2526,7 @@ impl App {
                 empty: self.cursor_empty,
                 copying,
             },
+            steps,
         );
         let built_done = Instant::now();
         // For the page change timing: how many labels the new page has, and how many
@@ -5419,9 +5472,15 @@ impl App {
         if window::restore_pending() {
             return;
         }
-        if let Some(p) = window::place(&ui)
-            && self.place.update(&mut self.core, p)
-        {
+        let Some(mut p) = window::place(&ui) else { return };
+        // A window whose frame is exactly the screen's work area without being
+        // maximised is one Windows has stretched over it (tablet posture, keyboard cover
+        // off): kept as maximised, so the size to restore to stays the last real one,
+        // not the whole screen (B-065).
+        if !p.maximized && window::stretched_over_screen(&ui) {
+            p.maximized = true;
+        }
+        if self.place.update(&mut self.core, p) {
             self.core.save_prefs();
         }
     }
@@ -5439,10 +5498,118 @@ impl App {
         });
     }
 
+    /// Apart from playing carts: how soon the next update is needed (loading, a job,
+    /// the MIDI light, a window place to save), else the idle second.
+    fn other_wake(&self, snap: &Snapshot) -> Duration {
+        if snap.pending > 0
+            || self.core.job.is_some()
+            || self.core.is_preparing()
+            || self.core.opening.is_some()
+            || self.picker.is_open()
+        {
+            BUSY
+        } else if self.core.midi.active_recently(150) {
+            // Clears the MIDI activity light.
+            Duration::from_millis(200)
+        } else if self.place.pending() {
+            Duration::from_millis(500)
+        } else {
+            IDLE
+        }
+    }
+
+    /// While carts play: how long until something shown changes. A countdown shows
+    /// whole seconds, so it changes once a second; a bar or dial moves a step at a
+    /// time; a cart turns red at the ending warning and stops at its end. The update
+    /// is timed for just after the next of those (one a second with the countdown
+    /// only, where it was 30). Triggers, MIDI and jobs wake it at once as before.
+    /// Things that move all the time keep the steady rate: Cart Setup (meters and
+    /// playhead), quick edit, a Speed Bar, a fade, a speed change.
+    fn playing_wake(&self, snap: &Snapshot) -> Duration {
+        if self.setup.is_some() || self.quick_edit.is_some() || !self.speed_bars.is_empty() {
+            return PLAYING;
+        }
+        let warn = self.core.prefs.ending_warning();
+        let mut next = IDLE.as_secs_f32();
+        let mut steps_next = f32::INFINITY;
+        // Only the carts on the page shown: starts and ends elsewhere come as events.
+        for (id, rt) in self.ids.iter().flatten().filter_map(|id| snap.runtime.get(id).map(|rt| (id, rt))) {
+            match rt.state {
+                Cs::Playing => {}
+                Cs::Stopping => return PLAYING,
+                _ => continue,
+            }
+            // Paused in Cart Setup: nothing moves.
+            if rt.speed < 0.005 {
+                continue;
+            }
+            let set = snap.project.cart(*id).map_or(1.0, |c| c.speed);
+            if rt.slowed || (rt.speed - set).abs() > 0.005 {
+                return PLAYING;
+            }
+            let (exact, step) = time_to_change(rt, self.progress_steps, warn);
+            next = next.min(exact);
+            steps_next = steps_next.min(step);
+        }
+        // Bar and dial steps share a steady 33 ms beat, so several carts' next pixels
+        // are drawn in one frame, not one frame each.
+        if steps_next.is_finite() {
+            static BEAT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let beat = PLAYING.as_secs_f64();
+            let phase = BEAT.get_or_init(Instant::now).elapsed().as_secs_f64() % beat;
+            let wait = ((phase + steps_next as f64) / beat).ceil() * beat - phase;
+            next = next.min(wait as f32);
+        }
+        // The Playout Log's playing rows count up on each wall-clock second.
+        if self.playout_log.is_some() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            next = next.min(1.0 - now.subsec_nanos() as f32 / 1e9);
+        }
+        // A few milliseconds after the change, so it has happened when this looks.
+        // Never more often than the steady rate (a cart held still, in its play delay
+        // or with its output lost, would otherwise give the same tiny wait each time).
+        Duration::from_secs_f32((next + 0.003).clamp(PLAYING.as_secs_f32(), IDLE.as_secs_f32()))
+    }
+
+    /// Files dragged over a page tab other than the one shown: held there for a moment,
+    /// that page comes to the front, as folders open under a drag in Explorer and
+    /// Finder. Not while the window is blocked (Cart Setup open) or a session is
+    /// loading, as a click would not.
+    fn drag_over_tabs(&mut self, ui: &MainWindow, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        const HOLD: Duration = Duration::from_millis(500);
+        let tab = (self.drag_hover && !ui.get_blocked() && !self.core.session_loading())
+            .then(|| window::pointer_in_window(ui))
+            .flatten()
+            .map(|(x, y)| ui.invoke_tab_at(x, y))
+            .and_then(|t| usize::try_from(t).ok())
+            .filter(|&t| t != snap.page && t < snap.project.pages.len());
+        self.drag_tab = match (tab, self.drag_tab) {
+            (Some(t), Some((held, since))) if t == held => {
+                if since.elapsed() >= HOLD {
+                    log_info(&format!("files held over page tab {}: shown", t + 1));
+                    // As a click on the tab would: it lands outside quick edit.
+                    if self.quick_edit.is_some() {
+                        self.close_quick_edit();
+                    }
+                    intents.push(Intent::SetPage(t));
+                    None
+                } else {
+                    Some((held, since))
+                }
+            }
+            (Some(t), _) => Some((t, Instant::now())),
+            (None, _) => None,
+        };
+    }
+
     /// Files dropped from Finder or Explorer: a session opens (or imports); audio is
-    /// assigned from the cell under the pointer, or the first empty cell.
+    /// assigned from the cell under the pointer, or the first empty cell: of the page
+    /// whose tab it is dropped on, else of the page shown.
     fn finish_drop(&mut self, intents: &mut Vec<Intent>) {
         self.drag_hover = false;
+        self.drag_tab = None;
         let dropped = std::mem::take(&mut self.drops);
         if self.core.session_loading() {
             return;
@@ -5473,11 +5640,20 @@ impl App {
         let target = at
             .map(|(x, y)| ui.invoke_cell_at(x, y))
             .and_then(|idx| self.cell_pos(idx));
+        // On a page tab: that page's first empty cells (not while the window is blocked,
+        // where a click on a tab does nothing either).
+        let page = at
+            .filter(|_| !ui.get_blocked())
+            .map(|(x, y)| ui.invoke_tab_at(x, y))
+            .and_then(|t| usize::try_from(t).ok())
+            .filter(|&t| t < snap.project.pages.len())
+            .unwrap_or(snap.page);
         log_info(&format!(
-            "{} file(s) dropped at {at:?}: cell {target:?}",
-            files.len()
+            "{} file(s) dropped at {at:?}: cell {target:?}, page {}",
+            files.len(),
+            page + 1
         ));
-        match target.or_else(|| first_empty_cell(&snap.project, snap.page)) {
+        match target.or_else(|| first_empty_cell(&snap.project, page)) {
             Some((p, r, c)) => self.core.assign_into_session(p, r, c, files),
             None => self.core.prompts.error = Some("This page is full.".into()),
         }
@@ -5538,6 +5714,33 @@ impl App {
 }
 
 /// Replaces only the rows that changed (all of them if the length changed).
+/// Seconds until a playing cart's tile next changes, as (the countdown's next whole
+/// second, shown rounded up as `fmt_clock` does, or the ending warning `warn` seconds
+/// before the end, or the end; its bar or dial's next step, `steps` of them, infinite
+/// when not drawn). Times are at the cart's current speed, as the countdown is.
+fn time_to_change(rt: &bubble_control::CartRuntime, steps: u32, warn: f32) -> (f32, f32) {
+    let left = rt.remaining_s.max(0.0);
+    // The countdown shows ceil(left − 1 ms): it changes when that crosses a whole second.
+    let t = (left - 1e-3).max(0.0);
+    let mut next = if t > 0.0 { t - t.floor() } else { left };
+    if next <= 0.0 {
+        next = 1.0;
+    }
+    next = next.min(left);
+    if left > warn {
+        next = next.min(left - warn);
+    }
+    let mut step = f32::INFINITY;
+    if steps > 0 && rt.duration_s > 0.0 {
+        let n = steps as f32;
+        let p = rt.progress.clamp(0.0, 1.0);
+        // Progress is rounded to the nearest step: the next one shows half way past.
+        let boundary = ((p * n + 0.5).floor() + 0.5) / n;
+        step = ((boundary - p) * rt.duration_s).max(0.0);
+    }
+    (next.max(0.0), step)
+}
+
 fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     if model.row_count() != rows.len() {
         model.set_vec(rows);
@@ -5595,3 +5798,49 @@ mod dashed_square_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wake_tests {
+    use super::time_to_change;
+    use bubble_control::{CartRuntime, CartState};
+
+    fn rt(remaining: f32, duration: f32) -> CartRuntime {
+        CartRuntime {
+            state: CartState::Playing,
+            remaining_s: remaining,
+            duration_s: duration,
+            progress: 1.0 - remaining / duration,
+            speed: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn countdown_wakes_just_as_its_second_changes() {
+        // 12.4 s left shows 13; it shows 12 once 12.001 s are left, 0.399 s from now.
+        let (t, step) = time_to_change(&rt(12.4, 60.0), 0, 3.0);
+        assert!((t - 0.399).abs() < 1e-3, "{t}");
+        // No bar or dial drawn: no step to wait for.
+        assert!(step.is_infinite());
+        // Never longer than a second, even right on a change.
+        assert!(time_to_change(&rt(12.001, 60.0), 0, 3.0).0 <= 1.0);
+    }
+
+    #[test]
+    fn the_ending_warning_and_the_end_come_first_when_sooner() {
+        // 2.7 s left with a 2.5 s warning: red in 0.2 s, before the next second (0.7 s).
+        let t = time_to_change(&rt(2.7, 60.0), 0, 2.5).0;
+        assert!((t - 0.2).abs() < 1e-3, "{t}");
+        // Nearly over: it wakes for the end.
+        assert!(time_to_change(&rt(0.0005, 60.0), 0, 3.0).0 <= 0.0005 + 1e-6);
+    }
+
+    #[test]
+    fn a_bar_wakes_for_its_next_pixel() {
+        // A 100 s cart on a 500-pixel bar: a pixel every 0.2 s, so never more than that.
+        let t = time_to_change(&rt(50.05, 100.0), 500, 3.0).1;
+        assert!(t <= 0.2 + 1e-3, "{t}");
+        assert!(t > 0.0);
+    }
+}
+

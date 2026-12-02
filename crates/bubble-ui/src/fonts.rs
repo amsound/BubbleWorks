@@ -26,19 +26,25 @@ pub fn prepare() -> &'static str {
 }
 
 /// Windows 11's UI face, Segoe UI Variable (Text optical size), where installed;
-/// Windows 10 has only Segoe UI.
+/// elsewhere (Windows 10) Selawik, built into Bubble (ui/fonts, SIL Open Font
+/// License), which Microsoft made to match Segoe UI's shapes and widths.
 #[cfg(not(target_os = "macos"))]
 pub fn prepare() -> &'static str {
+    if segoe_variable() {
+        "Segoe UI Variable Text"
+    } else {
+        "Selawik"
+    }
+}
+
+/// Whether Windows has Segoe UI Variable (Windows 11).
+#[cfg(not(target_os = "macos"))]
+pub fn segoe_variable() -> bool {
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-    if std::path::Path::new(&windir)
+    std::path::Path::new(&windir)
         .join("Fonts")
         .join("SegUIVar.ttf")
         .is_file()
-    {
-        "Segoe UI Variable Text"
-    } else {
-        "Segoe UI"
-    }
 }
 
 /// The monospaced face for readouts: Cascadia Mono, built into Bubble (ui/fonts, SIL

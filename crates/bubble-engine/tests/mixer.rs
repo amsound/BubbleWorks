@@ -236,6 +236,25 @@ fn a_cart_shorter_than_its_fade_out_still_sounds_and_a_stop_fades_from_where_it_
 }
 
 #[test]
+fn the_s_curve_leaves_full_level_slowly_and_tails_off_softly() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(1.0, 2000);
+    let fade = Fade {
+        frames: 1000,
+        curve: FadeCurve::RaisedCosine,
+    };
+    play(&mut h, 1, &buf, PlayParams { end_frame: Some(1000), fade_out: fade, ..Default::default() });
+    let out = render(&mut m, 1100);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    let s = |left: f32| 0.5 - 0.5 * (left / 1000.0 * std::f32::consts::PI).cos();
+    // A quarter in: still near full (a dB-linear fade would be at half by a tenth in).
+    assert!(l[250] > 0.84, "{}", l[250]);
+    assert!((l[500] - s(499.0)).abs() < 0.01, "half way: {}", l[500]);
+    assert!(l[750] < 0.16 && l[999] < 0.001, "{} {}", l[750], l[999]);
+}
+
+#[test]
 fn a_looping_cart_does_not_fade_at_its_out_point() {
     let (mut h, mut m) = engine(4);
     no_limiter(&mut h);

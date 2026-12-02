@@ -1392,7 +1392,7 @@ impl Setup {
         let (a, b) = self.trims();
         let (in_x, out_x) = (self.x_of(a), self.x_of(b));
         let mut fade = String::new();
-        // Every fade is logarithmic (D-68): drawn as that curve, level by height, in 24
+        // Every fade is the S-curve (D-69): drawn as that curve, level by height, in 24
         // steps from `x0` to `x1` (rising for a fade-in, falling for a fade-out).
         let curve = |x0: f32, x1: f32, rising: bool| {
             let mut p = String::new();
@@ -1405,18 +1405,30 @@ impl Setup {
             p
         };
         if has_audio {
-            if let Some(f) = self.draft.fade_in.filter(|f| f.ms > 0) {
-                let e = self.x_of((a + f.ms as f64 / 1000.0).min(b));
-                fade += &curve(in_x, e, true);
+            // Where the cart really fades: in where it starts, out into where it ends.
+            // In sections that is the start of the Intro (or Main) and the end of the
+            // Outro; with no Outro, Main loops and never fades out by itself. Not the
+            // edges of the section being edited (B-068).
+            let secs = |t: Trim| (t.in_frames as f64 / self.rate, (t.out_frames as f64 / self.rate).min(self.dur));
+            let (start, end) = match self.sections() {
+                Some(sec) => (
+                    Some(secs(sec.intro_on().unwrap_or(sec.main))),
+                    sec.outro_on().map(secs),
+                ),
+                None => (Some((a, b)), (!self.draft.looping).then_some((a, b))),
+            };
+            if let (Some(f), Some((s0, s1))) = (self.draft.fade_in.filter(|f| f.ms > 0), start) {
+                let e = self.x_of((s0 + f.ms as f64 / 1000.0).min(s1));
+                fade += &curve(self.x_of(s0), e, true);
             }
             let fo = self
                 .draft
                 .fade_out
                 .map_or(snap.project.settings.default_fade_out_ms, |f| f.ms);
             // A cart fades out into its own end as when it is stopped (not a loop).
-            if !self.draft.looping && fo > 0 {
-                let s = self.x_of((b - fo as f64 / 1000.0).max(a));
-                fade += &curve(s, out_x, false);
+            if let (true, Some((e0, e1))) = (fo > 0, end) {
+                let s = self.x_of((e1 - fo as f64 / 1000.0).max(e0));
+                fade += &curve(s, self.x_of(e1), false);
             }
         }
         win.set_fade_path(fade.into());
@@ -1772,15 +1784,11 @@ impl Setup {
     }
 }
 
-/// The engine's logarithmic fade (linear in dB from −60 dB, the floor pulled to 0) at
-/// `t` from 0 (silent) to 1 (full), for drawing; as `shape` in bubble-engine's mixer.
+/// The engine's fade (the S-curve, D-69) at `t` from 0 (silent) to 1 (full), for
+/// drawing; as `shape` with `FadeCurve::RaisedCosine` in bubble-engine's mixer.
 fn log_fade(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    if t <= 0.0 {
-        return 0.0;
-    }
-    let g = 10f32.powf(-3.0 * (1.0 - t));
-    ((g - 0.001) / 0.999).max(0.0)
+    0.5 - 0.5 * (t * std::f32::consts::PI).cos()
 }
 
 #[cfg(test)]

@@ -1882,6 +1882,11 @@ impl WinitWindowAdapter {
                 }
             }
 
+            // Bubble: the app may show the window itself the first time (see
+            // FIRST_SHOW_HOOK).
+            if !recreating_window && let Some(hook) = crate::FIRST_SHOW_HOOK.get() {
+                hook(&winit_window);
+            }
             winit_window.set_visible(true);
 
             // X11 and Windows discard what is drawn into a window that isn't mapped,

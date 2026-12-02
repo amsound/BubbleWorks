@@ -10,7 +10,7 @@ Shortcuts are shown for macOS; on Windows use Ctrl for ⌘ and Alt for ⌥. Wind
 |---|---|
 | Start | File → New Session… (⌘N): a name and a location (default the Bubble folder in your home folder, which cloud services do not sync). Creates `Name/Name.bubble` and `Name/Audio/`. |
 | Open anything | File → Open… (⌘O) takes BubbleWorks sessions, SpotOn sessions (`.dta`) and packages (`.pkg`). With a session open, a SpotOn file can be added to it (its pages are appended, its audio copied into Audio/) or opened as a new session. |
-| Add audio | Drop files on a cell (they land on the cell under the pointer), double-click an empty cell, or right-click → Assign. Every file is copied into the session's Audio folder first, so a session is always one self-contained folder. |
+| Add audio | Drop files on a cell (they land on the cell under the pointer; hold them over another page's tab for a moment and that page comes to the front, or drop them on the tab to fill its first empty cells), double-click an empty cell, or right-click → Assign. Every file is copied into the session's Audio folder first, so a session is always one self-contained folder. |
 | Save | ⌘S; File → Save Session As… makes a new session folder with copies of its audio. Session → Restore from Backup goes back to an earlier save. |
 | Play / stop | Click or touch a cart (again to stop, with its fade), or select it and Cart → Play (⌘P). Left-plays/right-stops can be chosen per computer in Settings ▸ General. |
 | Stop | **STOP ALL** in the page bar cuts everything immediately, as does Audio → Stop All Now (⌘. on a Mac, Ctrl+Shift+A on Windows); Audio → Stop All (fade) and **STOP PAGE** fade out. A fading cart shows a purple border. |

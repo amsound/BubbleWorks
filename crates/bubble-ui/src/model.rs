@@ -101,7 +101,9 @@ pub struct PageView {
     pub lives: Vec<TileLive>,
 }
 
-pub fn page_view(core: &Core, snap: &Snapshot, sel: &Selection) -> PageView {
+/// `steps`: how many steps a playing cart's progress is quantised to (as finely as it
+/// is drawn); 0 when it is not drawn (the countdown only), so it never changes.
+pub fn page_view(core: &Core, snap: &Snapshot, sel: &Selection, steps: u32) -> PageView {
     let Some(page) = snap.project.pages.get(snap.page) else {
         return PageView {
             rows: 1,
@@ -132,7 +134,7 @@ pub fn page_view(core: &Core, snap: &Snapshot, sel: &Selection) -> PageView {
             };
             let cart = &cell.cart;
             ids.push(Some(cart.id));
-            let (mut t, live) = tile(core, snap, cart, number, sel.cart == Some(cart.id));
+            let (mut t, live) = tile(core, snap, cart, number, sel.cart == Some(cart.id), steps);
             t.copying = copying;
             tiles.push(t);
             lives.push(live);
@@ -205,12 +207,22 @@ fn icon_model(icons: Vec<SharedString>) -> ModelRc<SharedString> {
     })
 }
 
+/// Progress (0 to 1) as one of `steps` steps; 0 when it is not drawn (`steps` 0).
+fn progress_step(progress: f32, steps: u32) -> f32 {
+    if steps == 0 {
+        return 0.0;
+    }
+    let n = steps as f32;
+    (progress.clamp(0.0, 1.0) * n).round() / n
+}
+
 fn tile(
     core: &Core,
     snap: &Snapshot,
     cart: &Cart,
     number: i32,
     selected: bool,
+    steps: u32,
 ) -> (Tile, TileLive) {
     let rt = snap.runtime.get(&cart.id).copied().unwrap_or_default();
     let mut bg = parse_rgb(cart.color.as_deref()).unwrap_or(DEFAULT_CART_COLOR);
@@ -288,8 +300,8 @@ fn tile(
         }
         .into(),
         repeating: rt.state == Cs::Playing && rt.section == bubble_control::VoiceSection::Main,
-        // Quantised, so a tile is redrawn only when its bar visibly moves.
-        progress: (rt.progress * 1000.0).round() / 1000.0,
+        // Quantised, so a tile is redrawn only when its bar or dial visibly moves.
+        progress: progress_step(rt.progress, steps),
         // The end coming: of the cart, not of its Intro.
         ending: !rt.looping
             && rt.section != bubble_control::VoiceSection::Intro
@@ -524,6 +536,19 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_passed_on_only_as_finely_as_drawn() {
+        // The countdown only: progress never changes, so nothing is redrawn for it.
+        assert_eq!(progress_step(0.37, 0), 0.0);
+        assert_eq!(progress_step(0.99, 0), 0.0);
+        // A 300-pixel bar: steps of 1/300, so two nearby values give the same step.
+        assert_eq!(progress_step(0.5, 300), progress_step(0.501, 300));
+        assert_ne!(progress_step(0.5, 300), progress_step(0.51, 300));
+        // Kept between 0 and 1.
+        assert_eq!(progress_step(1.2, 360), 1.0);
+        assert_eq!(progress_step(-0.1, 360), 0.0);
+    }
 
     #[test]
     fn colours_parse() {

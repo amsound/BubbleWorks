@@ -339,6 +339,15 @@ The app's name is BubbleWorks wherever people see it: window titles, message box
 A cart's fade-out applies whenever it stops: pressed to stop, or reaching its own end (its Out point, or the end of the file). It fades over its own fade-out time (or the session default), reaching silence at the end, and still counts as played to the end, so Play Next follows. A looping cart starts with its fade-in and fades out when stopped, but its loop point never fades in or out; a stopped loop keeps looping while its fade-out runs, so the fade is never cut short (this replaces the earlier rule that a fading loop ends at its Out point). The stored `fade_out_at_end` setting is not used.
 
 
-## D-68 Every fade is logarithmic — Accepted (engine, 2026-11-29)
+## D-68 Every fade is logarithmic — Replaced by D-69 (engine, 2026-11-29)
 
 All fades (in, out on stop, out at a cart's end, Stop All, Page and Group) use the logarithmic curve: linear in dB from −60 dB, the reference player's default law. Imported short clips with quick fades sounded wrong on the gentler equal-power curve used before. There is no setting; the curve stored with each fade is kept in the session but not used. The short anti-click ramps (a few ms) stay linear.
+
+## D-69 Every fade is the S-curve — Accepted (engine, 2026-12-02)
+
+Every fade uses a raised cosine on the level, (1 − cos(π·t)) / 2: slow to leave full level, steep in the middle, a soft tail into silence. This is the reference player's own shape for its sample-accurate "Log" fades (found by disassembly, and the curve its manual pictures). The curve linear in dB (D-68) dropped to half level in the first tenth of a fade, so fades sounded early and clipped the ends of songs. BubbleWorks applies the level to every sample (no 20 ms steps). No setting; the 2 ms safety ramp stays linear.
+
+
+## D-70 Built-in typefaces only — Accepted (interface, 2026-12-02)
+
+On Windows the interface and the default tile lettering are Segoe UI Variable (Windows 11), or Selawik where Windows does not have it (Windows 10); Selawik is Microsoft's open match for Segoe UI and is built in. A session's tile typeface can only be one of the faces built into BubbleWorks, all under the SIL Open Font License: Atkinson Hyperlegible Next, Inter, Noto Sans, Selawik and Source Sans 3, no weights offered: each is built in at semibold, the weight tile labels are drawn in (Selawik also regular and bold, for the interface). No fonts installed on the PC are offered, so a session looks the same on every machine. A session that already names another font keeps it and shows it in the list. macOS is unchanged for now.

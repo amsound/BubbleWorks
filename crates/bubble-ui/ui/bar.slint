@@ -394,6 +394,18 @@ export component BottomBar inherits Rectangle {
     // Where the dragged tab would end up in the list.
     property <int> drag-final: drag-to > drag-from ? drag-to - 1 : drag-to;
 
+    // The page tab at a point in the bar (-1: none), for files dragged over it.
+    public pure function tab-at(x: length, y: length) -> int {
+        if x < side || x >= tabs-end || y < 0 || y >= self.height {
+            return -1;
+        }
+        let i = floor((x - side) / step);
+        if i >= pages.length || x - side - i * step >= tab-w {
+            return -1;
+        }
+        return i;
+    }
+
     // On whole device pixels at any display scale (125%, 150%…), so edges and text
     // stay sharp.
     pure function snap(v: length) -> length {

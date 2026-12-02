@@ -24,7 +24,7 @@ enum Step {
     /// Play the Nth cart on the page shown (0-based).
     PlayAt(usize),
     StopAll,
-    /// The progress style: 0 bar, 1 clock.
+    /// The progress style: 0 bar, 1 clock, 2 countdown only.
     Progress(u8),
     /// A screenshot of the main window, or of an open window.
     Shot(&'static str),
@@ -129,6 +129,17 @@ fn script() -> Vec<Step> {
             CloseSettings,
             Wait(300),
         ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=setupmem: Cart Setup opened and closed five times, with time
+    // between, so a memory sampler outside can see whether each open gives back what it
+    // took (B-030).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("setupmem") {
+        let mut steps = vec![Wait(5000)];
+        for _ in 0..5 {
+            steps.extend([OpenSetup, Wait(4000), CloseSetup, Wait(5000)]);
+        }
+        steps.push(Wait(10000));
+        return steps;
     }
     // BUBBLE_AUDIT_SCRIPT=cartsetup: Cart Setup round 5 against its boards: dark with the
     // settings shown and hidden, light shown (cart-setup-r5-*.png).
@@ -290,6 +301,26 @@ fn script() -> Vec<Step> {
             CloseSpeedBar,
             Wait(300),
         ];
+    }
+    // BUBBLE_AUDIT_SCRIPT=progress: one cart, then six started (the short one ends at
+    // once, so five play through), playing in each progress style
+    // (bar, clock, countdown only), with frames, drawing time and processor use for
+    // each (B-070: the countdown only should cost least).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("progress") {
+        let mut s = vec![Wait(1500), Phase("idle", 4000)];
+        let phases = [
+            (1, ["1 cart, bar", "1 cart, clock", "1 cart, countdown"]),
+            (6, ["5 carts, bar", "5 carts, clock", "5 carts, countdown"]),
+        ];
+        for (n, names) in phases {
+            s.extend([Play(n), Wait(800)]);
+            for (p, name) in (0..).zip(names) {
+                s.extend([Progress(p), Wait(1200), Phase(name, 8000)]);
+            }
+            s.extend([StopAll, Wait(1500)]);
+        }
+        s.push(Progress(0));
+        return s;
     }
     if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("reopen") {
         return vec![
@@ -500,6 +531,7 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
         Step::Phase(name, ms) => {
             let cpu = crate::audit::cpu_time();
             let ui_cpu = crate::audit::thread_cpu_time();
+            let ticks = super::TICKS.load(Ordering::Relaxed);
             let start = Instant::now();
             with_audit(|a| {
                 a.frames = Some(Vec::new());
@@ -511,6 +543,7 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
                 let secs = start.elapsed().as_secs_f64();
                 let cpu = (crate::audit::cpu_time() - cpu).as_secs_f64();
                 let ui_cpu = (crate::audit::thread_cpu_time() - ui_cpu).as_secs_f64();
+                let ticks = super::TICKS.load(Ordering::Relaxed) - ticks;
                 with_audit(|a| {
                     let other = a.other_frames.take().unwrap_or_default();
                     let other_avg = if other.is_empty() { 0.0 } else { other.iter().sum::<f64>() / other.len() as f64 };
@@ -523,7 +556,8 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
                         "{{\"name\": {}, \"seconds\": {secs:.2}, \"frames\": {n}, \"fps\": {:.1}, \
                          \"draw_avg_ms\": {avg:.2}, \"draw_p95_ms\": {:.2}, \"draw_max_ms\": {:.2}, \
                          \"cpu_percent\": {:.1}, \"ui_cpu_percent\": {:.1}, \"other_cpu_percent\": {:.1}, \
-                         \"other_window_fps\": {:.1}, \"other_window_draw_ms\": {:.2}}}",
+                         \"other_window_fps\": {:.1}, \"other_window_draw_ms\": {:.2}, \
+                         \"updates_per_s\": {:.1}}}",
                         json(name),
                         n as f64 / secs,
                         pct(0.95),
@@ -532,7 +566,8 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
                         ui_cpu / secs * 100.0,
                         (cpu - ui_cpu).max(0.0) / secs * 100.0,
                         other.len() as f64 / secs,
-                        other_avg
+                        other_avg,
+                        ticks as f64 / secs
                     ));
                 });
                 run_step(me, steps, i + 1);

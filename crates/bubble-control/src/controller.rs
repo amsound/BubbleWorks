@@ -273,6 +273,9 @@ pub struct Controller {
     current_page: usize,
     log: VecDeque<LogEntry>,
     log_total: u64,
+    /// Carts sent a Play in the last moments: the engine's status may not show them
+    /// yet when an undo takes them away (`stop_orphans`).
+    recent_plays: Vec<(Uuid, std::time::Instant)>,
     /// The key or MIDI message being handled (see `handle_input`), for the log.
     input_name: Option<String>,
     log_rev: u64,
@@ -395,6 +398,7 @@ impl Controller {
             current_page: 0,
             log: VecDeque::new(),
             log_total: 0,
+            recent_plays: Vec::new(),
             input_name: None,
             log_rev: 0,
             learn: None,
@@ -1500,6 +1504,10 @@ impl Controller {
             if starts {
                 self.log_push(Some(cart), label, LogKind::Started(source));
             }
+            let now = std::time::Instant::now();
+            self.recent_plays
+                .retain(|(c, t)| *c != cart && now.duration_since(*t).as_millis() < 500);
+            self.recent_plays.push((cart, now));
             true
         } else {
             false
@@ -1558,6 +1566,16 @@ impl Controller {
             return None;
         }
         self.checkpoint("control");
+        let replaced = self.project.pages[page]
+            .cells
+            .iter()
+            .find(|c| c.row == row && c.col == col)
+            .map(|c| c.cart.id);
+        if let Some(old) = replaced {
+            // The cart it replaces stops at once (it went on sounding with no tile).
+            self.stop_cart(old, false);
+            self.forget_cart_bindings(old);
+        }
         let p = &mut Arc::make_mut(&mut self.project).pages[page];
         p.cells.retain(|c| !(c.row == row && c.col == col));
         let mut cart = Cart::new();
@@ -1606,13 +1624,13 @@ impl Controller {
             (None, Some(t)) => (at(t.in_frames), Some(at(t.out_frames))),
             (None, None) => (0, None),
         };
-        // Every fade is logarithmic (linear in dB, as the reference player's default
-        // law): imported short clips with quick fades sounded wrong on a gentler curve.
-        // The curve stored with a fade is kept in the session but not used (owner,
-        // 2026-11-29: no choice of curve).
+        // Every fade is the S-curve (raised cosine), the reference player's own shape
+        // for its "Log" fades (D-69): linear in dB dropped too soon and clipped the
+        // ends of songs. The curve stored with a fade is kept in the session but not
+        // used (owner: no choice of curve).
         let fade = |f: FadeSpec| Fade {
             frames: (f.ms as u64 * rate as u64 / 1000) as u32,
-            curve: FadeCurve::Exponential,
+            curve: FadeCurve::RaisedCosine,
         };
         let retrigger = match c.retrigger.unwrap_or(s.default_retrigger) {
             Retrigger::Restart => bubble_engine::Retrigger::Restart,
@@ -2148,6 +2166,10 @@ impl Controller {
     }
 
     fn after_history_change(&mut self) {
+        // An undo or redo can take away a cart that is playing (undo of a paste, redo of
+        // a delete): it stops at once, or it would play on with no tile to stop it
+        // (B-067).
+        self.stop_orphans();
         self.last_checkpoint = None;
         self.mark_dirty();
         self.current_page = self
@@ -2239,7 +2261,8 @@ impl Controller {
             .find(|c| c.row == row && c.col == col)
             .map(|c| c.cart.id);
         if let Some(old) = replaced {
-            self.stop_cart(old, true);
+            // Removed: stopped at once, not faded (owner, B-067).
+            self.stop_cart(old, false);
             self.forget_cart_bindings(old);
         }
         let p = &mut Arc::make_mut(&mut self.project).pages[page];
@@ -2552,7 +2575,8 @@ impl Controller {
             return;
         };
         let cart = p.cells.remove(i).cart.id;
-        self.stop_cart(cart, true);
+        // Removed (Cut, Delete, Clear …): stopped at once, not faded (owner, B-067).
+        self.stop_cart(cart, false);
         self.forget_cart_bindings(cart);
         Arc::make_mut(&mut self.project).prune_unused_assets();
         self.mark_dirty();
@@ -3178,6 +3202,38 @@ impl Controller {
     }
 
     // ----- helpers --------------------------------------------------------
+
+    /// Stops at once every voice whose cart is no longer in the session: those the
+    /// engine shows, and those sent a Play too recently for its status to show yet.
+    fn stop_orphans(&mut self) {
+        let mut gone: Vec<CartKey> = Vec::new();
+        let by_key = &self.by_key;
+        let project = &self.project;
+        self.for_each_voice(|v| {
+            let orphan = by_key
+                .get(&v.cart.0)
+                .is_none_or(|id| project.cart(*id).is_none());
+            if orphan && !gone.contains(&v.cart) {
+                gone.push(v.cart);
+            }
+        });
+        let now = std::time::Instant::now();
+        self.recent_plays
+            .retain(|(_, t)| now.duration_since(*t).as_millis() < 500);
+        for (id, _) in &self.recent_plays {
+            if self.project.cart(*id).is_none()
+                && let Some(k) = self.keys.get(id)
+                && !gone.contains(k)
+            {
+                gone.push(*k);
+            }
+        }
+        for key in gone {
+            self.send(EngineCommand::Kill {
+                target: StopTarget::Cart(key),
+            });
+        }
+    }
 
     fn rebuild_keys(&mut self) {
         let ids: Vec<Uuid> = self.project.carts().map(|(_, c)| c.cart.id).collect();

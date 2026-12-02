@@ -24,6 +24,21 @@ ASSETS = [
     ("Cascadia Mono (font)", "2407.24", "OFL-1.1",
      "https://github.com/microsoft/cascadia-code",
      "crates/bubble-ui/ui/fonts/CascadiaMono-OFL.txt"),
+    ("Selawik (font)", "1.01", "OFL-1.1",
+     "https://github.com/microsoft/Selawik",
+     "crates/bubble-ui/ui/fonts/Selawik-OFL.txt"),
+    ("Atkinson Hyperlegible Next (font)", "2.001", "OFL-1.1",
+     "https://github.com/googlefonts/atkinson-hyperlegible-next",
+     "crates/bubble-ui/ui/fonts/AtkinsonHyperlegibleNext-OFL.txt"),
+    ("Inter (font)", "4.000", "OFL-1.1",
+     "https://github.com/rsms/inter",
+     "crates/bubble-ui/ui/fonts/Inter-OFL.txt"),
+    ("Noto Sans (font)", "2.015", "OFL-1.1",
+     "https://github.com/notofonts/latin-greek-cyrillic",
+     "crates/bubble-ui/ui/fonts/NotoSans-OFL.txt"),
+    ("Source Sans 3 (font)", "3.052", "OFL-1.1",
+     "https://github.com/adobe-fonts/source-sans",
+     "crates/bubble-ui/ui/fonts/SourceSans3-OFL.txt"),
 ]
 
 

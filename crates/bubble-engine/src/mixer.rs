@@ -90,6 +90,7 @@ fn shape(curve: FadeCurve, t: f32) -> f32 {
     match curve {
         FadeCurve::Linear => t,
         FadeCurve::EqualPower => (t * FRAC_PI_2).sin(),
+        FadeCurve::RaisedCosine => 0.5 - 0.5 * (t * std::f32::consts::PI).cos(),
         FadeCurve::Exponential => {
             if t <= 0.0 {
                 0.0
@@ -538,7 +539,7 @@ impl Mixer {
                         let f = fade.unwrap_or(v.fade_out);
                         v.pending_reason = EndReason::Stopped;
                         // A fade of the safety ramp's length or less is that ramp: linear
-                        // (a logarithmic one this short would drop at once and click).
+                        // (a shaped fade this short is just a click guard).
                         let curve = if f.frames <= kill { FadeCurve::Linear } else { f.curve };
                         v.env.release(f.frames.max(kill), curve);
                     }
