@@ -63,12 +63,20 @@ Settings ▸ Audio sets up outputs; the [user guide](docs/user-guide.md) covers 
 
 <table>
   <tr>
-    <td><img src="docs/images/cart-setup-mac.png" alt="Cart Setup"></td>
-    <td><img src="docs/images/settings-windows.png" alt="Settings"></td>
+    <td><img src="docs/images/cart-setup-light.png" alt="Cart Setup, light appearance, a cart playing"></td>
+    <td><img src="docs/images/cart-setup-dark.png" alt="Cart Setup, dark appearance, a cart playing"></td>
   </tr>
   <tr>
     <td align="center">Cart Setup</td>
-    <td align="center">Settings</td>
+    <td align="center">Cart Setup, dark</td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/quick-edit-light.png" alt="Quick edit, light appearance"></td>
+    <td><img src="docs/images/quick-edit-dark.png" alt="Quick edit, dark appearance"></td>
+  </tr>
+  <tr>
+    <td align="center">Quick edit</td>
+    <td align="center">Quick edit, dark</td>
   </tr>
 </table>
 
