@@ -17,6 +17,14 @@ import { Theme, TextCommand, SysButton, PopButton, PopupRow, Clock, SetupSlider 
 import { LabelField, FieldRow, Card, Toggle, KeyChip } from "quickedit.slint";
 import { CS, Ic, IconFiles, SvgIcon, CsButton, CsNudge, CsTimeField, CsLcd, CsDrop, CsSlider, CsSegments, CsKey, CsSwatch, CsCustomSwatch, CsDashed, CsCard, CsRow, CsBarBox } from "cs.slint";
 
+// One bar of the meter: level and hold, 0 (−60 dBFS) to 1 (0 dBFS); the hold mark
+// takes its zone's colour.
+export struct MeterBar {
+    level: float,
+    hold: float,
+    hold-colour: color,
+}
+
 // A time on the ruler.
 export struct WaveMark {
     x: length,
@@ -446,14 +454,9 @@ export component CartSetupWindow inherits Window {
     in property <string> remaining-text;
     in property <length> cursor-x: -100px;
     in property <length> playhead-x: -100px;
-    // The meter: level and hold per channel, 0 (−60 dBFS) to 1 (0 dBFS); each hold
-    // mark takes its zone's colour.
-    in property <float> level-l;
-    in property <float> level-r;
-    in property <float> hold-l;
-    in property <float> hold-r;
-    in property <color> hold-l-colour;
-    in property <color> hold-r-colour;
+    // The meter: one bar per channel of the cart's output (one wide bar for mono, two
+    // for stereo, six side by side for 5.1), after gain and pan.
+    in property <[MeterBar]> meter;
     // Transport readouts and state (one string per character, see Clock).
     in property <[string]> elapsed;
     in property <[string]> remaining;
@@ -969,31 +972,34 @@ export component CartSetupWindow inherits Window {
                             width: 1phx;
                             background: CS.card-line;
                         }
-                        // Meter: two bars, a hold mark on each.
+                        // Meter: a bar per output channel, a hold mark on each.
                         Rectangle {
-                            width: 36px;
+                            // 32 wide with 4 padding: the box, the mono bar and the six
+                            // 5.1 bars land on multiples of 4, whole physical pixels at
+                            // 100–200 % (stereo's two 10-wide bars at 100, 150, 200 %).
+                            width: 32px;
                         HorizontalLayout {
-                            padding: 6px;
+                            padding: 4px;
                             padding-top: 8px;
                             padding-bottom: 8px;
-                            spacing: 4px;
+                            // Six bars for 5.1 make one block, square, with no gaps
+                            // (24 inside: 4 each).
+                            spacing: root.meter.length > 2 ? 0px : 4px;
                             // Green to −18 dBFS (half way up), orange to −10 (three
                             // quarters), red above: each bar lit up to its level, in solid
                             // zones with hard edges. No clip and no gradient: a rounded clip
                             // was drawn off-screen and pasted back (soft at 150 %).
-                            for ch in [
-                                { level: root.level-l, hold: root.hold-l, hold-colour: root.hold-l-colour },
-                                { level: root.level-r, hold: root.hold-r, hold-colour: root.hold-r-colour },
-                            ]: bar := Rectangle {
-                                border-radius: 3px;
+                            for ch in root.meter: bar := Rectangle {
+                                property <length> r: root.meter.length > 2 ? 0px : 3px;
+                                border-radius: bar.r;
                                 background: CS.text.transparentize(90%);
                                 property <float> lv: clamp(ch.level, 0, 1);
                                 // Green, from the bottom (its lower corners round with the bar).
                                 Rectangle {
                                     y: parent.height * (1 - min(bar.lv, 0.5));
                                     height: parent.height * min(bar.lv, 0.5);
-                                    border-bottom-left-radius: 3px;
-                                    border-bottom-right-radius: 3px;
+                                    border-bottom-left-radius: bar.r;
+                                    border-bottom-right-radius: bar.r;
                                     background: #30d158;
                                 }
                                 Rectangle {
@@ -1004,8 +1010,8 @@ export component CartSetupWindow inherits Window {
                                 Rectangle {
                                     y: parent.height * (1 - bar.lv);
                                     height: parent.height * clamp(bar.lv - 0.75, 0, 0.25);
-                                    border-top-left-radius: bar.lv > 0.99 ? 3px : 0px;
-                                    border-top-right-radius: bar.lv > 0.99 ? 3px : 0px;
+                                    border-top-left-radius: bar.lv > 0.99 ? bar.r : 0px;
+                                    border-top-right-radius: bar.lv > 0.99 ? bar.r : 0px;
                                     background: #ff453a;
                                 }
                                 Rectangle {

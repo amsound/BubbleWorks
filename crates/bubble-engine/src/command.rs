@@ -199,6 +199,14 @@ pub enum EngineCommand {
     },
     /// Turn looping on/off for playing voices (REF "Loop+").
     SetLoop { cart: CartKey, looping: bool },
+    /// New fades for a cart's playing voices (an edit while it plays): the fade into
+    /// its end follows at once; a fade-in still running carries on from its level
+    /// over what is left of the new length.
+    SetFades {
+        cart: CartKey,
+        fade_in: Fade,
+        fade_out: Fade,
+    },
     /// Move a cart's playing voice to `frame` (buffer frames, kept within its In and
     /// Out). The old position fades out over ~2 ms while a copy of the voice fades in
     /// at the new one, so the jump does not click; gain, speed (including paused),
@@ -217,7 +225,16 @@ pub enum EngineCommand {
     SetMaster { gain: f32 },
     /// Enable/disable the output safety limiter.
     SetLimiter { enabled: bool },
+    /// Which limiter each device channel belongs to: one per Bubble output, so a loud
+    /// output never turns down another on the same device. `groups[c]` is channel c's
+    /// limiter (channels past the array share the last entry's). All 0 (the default):
+    /// one limiter for the whole device.
+    SetLimiterGroups { groups: [u8; LIMIT_CHANNELS] },
 }
+
+/// Device channels [`EngineCommand::SetLimiterGroups`] can place, one limiter each at
+/// most.
+pub const LIMIT_CHANNELS: usize = 64;
 
 impl EngineCommand {
     /// A copy for another engine. `None` for a Play with a stream, which only one
@@ -272,6 +289,15 @@ impl EngineCommand {
                 cart: *cart,
                 looping: *looping,
             },
+            SetFades {
+                cart,
+                fade_in,
+                fade_out,
+            } => SetFades {
+                cart: *cart,
+                fade_in: *fade_in,
+                fade_out: *fade_out,
+            },
             Seek { cart, frame } => Seek {
                 cart: *cart,
                 frame: *frame,
@@ -283,6 +309,7 @@ impl EngineCommand {
             },
             SetMaster { gain } => SetMaster { gain: *gain },
             SetLimiter { enabled } => SetLimiter { enabled: *enabled },
+            SetLimiterGroups { groups } => SetLimiterGroups { groups: *groups },
         })
     }
 }

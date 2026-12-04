@@ -20,7 +20,26 @@ impl std::fmt::Display for Issue {
     }
 }
 
+/// The most rows a session file may hold: older sessions were allowed 16 and still
+/// open, though a grid is now set up to `MAX_ROWS`.
 pub const MAX_GRID: u16 = 16;
+/// The largest grid that can be set up: 20 columns by 10 rows (200 carts a page).
+pub const MAX_COLS: u16 = 20;
+pub const MAX_ROWS: u16 = 10;
+/// The most pages a session can be given, so the page bar never has to scroll (older
+/// or imported sessions with more still open).
+pub const MAX_PAGES: usize = 12;
+
+/// The largest grid a page of `rows` × `cols` can be set to: `MAX_ROWS` × `MAX_COLS`,
+/// or its own size where an older page is taller (it may shrink, not grow, either way
+/// until it is back within `MAX_ROWS`).
+pub fn grid_limit(rows: u16, cols: u16) -> (u16, u16) {
+    if rows > MAX_ROWS {
+        (rows, cols)
+    } else {
+        (MAX_ROWS, MAX_COLS.max(cols))
+    }
+}
 pub const GAIN_MIN_DB: f32 = -60.0;
 pub const GAIN_MAX_DB: f32 = 12.0;
 pub const MAX_FADE_MS: u32 = 60_000;
@@ -101,8 +120,8 @@ impl Validator {
             let pp = format!("pages[{pi}]");
             self.unique(page.id, &format!("{pp}.id"));
             self.text(&page.name, &format!("{pp}.name"), 40);
-            if !(1..=MAX_GRID).contains(&page.rows) || !(1..=MAX_GRID).contains(&page.cols) {
-                self.err(pp.to_string(), "rows and cols must be 1–16");
+            if !(1..=MAX_GRID).contains(&page.rows) || !(1..=MAX_COLS).contains(&page.cols) {
+                self.err(pp.to_string(), "rows must be 1–16 and cols 1–20");
             }
             let mut cells = HashSet::new();
             for (ci, cell) in page.cells.iter().enumerate() {
@@ -249,4 +268,18 @@ impl Validator {
 
 pub fn is_hex_color(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_taller_page_may_shrink_but_not_grow() {
+        assert_eq!(grid_limit(4, 6), (10, 20));
+        // 16 x 8 from an older session: no wider and no taller.
+        assert_eq!(grid_limit(16, 8), (16, 8));
+        // Back within 10 rows, it may widen again.
+        assert_eq!(grid_limit(10, 8), (10, 20));
+    }
 }

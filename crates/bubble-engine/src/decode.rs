@@ -79,14 +79,26 @@ pub(crate) fn open(path: &Path) -> Result<Opened, LoadError> {
     let decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| LoadError::Unsupported(e.to_string()))?;
+    let channels = params.channels.as_ref().map_or(0, |c| c.count()) as u16;
+    check_channels(channels)?;
     Ok(Opened {
         format,
         decoder,
         track_id,
         sample_rate: params.sample_rate.unwrap_or(0),
-        channels: params.channels.as_ref().map_or(0, |c| c.count()) as u16,
+        channels,
         frames,
     })
+}
+
+/// Mono, stereo and 5.1 only: a 6-channel file is taken as L R C LFE Ls Rs (the
+/// broadcast and WAV order). Other layouts are refused rather than guessed at.
+/// 0 is unknown until the first packet is decoded, where this is asked again.
+pub(crate) fn check_channels(channels: u16) -> Result<(), LoadError> {
+    match channels {
+        0 | 1 | 2 | 6 => Ok(()),
+        n => Err(LoadError::Channels(n)),
+    }
 }
 
 fn gcd(a: u64, b: u64) -> u64 {

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use bubble_control::Conversion;
-use bubble_engine::loader::{convert_to_wav, needs_wav_conversion};
+use bubble_engine::loader::{convert_to_wav, is_conversion_of, needs_wav_conversion};
 use bubble_project::session::AUDIO_DIR;
 use uuid::Uuid;
 
@@ -21,7 +21,11 @@ impl Core {
     /// Runs a pending check when the session is idle (no job, open or collection).
     pub fn wav_check_when_idle(&mut self) {
         let Some(ask) = self.wav_check else { return };
-        if self.job.is_some() || self.opening.is_some() || self.want_collect {
+        if self.job.is_some()
+            || self.opening.is_some()
+            || self.want_collect
+            || self.cleanup.moving()
+        {
             return;
         }
         self.wav_check = None;
@@ -57,7 +61,27 @@ impl Core {
             return;
         };
         let rate = self.prefs.rate();
+        // One file used by several assets (an imported session can point two at the
+        // same file) is converted once, and they all take the WAV.
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
+        let mut groups: Vec<(Vec<Uuid>, PathBuf)> = Vec::new();
+        for (asset, src) in files {
+            match groups.iter_mut().find(|(_, p)| key(p) == key(&src)) {
+                Some((ids, _)) => ids.push(asset),
+                None => groups.push((vec![asset], src)),
+            }
+        }
+        let files = groups;
         let n = files.len();
+        // Files the session already uses, which an earlier conversion must not be
+        // mistaken for; and names two files here would both want (two "Top.mp3" from
+        // different folders): neither may take a file already there for its own.
+        let used: std::collections::HashSet<String> =
+            self.asset_files().iter().map(|(_, p)| key(p)).collect();
+        let mut bases: std::collections::HashMap<String, usize> = Default::default();
+        for (_, src) in &files {
+            *bases.entry(wav_base(src, rate).to_lowercase()).or_default() += 1;
+        }
         self.start_job(
             format!(
                 "Converting {n} file{} to WAV…",
@@ -74,20 +98,36 @@ impl Core {
                     ));
                 }
                 ctl.set_total(files.len() as u64);
-                for (asset, src) in files {
+                for (assets, src) in files {
                     // Those converted so far are kept.
                     if ctl.cancelled() {
                         break;
                     }
                     ctl.step();
+                    // Converted before (Bubble closed before the session was saved with
+                    // it): that file is used rather than made again as "… (2)".
+                    let made = first_wav_name(&audio, &src, rate);
+                    let alone = bases.get(&wav_base(&src, rate).to_lowercase()) == Some(&1);
+                    if alone
+                        && !used.contains(&key(&made))
+                        && let Some(from_rate) = is_conversion_of(&src, &made, rate)
+                    {
+                        done.extend(assets.iter().map(|&asset| Conversion {
+                            asset,
+                            file: made.clone(),
+                            from_rate,
+                            to_rate: rate,
+                        }));
+                        continue;
+                    }
                     let dst = wav_name(&audio, &src, rate);
                     match convert_to_wav(&src, &dst, rate) {
-                        Ok(info) => done.push(Conversion {
+                        Ok(info) => done.extend(assets.iter().map(|&asset| Conversion {
                             asset,
-                            file: dst,
+                            file: dst.clone(),
                             from_rate: info.sample_rate,
                             to_rate: rate,
-                        }),
+                        })),
                         Err(e) => errors.push(format!("{}: {e}", src.display())),
                     }
                 }
@@ -97,9 +137,13 @@ impl Core {
     }
 }
 
-/// A free name in `audio` for the WAV made from `src`: "Sting.wav" for
-/// "Sting.mp3", "Sting 48k.wav" for a WAV at another rate, numbered if taken.
-fn wav_name(audio: &Path, src: &Path, rate: u32) -> PathBuf {
+/// The name the WAV made from `src` gets when nothing has it yet.
+fn first_wav_name(audio: &Path, src: &Path, rate: u32) -> PathBuf {
+    let n = wav_base(src, rate);
+    audio.join(format!("{n}.wav"))
+}
+
+fn wav_base(src: &Path, rate: u32) -> String {
     let stem = src
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -108,11 +152,17 @@ fn wav_name(audio: &Path, src: &Path, rate: u32) -> PathBuf {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"));
-    let base = if was_wav {
+    if was_wav {
         format!("{stem} {}k", rate / 1000)
     } else {
         stem
-    };
+    }
+}
+
+/// A free name in `audio` for the WAV made from `src`: "Sting.wav" for
+/// "Sting.mp3", "Sting 48k.wav" for a WAV at another rate, numbered if taken.
+fn wav_name(audio: &Path, src: &Path, rate: u32) -> PathBuf {
+    let base = wav_base(src, rate);
     (1u32..)
         .map(|n| {
             if n == 1 {

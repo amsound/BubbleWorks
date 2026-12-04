@@ -26,14 +26,16 @@ pub mod stream;
 
 pub use buffer::SampleBuffer;
 pub use command::{
-    CartKey, EndReason, EngineCommand, EngineEvent, Fade, FadeCurve, PlayParams, Retrigger,
-    SectionPlan, StopOthers, StopTarget, VoiceId,
+    CartKey, EndReason, EngineCommand, EngineEvent, Fade, FadeCurve, LIMIT_CHANNELS, PlayParams,
+    Retrigger, SectionPlan, StopOthers, StopTarget, VoiceId,
 };
 pub use engine::{CommandQueueFull, Engine, EngineConfig, EngineHandle};
 pub use mixer::{MAX_BLOCK, Mixer};
 pub use overview::Overview;
 pub use playable::Playable;
-pub use status::{Diagnostics, EngineStatus, VoicePhase, VoiceSection, VoiceView};
+pub use status::{
+    Diagnostics, EngineStatus, METER_CHANNELS, VoicePeaks, VoicePhase, VoiceSection, VoiceView,
+};
 pub use stream::{Streamer, VoiceStream};
 
 /// Converts decibels to linear gain (−inf for very low values).

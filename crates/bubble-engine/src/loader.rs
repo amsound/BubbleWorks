@@ -33,6 +33,8 @@ pub enum LoadError {
     Decode(String),
     #[error("file contains no audio")]
     Empty,
+    #[error("{0}-channel audio is not supported: mono, stereo or 5.1 (6 channels) only")]
+    Channels(u16),
     #[error("resampling failed: {0}")]
     Resample(String),
     #[error(
@@ -119,6 +121,7 @@ pub fn decode_file_limited(
                 let spec = buf.spec();
                 sample_rate = spec.rate();
                 channels = spec.channels().count() as u16;
+                crate::decode::check_channels(channels)?;
                 scratch.resize(buf.samples_interleaved(), 0.0);
                 buf.copy_to_slice_interleaved(&mut scratch);
                 let frames = (samples.len() + scratch.len()) as u64 / channels.max(1) as u64;
@@ -386,6 +389,38 @@ pub fn convert_to_wav(src: &Path, dst: &Path, engine_rate: u32) -> Result<Source
         let _ = std::fs::remove_file(&tmp);
     }
     result.map(|()| info)
+}
+
+/// Whether Bubble can play `path`, read from its header (nothing decoded): a format
+/// it reads, with mono, stereo or 5.1 audio. Checked before a file is copied into a
+/// session, so a file it would refuse is not copied there.
+pub fn check_playable(path: &Path) -> Result<(), LoadError> {
+    let o = crate::decode::open(path)?;
+    crate::decode::check_channels(o.channels)
+}
+
+/// Whether `dst` is already what [`convert_to_wav`] makes from `src` at `engine_rate`
+/// (converted before, but the session not saved since): a 24-bit WAV at that rate,
+/// written after `src`, with its channels and its length at the new rate. Read from
+/// the headers only. Gives `src`'s sample rate when it is.
+pub fn is_conversion_of(src: &Path, dst: &Path, engine_rate: u32) -> Option<u32> {
+    let newer = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if !matches!((newer(src), newer(dst)), (Some(s), Some(d)) if d >= s) {
+        return None;
+    }
+    let r = hound::WavReader::open(dst).ok()?;
+    let spec = r.spec();
+    if spec.sample_rate != engine_rate
+        || spec.bits_per_sample != 24
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        return None;
+    }
+    let o = crate::decode::open(src).ok()?;
+    let frames = o.frames.filter(|_| o.sample_rate > 0)?;
+    let want = frames as f64 * engine_rate as f64 / o.sample_rate as f64;
+    (o.channels == spec.channels && (r.duration() as f64 - want).abs() <= 2.0)
+        .then_some(o.sample_rate)
 }
 
 /// How [`prepare`] holds audio.

@@ -14,6 +14,9 @@ import { Theme, Field, SvgIcon, ThemeIcons } from "theme.slint";
 
 export struct PageTab {
     name: string,
+    // Its words one per line, measured (the widest line) so a word is never broken
+    // across lines.
+    words: string,
     // Something on the page is playing (a yellow bar along the top).
     playing: bool,
 }
@@ -112,11 +115,18 @@ component Tab inherits Rectangle {
             border-bottom-right-radius: root.at-top ? 0 : root.r;
         }
     }
-    // The name: centred, up to two lines, then clipped.
+    // The name: centred, up to two lines, ending in … when longer. A word too wide for
+    // the tab is never broken across lines: the name is then one line ending in ….
     one-line := Text {
         visible: false;
         text: "Ag";
         font-size: root.text-size;
+    }
+    widest := Text {
+        visible: false;
+        text: page.words;
+        font-size: root.text-size;
+        font-weight: root.current ? 600 : 400;
     }
     Rectangle {
         x: 10px;
@@ -129,8 +139,8 @@ component Tab inherits Rectangle {
             height: min(self.preferred-height, 2 * one-line.preferred-height);
             y: (parent.height - self.height) / 2;
             text: page.name;
-            wrap: word-wrap;
-            overflow: clip;
+            wrap: widest.preferred-width > parent.width ? no-wrap : word-wrap;
+            overflow: elide;
             color: root.current ? Theme.tab-on-text : Theme.tab-off-text;
             font-size: root.text-size;
             font-weight: root.current ? 600 : 400;
@@ -313,6 +323,8 @@ component BarButton inherits Rectangle {
 
 export component BottomBar inherits Rectangle {
     in property <[PageTab]> pages;
+    // The session has room for another page (at most 12).
+    in property <bool> can-add-page: true;
     in property <int> current;
     in property <bool> edit-mode;
     in property <[StatusItem]> status;
@@ -359,7 +371,9 @@ export component BottomBar inherits Rectangle {
     // ---- the size table (docs/pagebar-spec.md) ----
     property <length> tab-h: size == 0 ? 44px : size == 1 ? 56px : 68px;
     property <length> btn-h: size == 0 ? 36px : size == 1 ? 44px : 52px;
-    property <length> tab-w-full: size == 0 ? 108px : 112px;
+    // Large is wider in step with its larger text, so any name that fits two lines at
+    // Medium also fits at Large.
+    property <length> tab-w-full: size == 0 ? 108px : size == 1 ? 112px : 124px;
     property <length> tab-text: size == 0 ? 13px : size == 1 ? 15px : 17px;
     property <length> btn-text: size == 0 ? 12px : size == 1 ? 14px : 15px;
     property <length> btn-pad: size == 0 ? 14px : 16px;
@@ -382,7 +396,8 @@ export component BottomBar inherits Rectangle {
     property <length> divider-x: page-x - gap - 4px - 1px;
     property <length> edit-x: divider-x - 4px - gap - edit-btn.preferred-width;
     // The tabs from the left; they shrink together when they do not fit.
-    property <length> plus-w: edit-mode ? tab-h + gap : 0px;
+    property <bool> show-plus: edit-mode && can-add-page;
+    property <length> plus-w: show-plus ? tab-h + gap : 0px;
     property <length> tabs-avail: max(40px, edit-x - gap - side - plus-w);
     property <length> tab-w: floor(min(tab-w-full, (tabs-avail - (pages.length - 1) * gap) / max(pages.length, 1)) / unit) * unit;
     property <length> step: tab-w + gap;
@@ -504,8 +519,8 @@ export component BottomBar inherits Rectangle {
             }
         }
     }
-    // Add page (Edit mode): a tab-high square with a dashed outline.
-    if edit-mode: Rectangle {
+    // Add page (Edit mode, while there is room): a tab-high square with a dashed outline.
+    if show-plus: Rectangle {
         x: snap(tabs-end + gap);
         y: snap(off-y);
         width: tab-h;

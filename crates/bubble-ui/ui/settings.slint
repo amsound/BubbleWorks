@@ -8,15 +8,16 @@
 //     Audio:   Outputs (A, B, …); Mixer Rate, Buffer Size; Output Attenuation, Safety Limiter
 //     MIDI:    MIDI Input, the ports
 //   Session Settings:  [ General | Tiles | Groups | Pages ]
-//     General: Name, Audio Files; Default Fade-Out, Default On Retrigger, Ending
-//              Warning; Trigger Scope, Trigger Action
+//     General: Name, Audio Files, Unused Audio Files; Default Fade-Out, Default On
+//              Retrigger, Ending Warning; Trigger Scope, Trigger Action
 //     Tiles:   Typeface, Label Size, Small Text Size, Horizontal, Vertical
 //     Groups:  G1, G2, … with names and how many carts each has
 //     Pages:   each page's name, grid and cart numbers
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme, TextCommand, SysButton, PopButton, PopupRow, ClearX, SetupSlider, SvgIcon, ThemeIcons } from "theme.slint";
-import { LabelField, FieldRow, Rule, Group } from "quickedit.slint";
+import { LabelField, FieldRow, Rule, Group, IconButton } from "quickedit.slint";
+import { Ic } from "cs.slint";
 import { Choice, Dashed } from "cartsetup.slint";
 
 export struct OutputRow {
@@ -66,6 +67,9 @@ export struct PageRow {
     // Whether a row or column can go without cutting off a cart.
     fewer-rows: bool,
     fewer-cols: bool,
+    // Whether a row or column can be added (at most 10 rows, 20 columns).
+    more-rows: bool,
+    more-cols: bool,
     numbers: string,
 }
 
@@ -314,6 +318,8 @@ export component SettingsWindow inherits Window {
     in property <bool> file-link;
     // Outputs, sample rate or buffer size changed but not applied.
     in property <bool> audio-changed;
+    // What Apply stops ("Applying stops anything playing on Output B.").
+    in property <string> apply-note;
     in property <string> audio-problem;
     in property <bool> scanning;
     // MIDI
@@ -426,7 +432,7 @@ export component SettingsWindow inherits Window {
                         if Theme.mac: Rule { }
                         FieldRow {
                             label-width: root.label-width;
-                            label: Theme.mac ? "Clicking a Cart" : "Clicking a cart";
+                            label: Theme.mac ? "Mouse Buttons" : "Mouse buttons";
                             Choice {
                                 value: root.mouse;
                                 open(x, y) => {
@@ -955,7 +961,8 @@ export component SettingsWindow inherits Window {
                 }
             }
 
-            // Outputs, sample rate and buffer size wait for Apply (it restarts audio).
+            // Outputs, sample rate and buffer size wait for Apply (it stops what plays on
+            // the outputs that change).
             if root.audio-changed: Rectangle {
                 vertical-stretch: 0;
                 background: Theme.accent.transparentize(82%);
@@ -963,7 +970,7 @@ export component SettingsWindow inherits Window {
                     padding: 12px;
                     spacing: 8px;
                     Text {
-                        text: "Applying restarts audio: anything playing stops.";
+                        text: root.apply-note;
                         color: Theme.text;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -1021,7 +1028,7 @@ export component SessionSettingsWindow inherits Window {
     preferred-width: 660px;
     out property <length> wanted: frame.wanted;
     // Opens as tall as General (src/app.rs, open_session_settings); more scrolls.
-    preferred-height: 556px;
+    preferred-height: 624px;
     min-width: 600px;
     min-height: 380px;
     background: Theme.window-bg;
@@ -1034,6 +1041,13 @@ export component SessionSettingsWindow inherits Window {
     in-out property <int> section;
     // General
     in property <string> audio-files;
+    // While files are being converted to WAV: what is done so far (shown here as well
+    // as on the main window, which this window may cover).
+    in property <string> converting;
+    // Audio files in the session's Audio folder that nothing uses: "12 files, 340 MB",
+    // "Counting…" or "None"; and whether Clean up… has anything to do.
+    in property <string> unused;
+    in property <bool> can-clean-up;
     in property <string> fade;
     in property <string> retrigger;
     in property <string> duplicates;
@@ -1050,6 +1064,7 @@ export component SessionSettingsWindow inherits Window {
     in property <[GroupRow]> groups;
     in property <[PageRow]> pages;
     in property <bool> can-delete-page;
+    in property <bool> can-add-page: true;
     // The pop-up buttons' native menu.
     in property <[PopupRow]> popup-rows;
     in property <length> popup-x;
@@ -1127,7 +1142,35 @@ export component SessionSettingsWindow inherits Window {
                     }
                 }
                 Note {
-                    text: "Convert to WAV is recommended for slower computers: sessions open faster.";
+                    text: root.converting != "" ? root.converting
+                        : "Convert to WAV is recommended for slower computers: sessions open faster.";
+                }
+                Group {
+                    FieldRow {
+                        label-width: root.label-width;
+                        label: Theme.mac ? "Unused Audio Files" : "Unused audio files";
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: root.unused;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            // As the playout log's Clear Log…: the red bin, asks first.
+                            IconButton {
+                                y: (parent.height - self.height) / 2;
+                                label: Theme.mac ? "Clean Up…" : "Clean up…";
+                                destructive: true;
+                                enabled: root.can-clean-up;
+                                svg: Ic.delete;
+                                has-svg: true;
+                                clicked => {
+                                    root.action("clean-up", 0);
+                                }
+                            }
+                        }
+                    }
                 }
                 Heading {
                     text: Theme.mac ? "Cart Defaults" : "Cart defaults";
@@ -1436,7 +1479,7 @@ export component SessionSettingsWindow inherits Window {
                                 label: "Rows";
                                 value: p.rows;
                                 can-down: p.fewer-rows;
-                                can-up: p.rows < 16;
+                                can-up: p.more-rows;
                                 step(d) => {
                                     root.action(d > 0 ? "rows-up" : "rows-down", i);
                                 }
@@ -1445,7 +1488,7 @@ export component SessionSettingsWindow inherits Window {
                                 label: Theme.mac ? "Columns" : "Columns";
                                 value: p.cols;
                                 can-down: p.fewer-cols;
-                                can-up: p.cols < 16;
+                                can-up: p.more-cols;
                                 step(d) => {
                                     root.action(d > 0 ? "cols-up" : "cols-down", i);
                                 }
@@ -1473,6 +1516,7 @@ export component SessionSettingsWindow inherits Window {
                     alignment: start;
                     SysButton {
                         text: Theme.mac ? "Add Page" : "Add page";
+                        enabled: root.can-add-page;
                         clicked => {
                             root.action("add-page", 0);
                         }
@@ -1520,6 +1564,14 @@ export component SessionSettingsWindow inherits Window {
             ]: Rectangle {
                 height: 36px;
                 opacity: opt.on ? 1 : 0.45;
+                // Under the row's contents, so the group drop-down gets its own
+                // clicks; the rest of the row passes through to here.
+                TouchArea {
+                    enabled: opt.on;
+                    clicked => {
+                        root.action("move-scope", i);
+                    }
+                }
                 HorizontalLayout {
                     spacing: 10px;
                     // A radio button: a ring, or chosen a filled circle with a dot,
@@ -1544,8 +1596,11 @@ export component SessionSettingsWindow inherits Window {
                     }
                     if i == 2: Choice {
                         value: root.move-group;
+                        // Dimmed (no groups) it shows its value but opens nothing.
                         open(x, y) => {
-                            root.choice-menu("move-group", 0, x, y);
+                            if (opt.on) {
+                                root.choice-menu("move-group", 0, x, y);
+                            }
                         }
                     }
                     Rectangle {
@@ -1555,12 +1610,6 @@ export component SessionSettingsWindow inherits Window {
                         text: i == 1 ? root.move-page-count : opt.count;
                         color: Theme.weak-text;
                         vertical-alignment: center;
-                    }
-                }
-                TouchArea {
-                    enabled: opt.on;
-                    clicked => {
-                        root.action("move-scope", i);
                     }
                 }
             }

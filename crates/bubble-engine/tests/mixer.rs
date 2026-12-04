@@ -309,6 +309,126 @@ fn looping_wraps_between_in_and_out_points() {
 }
 
 #[test]
+fn loop_turned_off_inside_the_end_fade_eases_down_without_a_click() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(1.0, 9600);
+    let fade = Fade {
+        frames: 4800,
+        curve: FadeCurve::Linear,
+    };
+    play(&mut h, 1, &buf, PlayParams { looping: true, fade_out: fade, ..Default::default() });
+    // Into its second pass, half way through what would be the end fade: still full.
+    let before = render(&mut m, 9600 + 7200);
+    assert_eq!(before[before.len() - 2], 1.0);
+    let step = |l: &[f32]| l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    h.send(EngineCommand::SetLoop { cart: CartKey(1), looping: false }).unwrap();
+    let out = render(&mut m, 1200);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    // Down to the fade's level (about half) over the 2 ms safety ramp, never in one step.
+    assert!(l[0] > 0.95, "no jump down: {}", l[0]);
+    assert!(step(&l) < 0.02, "largest step {}", step(&l));
+    assert!((l[200] - (2400.0 - 201.0) / 4800.0).abs() < 0.01, "then on the fade: {}", l[200]);
+    // Turned on again: eases back up to full over 30 ms, gently.
+    h.send(EngineCommand::SetLoop { cart: CartKey(1), looping: true }).unwrap();
+    let out = render(&mut m, 1600);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    assert!(step(&l) < 0.001, "largest step {}", step(&l));
+    assert!(l[400] < 0.95, "not yet up: {}", l[400]);
+    assert_eq!(l[1599], 1.0);
+}
+
+#[test]
+fn a_fade_out_lengthened_while_playing_is_followed_without_a_click() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(1.0, 9600);
+    let short = Fade { frames: 480, curve: FadeCurve::RaisedCosine };
+    play(&mut h, 1, &buf, PlayParams { fade_out: short, ..Default::default() });
+    render(&mut m, 4800);
+    // 4800 frames to go and now a 9600-frame fade: half way down it, eased there.
+    let long = Fade { frames: 9600, curve: FadeCurve::RaisedCosine };
+    h.send(EngineCommand::SetFades { cart: CartKey(1), fade_in: Fade::NONE, fade_out: long }).unwrap();
+    let out = render(&mut m, 4800);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    let step = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(l[0] > 0.95 && step < 0.02, "first {} largest step {step}", l[0]);
+    let s = |left: f32| 0.5 - 0.5 * (left / 9600.0 * std::f32::consts::PI).cos();
+    assert!((l[1000] - s(4800.0 - 1001.0 - 1.0)).abs() < 0.01, "on the new fade: {}", l[1000]);
+    assert!(l[4799] < 0.001);
+}
+
+#[test]
+fn a_fade_in_changed_part_way_carries_on_from_where_it_is() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(1.0, 48_000);
+    let fade = |frames| Fade { frames, curve: FadeCurve::RaisedCosine };
+    play(&mut h, 1, &buf, PlayParams { fade_in: fade(4800), ..Default::default() });
+    let before = render(&mut m, 1200);
+    let at = before[before.len() - 2];
+    assert!(at > 0.0 && at < 0.5, "a quarter in: {at}");
+    // Made twice as long: it rises on from here, reaching full at 9600 frames in.
+    h.send(EngineCommand::SetFades { cart: CartKey(1), fade_in: fade(9600), fade_out: Fade::NONE }).unwrap();
+    let out = render(&mut m, 8400);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    let step = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!((l[0] - at).abs() < 0.01 && step < 0.01, "first {} after {at}, step {step}", l[0]);
+    assert!(l[3600] < 0.9, "still rising: {}", l[3600]);
+    assert_eq!(l[8399], 1.0);
+    // Taken away part way through another start: up to full within the 2 ms ramp.
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    play(&mut h, 1, &buf, PlayParams { fade_in: fade(4800), ..Default::default() });
+    render(&mut m, 1200);
+    h.send(EngineCommand::SetFades { cart: CartKey(1), fade_in: Fade::NONE, fade_out: Fade::NONE }).unwrap();
+    let out = render(&mut m, 1600);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    assert_eq!(l[1599], 1.0);
+    assert!(l[0] < 0.5, "eased, not jumped: {}", l[0]);
+    // The same fade-in sent again (as a fade-out edit or an undo does) leaves its curve.
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    play(&mut h, 1, &buf, PlayParams { fade_in: fade(4800), ..Default::default() });
+    let a = render(&mut m, 1200);
+    h.send(EngineCommand::SetFades { cart: CartKey(1), fade_in: fade(4800), fade_out: Fade::NONE }).unwrap();
+    let b = render(&mut m, 1200);
+    let s = |n: f32| 0.5 - 0.5 * (n / 4800.0 * std::f32::consts::PI).cos();
+    assert!((a[1199 * 2] - s(1200.0)).abs() < 1e-4 && (b[1199 * 2] - s(2400.0)).abs() < 1e-4);
+}
+
+#[test]
+fn a_fade_change_leaves_a_stopping_cart_and_a_shortened_fade_eases_up() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    let buf = dc(1.0, 48_000);
+    let fade = |frames| Fade { frames, curve: FadeCurve::RaisedCosine };
+    play(&mut h, 1, &buf, PlayParams { fade_out: fade(14_400), ..Default::default() });
+    // A third of the way into its end fade, stopped with a long fade; the fade-out is
+    // then taken away: the stop carries on down, never back up.
+    render(&mut m, 48_000 - 9600);
+    h.send(EngineCommand::Stop { target: StopTarget::Cart(CartKey(1)), fade: Some(fade(4800)) }).unwrap();
+    let a = render(&mut m, 100);
+    h.send(EngineCommand::SetFades { cart: CartKey(1), fade_in: Fade::NONE, fade_out: Fade::NONE }).unwrap();
+    let b = render(&mut m, 2000);
+    let l: Vec<f32> = b.iter().step_by(2).copied().collect();
+    assert!(l.windows(2).all(|w| w[1] <= w[0] + 1e-6), "rose during the stop");
+    assert!(l[0] <= a[99 * 2] + 1e-6);
+    // Playing, with the fade shortened past where it is: back up over 30 ms, gently.
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    play(&mut h, 1, &buf, PlayParams { fade_out: fade(14_400), ..Default::default() });
+    let before = render(&mut m, 48_000 - 4800);
+    let at = before[before.len() - 2];
+    h.send(EngineCommand::SetFades { cart: CartKey(1), fade_in: Fade::NONE, fade_out: fade(2400) }).unwrap();
+    let out = render(&mut m, 2000);
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    let step = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(at < 0.5 && step < 0.001, "from {at}, largest step {step}");
+    assert_eq!(l[1999], 1.0);
+}
+
+#[test]
 fn stop_with_fade_reaches_silence_after_fade_length() {
     let (mut h, mut m) = engine(4);
     no_limiter(&mut h);
@@ -702,19 +822,21 @@ fn empty_or_invalid_range_is_ignored_without_leaking() {
 }
 
 #[test]
-fn mono_source_pans_with_constant_power() {
+fn a_mono_source_plays_at_its_own_level_on_both_sides() {
     let (mut h, mut m) = engine(4);
     no_limiter(&mut h);
-    let mono = Playable::resident(SampleBuffer::from_interleaved(SR, 1, vec![1.0; 1000]));
+    // A −18 dBFS mono tone (DC here) reads −18 dBFS on each side: dual mono.
+    let level = 10f32.powf(-18.0 / 20.0);
+    let mono = Playable::resident(SampleBuffer::from_interleaved(SR, 1, vec![level; 1000]));
     play(&mut h, 1, &mono, PlayParams::default());
     let out = render(&mut m, 10);
-    assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
-    assert!((out[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    assert!((out[0] - level).abs() < 1e-6 && (out[1] - level).abs() < 1e-6);
     h.send(EngineCommand::Kill {
         target: StopTarget::All,
     })
     .unwrap();
     render(&mut m, 200);
+    // Panned hard left: the left side keeps its level, the right is silent.
     play(
         &mut h,
         1,
@@ -725,7 +847,44 @@ fn mono_source_pans_with_constant_power() {
         },
     );
     let out = render(&mut m, 10);
-    assert!((out[0] - 1.0).abs() < 1e-6 && out[1].abs() < 1e-6);
+    assert!((out[0] - level).abs() < 1e-6 && out[1].abs() < 1e-6);
+    h.send(EngineCommand::Kill {
+        target: StopTarget::All,
+    })
+    .unwrap();
+    render(&mut m, 200);
+    // On a mono output: still its own level.
+    play(
+        &mut h,
+        1,
+        &mono,
+        PlayParams {
+            output_channels: 1,
+            ..Default::default()
+        },
+    );
+    let out = render(&mut m, 10);
+    assert!((out[0] - level).abs() < 1e-6);
+}
+
+#[test]
+fn a_stereo_tone_on_a_mono_output_keeps_its_level() {
+    let (mut h, mut m) = engine(4);
+    no_limiter(&mut h);
+    // The same −18 dBFS on both sides sums to −18 dBFS on a mono output.
+    let level = 10f32.powf(-18.0 / 20.0);
+    let st = Playable::resident(SampleBuffer::from_interleaved(SR, 2, vec![level; 2000]));
+    play(
+        &mut h,
+        1,
+        &st,
+        PlayParams {
+            output_channels: 1,
+            ..Default::default()
+        },
+    );
+    let out = render(&mut m, 10);
+    assert!((out[0] - level).abs() < 1e-6);
 }
 
 #[test]
@@ -865,14 +1024,14 @@ fn per_voice_peaks_are_reported_and_reset() {
     );
     render(&mut m, 256);
     let mut peaks = std::collections::HashMap::new();
-    h.status().take_voice_peaks(|c, l, r| {
-        peaks.insert(c.0, (l, r));
+    h.status().take_voice_peaks(|c, p| {
+        peaks.insert(c.0, (p[0], p[1]));
     });
     assert_eq!(peaks[&1], (0.5, 0.5));
     assert_eq!(peaks[&2], (0.125, 0.125));
     let mut again = 0.0;
     h.status()
-        .take_voice_peaks(|_, l, _| again = f32::max(again, l));
+        .take_voice_peaks(|_, p| again = f32::max(again, p[0]));
     assert_eq!(again, 0.0, "taken peaks reset until the next block");
 }
 
@@ -962,7 +1121,7 @@ fn surround_output_passes_six_channels_through() {
 }
 
 #[test]
-fn route_outside_the_device_falls_back_to_its_first_channels() {
+fn route_outside_the_device_plays_nowhere() {
     let (mut h, mut m) = engine_ch(2);
     no_limiter(&mut h);
     let a = dc(0.5, 100);
@@ -976,7 +1135,8 @@ fn route_outside_the_device_falls_back_to_its_first_channels() {
         },
     );
     let out = render_ch(&mut m, 4, 2);
-    assert_eq!(&out[..2], &[0.5, 0.5]);
+    // Not on channels 1–2, which may be another output's.
+    assert_eq!(&out[..2], &[0.0, 0.0]);
 }
 
 #[test]
@@ -1389,4 +1549,166 @@ fn an_outro_added_while_main_plays_is_the_one_that_follows() {
             15.0, 16.0, 17.0, 18.0, 19.0, 50.0, 51.0, 52.0, 53.0, 54.0, 0.0, 0.0
         ]
     );
+}
+
+/// Peaks per channel of each voice's output, by cart.
+fn voice_peaks(h: &EngineHandle) -> std::collections::HashMap<u32, [f32; 6]> {
+    let mut peaks = std::collections::HashMap::new();
+    h.status().take_voice_peaks(|c, p| {
+        peaks.insert(c.0, p);
+    });
+    peaks
+}
+
+#[test]
+fn a_5_1_output_meters_six_channels_and_narrower_outputs_fewer() {
+    let (mut h, mut m) = engine_ch(8);
+    no_limiter(&mut h);
+    // A 6-channel source, each channel at its own level, on a 5.1 output: channel for
+    // channel, and the meter sees all six.
+    let levels = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+    let six = Playable::resident(SampleBuffer::from_interleaved(SR, 6, levels.repeat(500)));
+    play(
+        &mut h,
+        1,
+        &six,
+        PlayParams {
+            output_channels: 6,
+            ..Default::default()
+        },
+    );
+    let out = render_ch(&mut m, 16, 8);
+    for (c, l) in levels.iter().enumerate() {
+        assert!((out[8 * 4 + c] - l).abs() < 1e-6, "channel {c}");
+    }
+    let p = voice_peaks(&h)[&1];
+    for (c, l) in levels.iter().enumerate() {
+        assert!((p[c] - l).abs() < 1e-6, "meter channel {c}: {}", p[c]);
+    }
+    h.send(EngineCommand::Kill {
+        target: StopTarget::All,
+    })
+    .unwrap();
+    render_ch(&mut m, 64, 8);
+    voice_peaks(&h);
+
+    // The same source on a stereo output: Lo/Ro on two meter channels, none beyond.
+    play(&mut h, 2, &six, PlayParams::default());
+    render_ch(&mut m, 16, 8);
+    let p = voice_peaks(&h)[&2];
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    assert!((p[0] - (0.1 + 0.3 * k + 0.5 * k)).abs() < 1e-5, "Lo {}", p[0]);
+    assert!((p[1] - (0.2 + 0.3 * k + 0.6 * k)).abs() < 1e-5, "Ro {}", p[1]);
+    assert!(p[2..].iter().all(|x| *x == 0.0));
+    h.send(EngineCommand::Kill {
+        target: StopTarget::All,
+    })
+    .unwrap();
+    render_ch(&mut m, 64, 8);
+    voice_peaks(&h);
+
+    // A stereo source on a 5.1 output: front left and right only.
+    let st = Playable::resident(SampleBuffer::from_interleaved(SR, 2, [0.25f32, 0.5].repeat(500)));
+    play(
+        &mut h,
+        3,
+        &st,
+        PlayParams {
+            output_channels: 6,
+            ..Default::default()
+        },
+    );
+    render_ch(&mut m, 16, 8);
+    let p = voice_peaks(&h)[&3];
+    assert_eq!((p[0], p[1]), (0.25, 0.5));
+    assert!(p[2..].iter().all(|x| *x == 0.0));
+    h.send(EngineCommand::Kill {
+        target: StopTarget::All,
+    })
+    .unwrap();
+    render_ch(&mut m, 64, 8);
+    voice_peaks(&h);
+
+    // The stereo source on a mono output: one meter channel, the sum at half.
+    play(
+        &mut h,
+        4,
+        &st,
+        PlayParams {
+            output_channels: 1,
+            ..Default::default()
+        },
+    );
+    render_ch(&mut m, 16, 8);
+    let p = voice_peaks(&h)[&4];
+    assert!((p[0] - 0.375).abs() < 1e-6, "{}", p[0]);
+    assert!(p[1..].iter().all(|x| *x == 0.0));
+}
+
+#[test]
+fn a_route_past_the_device_plays_nowhere_rather_than_on_other_channels() {
+    let (mut h, mut m) = engine_ch(4);
+    no_limiter(&mut h);
+    let st = Playable::resident(SampleBuffer::from_interleaved(SR, 2, [0.5f32, 0.5].repeat(500)));
+    // Channels 4–5 on a 4-channel device: not on channels 1–2 instead.
+    play(
+        &mut h,
+        1,
+        &st,
+        PlayParams {
+            output_offset: 3,
+            ..Default::default()
+        },
+    );
+    let out = render_ch(&mut m, 16, 4);
+    assert!(out.iter().all(|x| *x == 0.0));
+    assert!(voice_peaks(&h)[&1].iter().all(|x| *x == 0.0));
+}
+
+#[test]
+fn each_output_has_its_own_limiter() {
+    let (mut h, mut m) = engine_ch(4);
+    // Output A on channels 1–2, Output B on 3–4.
+    let mut groups = [0u8; bubble_engine::LIMIT_CHANNELS];
+    groups[..2].fill(1);
+    groups[2..4].fill(2);
+    h.send(EngineCommand::SetLimiterGroups { groups }).unwrap();
+    let loud = dc(2.0, 4800);
+    let quiet = dc(0.5, 4800);
+    play(&mut h, 1, &loud, PlayParams::default());
+    play(
+        &mut h,
+        2,
+        &quiet,
+        PlayParams {
+            output_offset: 2,
+            ..Default::default()
+        },
+    );
+    let out = render_ch(&mut m, 64, 4);
+    let last = &out[63 * 4..64 * 4];
+    // A is held at the ceiling; B is untouched by A's limiting.
+    assert!(last[0] < 0.97 && last[0] > 0.9, "A {}", last[0]);
+    assert!((last[2] - 0.5).abs() < 1e-6, "B {}", last[2]);
+}
+
+#[test]
+fn sending_the_same_limiter_settings_again_does_not_let_the_limiter_go() {
+    let (mut h, mut m) = engine_ch(2);
+    let mut groups = [0u8; bubble_engine::LIMIT_CHANNELS];
+    groups[..2].fill(1);
+    h.send(EngineCommand::SetLimiterGroups { groups }).unwrap();
+    // Loud, then quiet: after the loud part the limiter is still releasing.
+    let mut v = vec![2.0f32; 480 * 2];
+    v.extend(vec![0.5f32; 4800 * 2]);
+    let buf = Playable::resident(SampleBuffer::from_interleaved(SR, 2, v));
+    play(&mut h, 1, &buf, PlayParams::default());
+    let out = render_ch(&mut m, 600, 2);
+    let before = out[599 * 2];
+    assert!(before < 0.45, "still releasing: {before}");
+    // A reattach sends the same settings again: the level carries on smoothly.
+    h.send(EngineCommand::SetLimiterGroups { groups }).unwrap();
+    h.send(EngineCommand::SetLimiter { enabled: true }).unwrap();
+    let out = render_ch(&mut m, 1, 2);
+    assert!((out[0] - before).abs() < 0.01, "jumped from {before} to {}", out[0]);
 }

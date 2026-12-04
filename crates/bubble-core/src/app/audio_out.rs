@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use bubble_control::Route;
 use bubble_control::assets::{Resolved, resolve_all};
 use bubble_engine::EngineHandle;
-use bubble_engine::device::{AudioOutput, OutputRequest, StreamProblem, list_output_devices};
+use bubble_engine::device::{
+    AudioOutput, OutputRequest, StreamProblem, default_output_id, list_output_devices,
+};
 
 use super::Core;
 
@@ -22,6 +24,12 @@ pub const PROBLEM_SHOWN: Duration = Duration::from_secs(20);
 
 /// How often the device list is checked while a device is missing.
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// The longest wait between tries at opening a system default that failed.
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// What the background check found: the devices listed (only while one is missing)
+/// and the system's id for the current default output.
+type Polled = (Option<Vec<String>>, Option<String>);
 
 /// Devices lost or never opened, and the background check for their return.
 #[derive(Default)]
@@ -36,8 +44,14 @@ pub struct DeviceWatch {
     returned: Vec<String>,
     /// Outputs (0 = A) playing on the fallback instead of their own device.
     pub rerouted: Vec<usize>,
-    pending: Option<mpsc::Receiver<Vec<String>>>,
+    /// The outputs the controller's routes were made for.
+    routed: Vec<crate::prefs::OutputPref>,
+    pending: Option<mpsc::Receiver<Polled>>,
     last: Option<Instant>,
+    /// The system default output could not be opened (for an output set to it, or as
+    /// the stand-in): when to try again, and the wait before that (it doubles, up to
+    /// `RETRY_MAX`).
+    default_retry: Option<(Instant, Duration)>,
     /// Streams being opened in the background.
     job: Option<Rebuild>,
     /// Another rebuild was asked for meanwhile (with `keep` or not).
@@ -88,6 +102,11 @@ fn retire_streams(streams: Retired) {
     }
 }
 
+/// Whether `out` is on the device an output names (by name as listed, or by id).
+fn same_device(out: &AudioOutput, name: &str) -> bool {
+    !name.is_empty() && (out.device_name == name || out.device_id.as_deref() == Some(name))
+}
+
 /// A stream and its engine on their way out.
 type Retired = Vec<(AudioOutput, EngineHandle)>;
 /// What the helper thread opened, by device.
@@ -99,6 +118,9 @@ struct Rebuild {
     outputs: Vec<crate::prefs::OutputPref>,
     devices: Vec<(String, u16)>,
     dead: Vec<usize>,
+    /// Of `dead`, streams that still work but are moving (to a new system default):
+    /// one with carts playing on it when the job ends is kept until they finish.
+    moving: Vec<usize>,
     keep: bool,
     since: Instant,
 }
@@ -147,12 +169,27 @@ impl Core {
     /// a helper thread and `finish_rebuild` takes the result. With `keep`, the current
     /// engines stay attached meanwhile, so triggers and stops still reach them.
     pub fn rebuild_audio(&mut self, dead: &[usize], keep: bool) {
+        self.rebuild_moving(dead, &[], keep);
+    }
+
+    /// [`Core::rebuild_audio`], also reopening the working streams `moving` elsewhere:
+    /// they play on meanwhile, and one a cart was fired on meanwhile is kept until it
+    /// has finished.
+    pub(crate) fn rebuild_moving(&mut self, dead: &[usize], moving: &[usize], keep: bool) {
+        let outputs = self.prefs.effective_outputs();
         if let Some(job) = &mut self.watch.job {
             job.dead.extend_from_slice(dead);
             self.watch.again = Some(self.watch.again.unwrap_or(true) && keep);
+            if keep {
+                let dead = job.dead.clone();
+                self.route_meanwhile(&outputs, &dead);
+            }
             return;
         }
-        let outputs = self.prefs.effective_outputs();
+        if keep {
+            self.route_meanwhile(&outputs, dead);
+        }
+        let dead: &[usize] = &[dead, moving].concat();
         let rate = self.prefs.rate();
         // Devices in order of first use, with the channels they must provide.
         let mut devices: Vec<(String, u16)> = Vec::new();
@@ -177,18 +214,22 @@ impl Core {
                 .iter()
                 .zip(&self.audio)
                 .enumerate()
-                .any(|(i, (k, out))| alive(&i) && k == name && out.channels >= need)
+                .any(|(i, (k, out))| alive(&i) && k == name && out.wanted_channels >= need)
         };
         let to_open: Vec<(String, u16)> = devices
             .iter()
             .filter(|(name, need)| !usable(name, *need))
             .cloned()
             .collect();
+        // A default stream on a device that is being reopened (it failed, or is gone)
+        // cannot stand in for it.
+        let on_reopened = |out: &AudioOutput| to_open.iter().any(|(n, _)| same_device(out, n));
         let has_default = self
             .audio_keys
             .iter()
+            .zip(&self.audio)
             .enumerate()
-            .any(|(i, k)| alive(&i) && k.is_empty());
+            .any(|(i, (k, out))| alive(&i) && k.is_empty() && !on_reopened(out));
         let buffer_frames = self.prefs.buffer_frames;
         // A new rate re-arms all the audio: its files are looked up on the helper thread.
         let to_resolve = {
@@ -203,6 +244,7 @@ impl Core {
             outputs,
             devices,
             dead: dead.to_vec(),
+            moving: moving.to_vec(),
             keep,
             since: Instant::now(),
         });
@@ -220,18 +262,110 @@ impl Core {
             };
             let mut opened: Opened = Vec::new();
             for (name, need) in &to_open {
-                opened.push((name.clone(), open(name, *need)));
+                // A device with fewer channels than its outputs need (a network
+                // soundcard set to fewer channels) still opens with what it has: only
+                // the outputs past its last channel are unavailable.
+                // It opens with as many channels as it has, and the reason the first
+                // try failed is the one shown if this fails too.
+                let got = match open(name, *need) {
+                    Err(first) if *need > 1 => {
+                        let has = list_output_devices()
+                            .ok()
+                            .and_then(|l| {
+                                l.into_iter()
+                                    .find(|d| (name.is_empty() && d.is_default) || d.name == *name)
+                            })
+                            .map_or(1, |d| d.max_channels.clamp(1, *need - 1));
+                        open(name, has)
+                            .map(|(mut out, engine)| {
+                                out.wanted_channels = *need;
+                                (out, engine)
+                            })
+                            .map_err(|_| first)
+                    }
+                    r => r,
+                };
+                opened.push((name.clone(), got));
             }
             // The system default output stands in for devices that failed.
             let failed = opened.iter().any(|(_, r)| r.is_err());
             let default_open = has_default || opened.iter().any(|(n, r)| n.is_empty() && r.is_ok());
+            // Any channel count will do: a stand-in on one channel plays in mono.
             if failed && !default_open {
-                opened.push((String::new(), open("", 2)));
+                opened.push((String::new(), open("", 1)));
             }
             let found = to_resolve.map(|(project, dir)| resolve_all(&project, dir.as_deref()));
             let _ = tx.send((opened, found));
             repaint();
         }));
+    }
+
+    /// Routes `outputs` on the streams open now, until the rebuild is done: an output
+    /// as it was keeps its route (unless its stream is in `dead`); one that changed
+    /// plays on an open stream that has its channels and stays, or nowhere (its carts
+    /// are refused) until its device is open. So a cart fired meanwhile is never heard
+    /// where its letter used to be, nor on another output's channels.
+    fn route_meanwhile(&self, outputs: &[crate::prefs::OutputPref], dead: &[usize]) {
+        let mut c = self.lock();
+        let routes = self.meanwhile_routes(c.routes(), outputs, dead);
+        c.set_routes(routes);
+    }
+
+    /// Whether `outputs` leave the stand-in (the system default stream, which plays on
+    /// its first two channels) no safe place: an output takes either of them.
+    pub(crate) fn stand_in_taken(&self, outputs: &[crate::prefs::OutputPref], dead: &[usize]) -> bool {
+        outputs.iter().any(|o| {
+            o.first_channel < 2
+                && self.audio_keys.iter().zip(&self.audio).enumerate().any(|(i, (k, a))| {
+                    !dead.contains(&i)
+                        && k.is_empty()
+                        && (o.device.is_empty() || same_device(a, &o.device))
+                })
+        })
+    }
+
+    fn meanwhile_routes(
+        &self,
+        now: &[Route],
+        outputs: &[crate::prefs::OutputPref],
+        dead: &[usize],
+    ) -> Vec<Route> {
+        let need = |name: &str| {
+            outputs
+                .iter()
+                .filter(|o| o.device == name)
+                .map(|o| o.first_channel + o.channels)
+                .max()
+                .unwrap_or(0)
+        };
+        let streams = || self.audio_keys.iter().zip(&self.audio).enumerate();
+        let stand_in_taken = self.stand_in_taken(outputs, dead);
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(j, o)| {
+                let kept = (self.watch.routed.get(j) == Some(o))
+                    .then(|| now.get(j).copied())
+                    .flatten()
+                    .filter(|r| !dead.contains(&r.engine))
+                    .filter(|_| !(stand_in_taken && self.watch.rerouted.contains(&j)));
+                kept.or_else(|| {
+                    streams()
+                        .find(|(i, (k, a))| {
+                            !dead.contains(i)
+                                && **k == o.device
+                                && a.wanted_channels >= need(&o.device)
+                                && o.first_channel + o.channels <= a.channels
+                        })
+                        .map(|(i, _)| Route {
+                            engine: i,
+                            offset: o.first_channel,
+                            channels: o.channels,
+                        })
+                })
+                .unwrap_or(Route::SILENT)
+            })
+            .collect()
     }
 
     /// Runs `task` on the audio helper thread, which stays alive: streams are made
@@ -275,6 +409,7 @@ impl Core {
             outputs,
             devices,
             dead,
+            moving,
             keep,
             ..
         } = job;
@@ -285,7 +420,14 @@ impl Core {
         let streams = std::mem::take(&mut self.audio);
         let mut retire: Retired = Vec::new();
         let mut old = Vec::new();
+        let mut moved_playing = Vec::new();
         for (i, ((key, out), engine)) in keys.into_iter().zip(streams).zip(engines).enumerate() {
+            let mut playing = false;
+            engine.status().for_each_voice(|_| playing = true);
+            if keep && playing && moving.contains(&i) {
+                moved_playing.push((key, out, engine));
+                continue;
+            }
             // The system default may be needed as the fallback.
             if keep
                 && !dead.contains(&i)
@@ -311,7 +453,7 @@ impl Core {
         for (name, need) in &devices {
             if let Some(i) = old
                 .iter()
-                .position(|(k, out, _)| k == name && out.channels >= *need)
+                .position(|(k, out, _)| k == name && out.wanted_channels >= *need)
             {
                 let (k, out, engine) = old.remove(i);
                 opened.push(Some(engines.len()));
@@ -345,11 +487,19 @@ impl Core {
         }
 
         // The system default output stands in for devices that failed.
+        // Never a stream on a device that has just failed: it is going too.
+        let on_failed = |out: &AudioOutput| failed.iter().any(|f| same_device(out, f));
         let mut fallback = None;
         if !failed.is_empty() {
-            fallback = self.audio_keys.iter().position(|k| k.is_empty());
+            fallback = self
+                .audio_keys
+                .iter()
+                .zip(&self.audio)
+                .position(|(k, out)| k.is_empty() && !on_failed(out));
             if fallback.is_none() {
-                let reused = old.iter().position(|(k, _, _)| k.is_empty());
+                let reused = old
+                    .iter()
+                    .position(|(k, out, _)| k.is_empty() && !on_failed(out));
                 let got = match reused {
                     Some(i) => {
                         let (_, out, engine) = old.remove(i);
@@ -371,7 +521,16 @@ impl Core {
         // never closed under them. Stops and fades still reach it (they go to every
         // engine).
         self.watch.linger = false;
-        if keep
+        // A stream moving to a new system default with carts fired on it meanwhile:
+        // kept, unrouted, the same way.
+        for (k, out, engine) in moved_playing {
+            engines.push(engine);
+            self.audio.push(out);
+            self.audio_keys.push(k);
+            self.watch.linger = true;
+        }
+        if !self.watch.linger
+            && keep
             && let Some(i) = old.iter().position(|(k, _, engine)| {
                 let mut playing = false;
                 engine.status().for_each_voice(|_| playing = true);
@@ -387,6 +546,17 @@ impl Core {
         retire.extend(old.into_iter().map(|(_, out, engine)| (out, engine)));
 
         self.watch.missing = failed.iter().filter(|n| !n.is_empty()).cloned().collect();
+        // The system default failed, for an output set to it or as the stand-in: tried
+        // again by `watch_audio`, waiting longer each time it fails.
+        let default_failed =
+            failed.iter().any(|n| n.is_empty()) || (!failed.is_empty() && fallback.is_none());
+        self.watch.default_retry = default_failed.then(|| {
+            let wait = self
+                .watch
+                .default_retry
+                .map_or(WATCH_EVERY, |(_, w)| (w * 2).min(RETRY_MAX));
+            (Instant::now() + wait, wait)
+        });
         self.watch.back = false;
         self.watch.returned.clear();
         self.watch.rerouted.clear();
@@ -401,7 +571,30 @@ impl Core {
             // No outputs at all: the plays on the old ones are over (the Playout Log
             // says so, rather than showing them playing).
             c.attach_outputs(Vec::new(), Vec::new());
+            self.watch.routed.clear();
         } else {
+            // The stand-in plays on its device's first two channels. It is never
+            // used where an output that is playing there takes either of them: a
+            // missing output's carts must not be heard on another output (the default
+            // device can be a studio's feed to air).
+            // The stream an output plays on: its device's, when that has its channels.
+            let playing_on = |o: &crate::prefs::OutputPref| {
+                let d = devices.iter().position(|(n, _)| *n == o.device).unwrap_or(0);
+                opened[d].filter(|&e| {
+                    self.audio
+                        .get(e)
+                        .is_some_and(|a| o.first_channel + o.channels <= a.channels)
+                })
+            };
+            let stand_in = fallback.filter(|&f| {
+                let id = |e: usize| self.audio.get(e).and_then(|a| a.device_id.clone());
+                !outputs.iter().any(|o| {
+                    playing_on(o).is_some_and(|e| {
+                        o.first_channel < 2 && (e == f || (id(e).is_some() && id(e) == id(f)))
+                    })
+                })
+            });
+            self.watch.fallback = stand_in.map(|i| self.audio[i].device_name.clone());
             let routes = outputs
                 .iter()
                 .enumerate()
@@ -410,7 +603,12 @@ impl Core {
                         .iter()
                         .position(|(n, _)| *n == o.device)
                         .unwrap_or(0);
-                    match opened[d] {
+                    // Open, but without this output's channels.
+                    let short = opened[d]
+                        .and_then(|e| self.audio.get(e))
+                        .filter(|a| o.first_channel + o.channels > a.channels)
+                        .map(|a| a.channels);
+                    match playing_on(o) {
                         Some(engine) => Route {
                             engine,
                             offset: o.first_channel,
@@ -421,22 +619,46 @@ impl Core {
                             let letter = bubble_project::output_letter(i);
                             let to = match &self.watch.fallback {
                                 Some(f) => format!("plays on {f} until it returns"),
-                                None => "plays on Output A".into(),
+                                None => "silent until it returns".into(),
                             };
-                            self.output_errors.push(format!(
-                                "Output {letter} ({}) {to}",
-                                shown_device(&o.device)
-                            ));
-                            Route {
-                                engine: fallback.unwrap_or(0),
-                                offset: 0,
-                                channels: 2,
+                            self.output_errors.push(match short {
+                                Some(n) => format!(
+                                    "Output {letter} ({} {}) {}: the device has {n} channel{}",
+                                    shown_device(&o.device),
+                                    o.channel_text(),
+                                    match &self.watch.fallback {
+                                        Some(f) => format!("plays on {f}"),
+                                        None => "is silent".into(),
+                                    },
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                                None => {
+                                    format!("Output {letter} ({}) {to}", shown_device(&o.device))
+                                }
+                            });
+                            match stand_in {
+                                // Stereo, or mono on a one-channel device.
+                                Some(engine) => Route {
+                                    engine,
+                                    offset: 0,
+                                    channels: self.audio.get(engine).map_or(2, |a| a.channels.min(2)),
+                                },
+                                None => Route::SILENT,
                             }
                         }
                     }
                 })
                 .collect();
             c.attach_outputs(engines, routes);
+            // The outputs changed while this job ran (the job that follows opens what
+            // they need): until then they play only where they safely can.
+            let now = self.prefs.effective_outputs();
+            if now != outputs {
+                self.watch.routed = outputs;
+                let routes = self.meanwhile_routes(c.routes(), &now, &[]);
+                c.set_routes(routes);
+            }
+            self.watch.routed = now;
         }
         drop(c);
         let lost = std::mem::take(&mut self.watch.lost);
@@ -660,43 +882,52 @@ impl Core {
         }
 
         // A stand-in kept for carts still playing on it: closed once they have finished.
-        if self.watch.linger && self.watch.job.is_none() && self.reconnect_cuts_nothing() {
+        if self.watch.linger && self.watch.job.is_none() && self.lingering_idle() {
             self.rebuild_audio(&[], true);
         }
-        if self.watch.missing.is_empty() {
+        // Windows: streams on the system default are opened on the device that was the
+        // default then, so a new default is followed here (see `default_endpoint`).
+        let on_default = cfg!(windows) && self.audio_keys.iter().any(|k| k.is_empty());
+        if self.watch.missing.is_empty() && self.watch.default_retry.is_none() && !on_default {
             self.watch.pending = None;
             // Still watching while a kept stand-in waits for its carts.
             return self.watch.linger.then_some(WATCH_EVERY);
         }
-        // Ask for the device list off the UI thread; enumeration can be slow.
+        // Ask for the device list and the default off the UI thread; it can be slow.
         if let Some(rx) = &self.watch.pending {
             match rx.try_recv() {
-                Ok(names) => {
+                Ok((names, default)) => {
                     self.watch.pending = None;
-                    let returned: Vec<String> = self
-                        .watch
-                        .missing
-                        .iter()
-                        .filter(|m| names.contains(m))
-                        .cloned()
-                        .collect();
-                    if !returned.is_empty() {
-                        self.watch.back = true;
-                        self.watch.returned = returned;
+                    if let Some(names) = names {
+                        let returned: Vec<String> = self
+                            .watch
+                            .missing
+                            .iter()
+                            .filter(|m| names.contains(m))
+                            .cloned()
+                            .collect();
+                        if !returned.is_empty() {
+                            self.watch.back = true;
+                            self.watch.returned = returned;
+                        }
                     }
+                    self.follow_default(default);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.watch.pending = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         } else if !self.watch.back && self.watch.last.is_none_or(|t| t.elapsed() >= WATCH_EVERY) {
             self.watch.last = Some(Instant::now());
+            let list = !self.watch.missing.is_empty();
             let (tx, rx) = mpsc::channel();
             let repaint = self.repaint.clone();
             std::thread::spawn(move || {
-                let names = list_output_devices()
-                    .map(|l| l.into_iter().map(|d| d.name).collect())
-                    .unwrap_or_default();
-                let _ = tx.send(names);
+                let names = list.then(|| {
+                    list_output_devices()
+                        .map(|l| l.into_iter().map(|d| d.name).collect())
+                        .unwrap_or_default()
+                });
+                let _ = tx.send((names, default_output_id()));
                 repaint();
             });
             self.watch.pending = Some(rx);
@@ -706,6 +937,59 @@ impl Core {
             self.rebuild_audio(&[], true);
         }
         Some(WATCH_EVERY)
+    }
+
+    /// With the current default output's id: tries again to open a system default that
+    /// failed, once its wait is over and there is a default; and moves a stream opened on
+    /// an earlier default to the new one once nothing is playing on it, so carts are not
+    /// cut off (a default that went away takes its stream with it, and that stream is
+    /// reopened at once).
+    fn follow_default(&mut self, default: Option<String>) {
+        if self.watch.job.is_some() {
+            return;
+        }
+        let Some(default) = default else {
+            return;
+        };
+        if self
+            .watch
+            .default_retry
+            .is_some_and(|(at, _)| Instant::now() >= at)
+        {
+            crate::log::info("trying the system default output again");
+            self.rebuild_audio(&[], true);
+            return;
+        }
+        if !cfg!(windows) {
+            return;
+        }
+        let moved: Vec<usize> = self
+            .audio_keys
+            .iter()
+            .zip(&self.audio)
+            .enumerate()
+            .filter(|(_, (k, out))| {
+                k.is_empty() && out.device_id.as_ref().is_some_and(|id| *id != default)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if moved.is_empty() || self.watch.linger {
+            return;
+        }
+        let playing = {
+            let c = self.lock();
+            moved.iter().any(|i| {
+                c.engines().get(*i).is_some_and(|e| {
+                    let mut any = false;
+                    e.status().for_each_voice(|_| any = true);
+                    any
+                })
+            })
+        };
+        if !playing {
+            crate::log::info("the system default output changed: moving to it");
+            self.rebuild_moving(&[], &moved, true);
+        }
     }
 
     /// Reopens a stream whose audio callback has stopped with nothing said (a hung driver,
@@ -827,6 +1111,17 @@ impl Core {
     /// default standing in for the missing device, unless an output plays there anyway.
     /// So it waits only while carts play on that stand-in (those of the outputs that
     /// were moved onto it), not for silence everywhere.
+    /// Whether the streams kept only for carts still playing on them (no output plays
+    /// there) have nothing playing any more.
+    fn lingering_idle(&self) -> bool {
+        let c = self.lock();
+        c.engines().iter().enumerate().all(|(i, e)| {
+            let mut playing = false;
+            e.status().for_each_voice(|_| playing = true);
+            !playing || c.routes().iter().any(|r| r.engine == i)
+        })
+    }
+
     fn reconnect_cuts_nothing(&self) -> bool {
         if self.prefs.effective_outputs().iter().any(|o| o.device.is_empty()) {
             return true;
@@ -857,7 +1152,9 @@ impl Core {
     /// Status-bar text while a device is missing: by output letter ("Output A not
     /// available"), which the operator knows; device names are long and were cut off.
     pub fn audio_notice(&self) -> Option<String> {
-        if self.watch.missing.is_empty() {
+        // An output on the system default that failed is not a missing device (it has
+        // no name to wait for), but its output is still named as not available.
+        if self.watch.missing.is_empty() && self.watch.rerouted.is_empty() {
             return None;
         }
         // When a device returns, only the outputs on it are named as back.
@@ -897,7 +1194,7 @@ impl Core {
         }
         Some(match self.watch.fallback {
             Some(_) => "Not available: its carts play on the default output until it returns.",
-            None => "Not available: its carts play on another output until it returns.",
+            None => "Not available: its carts are silent until it returns.",
         }
         .into())
     }

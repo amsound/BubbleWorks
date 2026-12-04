@@ -474,7 +474,8 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
     let mut edit = edit;
     edit.extend([
         Item::Separator,
-        Item::action(t("Add Page"), Cmd::AddPage).enabled(st.edit_mode),
+        Item::action(t("Add Page"), Cmd::AddPage)
+            .enabled(st.edit_mode && pages < bubble_project::validate::MAX_PAGES),
         Item::action(t("Rename Page…"), Cmd::RenamePage).enabled(st.edit_mode),
         Item::sub(t("Grid Size"), grid),
         Item::action(t("Copy Page"), Cmd::CopyPage),

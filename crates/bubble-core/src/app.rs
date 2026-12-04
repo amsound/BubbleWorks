@@ -24,6 +24,7 @@ use crate::writer::{WriteDone, WriteJob, Writer};
 use crate::{cloud, crash};
 
 pub mod audio_out;
+pub mod cleanup;
 pub mod convert;
 pub mod session;
 
@@ -109,6 +110,7 @@ fn is_live(intent: &Intent) -> bool {
     matches!(
         intent,
         Intent::PointerDown(..)
+            | Intent::EditPress(..)
             | Intent::PointerUp(..)
             | Intent::StopAll(..)
             | Intent::StopPage(..)
@@ -127,8 +129,10 @@ fn is_live(intent: &Intent) -> bool {
             | Intent::SpeedNormal(..)
             | Intent::SlowToStop(..)
             | Intent::LiveGain(..)
+            | Intent::LivePan(..)
             | Intent::LiveSpeedRamp(..)
             | Intent::LiveLoop(..)
+            | Intent::LiveFades(..)
             | Intent::LiveTrim(..)
             | Intent::Seek(..)
             | Intent::PreviewAt(..)
@@ -152,6 +156,8 @@ fn test_prepare_delay() {
 pub enum Intent {
     RestoreBackup(PathBuf),
     PointerDown(Uuid, MouseButton),
+    /// A left click or tap on a cart in Edit mode (plays and stops).
+    EditPress(Uuid),
     PointerUp(Uuid),
     StopAll(bool),
     StopPage(usize),
@@ -205,9 +211,13 @@ pub enum Intent {
     Trigger(Uuid),
     /// Play a cart with unsaved Cart Setup settings.
     LiveGain(Uuid, f32, bool),
+    /// A playing cart's pan now, not saved (Cart Setup while it plays).
+    LivePan(Uuid, f32),
     LiveSpeedRamp(Uuid, f32, u32),
     /// Cart Setup: turn looping on or off on the playing preview.
     LiveLoop(Uuid, bool),
+    /// Cart Setup: new fade-in and fade-out for the playing preview.
+    LiveFades(Uuid, Option<bubble_project::FadeSpec>, Option<bubble_project::FadeSpec>),
     /// Cart Setup: new In and Out (seconds) for the playing preview.
     LiveTrim(Uuid, f64, f64),
     /// Cart Setup: move the playing preview to seconds from the file start.
@@ -455,7 +465,7 @@ pub struct Core {
     /// Output peaks per playing cart (linear), gathered by every snapshot and kept
     /// until a meter takes them: a snapshot taken for another reason must not lose
     /// them.
-    peaks: Mutex<HashMap<Uuid, (f32, f32)>>,
+    peaks: Mutex<HashMap<Uuid, bubble_engine::VoicePeaks>>,
     /// The disk check under way for the intent at the head of the line, if any.
     preparing: Option<Preparing>,
     /// Intents made after it, in order, each with the session it was made for.
@@ -473,6 +483,8 @@ pub struct Core {
     backups_of: Option<Uuid>,
     /// Said on the page bar for a moment after an import.
     pub import_note: Option<(String, Instant)>,
+    /// Closing waits for this job to finish (said on the status line).
+    pub closing_after_job: Option<String>,
     /// When a version was last kept for Restore from Backup, and at which edit.
     backup_at: Instant,
     backup_edits: u64,
@@ -526,6 +538,8 @@ pub struct Core {
     pub clipboard: Option<CartClip>,
     /// Copied page (Copy Page / Paste Page).
     pub page_clip: Option<bubble_control::PageClip>,
+    /// Session Settings' count of unused audio files (see [`cleanup`]).
+    pub cleanup: cleanup::Cleanup,
     /// Session being read in the background.
     pub opening: Option<PendingOpen>,
     /// Identifies this run's untitled recovery file.
@@ -595,6 +609,7 @@ impl Core {
             backup_versions: Vec::new(),
             backups_of: None,
             import_note: None,
+            closing_after_job: None,
             backup_at: Instant::now(),
             backup_edits: 0,
             dropouts: 0,
@@ -620,6 +635,7 @@ impl Core {
             files: FileDialogs::new(repaint.clone()),
             clipboard: None,
             page_clip: None,
+            cleanup: Default::default(),
             opening: None,
             session_id: crate::autosave::new_session_id(),
             started: Instant::now(),
@@ -1113,7 +1129,7 @@ impl Core {
     }
 
     /// The peaks seen since the last call (linear, per playing cart), for a meter.
-    pub fn take_peaks(&self) -> HashMap<Uuid, (f32, f32)> {
+    pub fn take_peaks(&self) -> HashMap<Uuid, bubble_engine::VoicePeaks> {
         let fresh = self.lock().take_cart_peaks();
         let mut acc = self.peaks.lock().unwrap_or_else(|e| e.into_inner());
         merge_peaks(&mut acc, fresh);
@@ -1430,7 +1446,13 @@ impl Core {
     /// Applies the result of the disk check when it is back, then goes on with the
     /// intents that waited behind it. Call once per frame.
     pub fn poll_prepared(&mut self) {
-        let Some(p) = &self.preparing else { return };
+        let Some(p) = &self.preparing else {
+            // Intents held while unused files were moved to the Recycle Bin go on.
+            if !self.waiting.is_empty() && !self.cleanup.moving() {
+                self.drain_waiting();
+            }
+            return;
+        };
         let (intent, prepared) = match p.rx.try_recv() {
             Ok(done) => done,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1499,6 +1521,12 @@ impl Core {
                 continue;
             }
             if needs_disk(&intent) {
+                // Files are not added while unused ones are being moved to the Recycle
+                // Bin (one could be the file being added): it waits for the move.
+                if self.cleanup.moving() {
+                    self.waiting.push_front((session, intent));
+                    break;
+                }
                 self.start_prepare(intent);
             } else {
                 self.apply_intents(vec![(intent, Prepared::Nothing)]);
@@ -1516,6 +1544,10 @@ impl Core {
     pub fn settle(&mut self, limit: Duration) {
         let t = Instant::now();
         while (self.preparing.is_some() || !self.waiting.is_empty()) && t.elapsed() < limit {
+            // Edits held for a move to the Recycle Bin go on once it is done.
+            if self.cleanup.moving() {
+                self.poll_unused(false);
+            }
             self.poll_prepared();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1531,14 +1563,18 @@ impl Core {
         for intent in intents {
             // A key pressed while learning is an edit (the trigger it learns), so it
             // takes its place in line; outside learning it triggers, and never waits.
-            let learned_key = matches!(intent, Intent::Input(_)) && self.preparing.is_some() && {
+            let learned_key = matches!(intent, Intent::Input(_))
+                && (self.preparing.is_some() || !self.waiting.is_empty())
+                && {
                 self.apply_intents(std::mem::take(&mut ready));
                 self.lock().learning().is_some()
             };
             if learned_key {
                 let session = self.session_key().0;
                 self.waiting.push_back((session, intent));
-            } else if is_live(&intent) || (self.preparing.is_none() && !needs_disk(&intent)) {
+            } else if is_live(&intent)
+                || (self.preparing.is_none() && self.waiting.is_empty() && !needs_disk(&intent))
+            {
                 // Learning ended or moved to another cart: a key that waited for the
                 // old learning must not turn into a trigger later.
                 if matches!(
@@ -1548,7 +1584,7 @@ impl Core {
                     self.waiting.retain(|(_, i)| !matches!(i, Intent::Input(_)));
                 }
                 ready.push((intent, Prepared::Nothing));
-            } else if self.preparing.is_none() {
+            } else if self.preparing.is_none() && self.waiting.is_empty() && !self.cleanup.moving() {
                 // What came before it goes first.
                 self.apply_intents(std::mem::take(&mut ready));
                 self.start_prepare(intent);
@@ -1581,6 +1617,10 @@ impl Core {
             let result: Result<(), String> = match intent {
                 Intent::PointerDown(id, b) => {
                     c.pointer_down(id, b);
+                    Ok(())
+                }
+                Intent::EditPress(id) => {
+                    c.pointer_down_editing(id);
                     Ok(())
                 }
                 Intent::PointerUp(id) => {
@@ -1693,9 +1733,16 @@ impl Core {
                         .pages
                         .last()
                         .map_or((4, 6), |p| (p.rows, p.cols));
-                    let p = c.add_page(&format!("Page {n}"), r, col);
-                    c.set_current_page(p);
-                    Ok(())
+                    match c.add_page(&format!("Page {n}"), r, col) {
+                        Some(p) => {
+                            c.set_current_page(p);
+                            Ok(())
+                        }
+                        None => Err(format!(
+                            "A session has at most {} pages",
+                            bubble_project::validate::MAX_PAGES
+                        )),
+                    }
                 }
                 Intent::RemovePage(p) => c.remove_page(p).map_err(|e| e.to_string()),
                 Intent::CreateControl(p, r, col, kind, group) => {
@@ -1712,11 +1759,7 @@ impl Core {
                         Ok(())
                     }
                 }
-                Intent::Append(p) => {
-                    let first = c.append_project(p);
-                    c.set_current_page(first);
-                    Ok(())
-                }
+                Intent::Append(p) => c.append_project(p).map(|first| c.set_current_page(first)),
                 Intent::MovePage(a, b) => {
                     c.move_page(a, b);
                     Ok(())
@@ -1884,12 +1927,20 @@ impl Core {
                     c.set_live_gain(id, db, muted);
                     Ok(())
                 }
+                Intent::LivePan(id, pan) => {
+                    c.set_live_pan(id, pan);
+                    Ok(())
+                }
                 Intent::LiveSpeedRamp(id, v, ms) => {
                     c.set_live_speed(id, v, ms);
                     Ok(())
                 }
                 Intent::LiveLoop(id, looping) => {
                     c.set_live_loop(id, looping);
+                    Ok(())
+                }
+                Intent::LiveFades(id, fade_in, fade_out) => {
+                    c.set_live_fades(id, fade_in, fade_out);
                     Ok(())
                 }
                 Intent::LiveTrim(id, a, b) => {
@@ -2349,11 +2400,15 @@ fn session_open(snap: &Snapshot) -> bool {
 }
 
 /// Keeps the larger peak of each channel per cart.
-fn merge_peaks(acc: &mut HashMap<Uuid, (f32, f32)>, fresh: HashMap<Uuid, (f32, f32)>) {
-    for (id, (l, r)) in fresh {
+fn merge_peaks(
+    acc: &mut HashMap<Uuid, bubble_engine::VoicePeaks>,
+    fresh: HashMap<Uuid, bubble_engine::VoicePeaks>,
+) {
+    for (id, peaks) in fresh {
         let e = acc.entry(id).or_default();
-        e.0 = e.0.max(l);
-        e.1 = e.1.max(r);
+        for (a, b) in e.iter_mut().zip(peaks) {
+            *a = a.max(b);
+        }
     }
 }
 
@@ -2366,12 +2421,170 @@ mod tests {
         static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let home = HOME.get_or_init(|| {
             let d = tempfile::tempdir().unwrap();
-            // SAFETY: set once, before any test of this module reads it.
-            unsafe { std::env::set_var("BUBBLE_HOME", d.path()) };
+            // SAFETY: set once, before any test of this module reads it. The silent
+            // test device (8 channels) lets outputs be opened without hardware.
+            unsafe {
+                std::env::set_var("BUBBLE_HOME", d.path());
+                std::env::set_var("BUBBLE_TEST_DEVICE", "8");
+            }
             d
         });
         let _ = home;
         (Core::new(Arc::new(|| {})), tempfile::tempdir().unwrap())
+    }
+
+    /// Outputs on the silent test device, opened.
+    fn core_with_outputs(places: &[(u16, u16)]) -> (Core, tempfile::TempDir) {
+        let (mut core, dir) = core();
+        let device = bubble_engine::device::test_device().unwrap().0;
+        core.prefs.outputs = places
+            .iter()
+            .map(|&(first, ch)| crate::prefs::OutputPref {
+                device: device.clone(),
+                first_channel: first,
+                channels: ch,
+                alias: String::new(),
+            })
+            .collect();
+        core.open_audio();
+        let until = Instant::now() + Duration::from_secs(10);
+        while core.lock().routes().len() != places.len() || core.audio_opening() {
+            assert!(Instant::now() < until, "the test device did not open");
+            core.watch_audio();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (core, dir)
+    }
+
+    #[test]
+    fn a_cart_fired_while_outputs_change_plays_where_its_letter_now_is() {
+        // A, B, C on Ch 1-2, 3-4, 5-6; B is removed, so C becomes B, and a new output
+        // on a device still being opened is added as C.
+        let (mut core, _dir) = core_with_outputs(&[(0, 2), (2, 2), (4, 2)]);
+        let mut list = core.prefs.outputs.clone();
+        list.remove(1);
+        list.push(crate::prefs::OutputPref {
+            device: "A device being opened".into(),
+            first_channel: 0,
+            channels: 2,
+            alias: String::new(),
+        });
+        core.set_outputs(list, &[Some(0), Some(2), None], false, false);
+        // Before the new device is open (watch_audio has not run): the new B plays on
+        // old C's channels, never old B's; the new C plays nowhere yet.
+        let routes = core.lock().routes().to_vec();
+        assert_eq!((routes[0].offset, routes[1].offset), (0, 4));
+        assert_eq!(routes[2], bubble_control::Route::SILENT);
+    }
+
+    /// Calls `watch_audio` until `done`, or fails after ten seconds.
+    fn watch_until(core: &mut Core, what: &str, done: impl Fn(&Core) -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done(core) {
+            assert!(Instant::now() < until, "{what}");
+            core.watch_audio();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn voices_on(core: &Core, engine: usize) -> usize {
+        let mut n = 0;
+        if let Some(e) = core.lock().engines().get(engine) {
+            e.status().for_each_voice(|_| n += 1);
+        }
+        n
+    }
+
+    #[test]
+    fn a_stream_moving_to_a_new_default_keeps_a_cart_fired_meanwhile() {
+        let (mut core, dir) = core_with_outputs(&[(0, 2)]);
+        let wav = dir.path().join("t.wav");
+        std::fs::write(&wav, crate::testutil::wav_bytes(480_000, 48_000)).unwrap();
+        let cart = core.lock().assign_file(0, 0, 0, &wav).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while core.lock().assets_pending() > 0 {
+            core.lock().tick();
+            assert!(Instant::now() < until, "the audio never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The stream starts moving (as to a new Windows default), then a cart is fired
+        // on it before the new one is open.
+        core.rebuild_moving(&[], &[0], true);
+        assert!(core.lock().trigger(cart, bubble_control::TriggerSource::Key, None));
+        // The audio thread takes the cart up (without the move being looked at).
+        let until = Instant::now() + Duration::from_secs(10);
+        while voices_on(&core, 0) != 1 {
+            assert!(Instant::now() < until, "the cart never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        watch_until(&mut core, "the move never finished", |c| !c.audio_opening());
+        // The new stream takes the output; the old one plays the cart to its end.
+        assert_eq!(core.lock().engines().len(), 2);
+        assert_eq!(core.lock().routes()[0].engine, 0);
+        assert_eq!((voices_on(&core, 0), voices_on(&core, 1)), (0, 1), "the cart was cut");
+        // Once it has finished, the old stream closes.
+        core.lock().stop_all(false);
+        watch_until(&mut core, "the old stream never closed", |c| {
+            !c.audio_opening() && c.lock().engines().len() == 1
+        });
+    }
+
+    #[test]
+    fn apply_stops_a_missing_outputs_carts_when_the_stand_in_is_taken() {
+        // A on the test device, B on a device that is not there: B plays on the system
+        // default as its stand-in.
+        let (mut core, _dir) = core();
+        let device = bubble_engine::device::test_device().unwrap().0;
+        let out = |device: &str| crate::prefs::OutputPref {
+            device: device.into(),
+            first_channel: 0,
+            channels: 2,
+            alias: String::new(),
+        };
+        core.prefs.outputs = vec![out(&device), out("A device that is not there")];
+        core.open_audio();
+        watch_until(&mut core, "the outputs never opened", |c| {
+            !c.audio_opening() && c.lock().routes().len() == 2
+        });
+        if core.watch.fallback.is_none() {
+            // No system default to stand in (a machine with no sound device): nothing
+            // plays on one, so there is nothing to stop.
+            return;
+        }
+        assert_eq!(core.watch.rerouted, vec![1]);
+        // Moving A to the system default's Ch 1-2 takes the stand-in's channels: B's
+        // carts stop rather than play on over A.
+        let list = vec![out(""), out("A device that is not there")];
+        let effect = core.apply_effect(&list, &[Some(0), Some(1)], core.prefs.rate(), core.prefs.buffer_frames);
+        assert_eq!(effect, crate::outputs::ApplyEffect::Stops(vec![0, 1]));
+        // On its Ch 3-4 instead, B carries on.
+        let mut list = list;
+        list[0].first_channel = 2;
+        let effect = core.apply_effect(&list, &[Some(0), Some(1)], core.prefs.rate(), core.prefs.buffer_frames);
+        assert_eq!(effect, crate::outputs::ApplyEffect::Stops(vec![0]));
+    }
+
+    #[test]
+    fn a_device_short_of_channels_opens_with_all_it_has() {
+        // A on Ch 1-2 and B on Ch 9-10 of an 8-channel device: it opens with its 8
+        // channels, A plays, and only B is unavailable.
+        let (mut core, _dir) = core();
+        let device = bubble_engine::device::test_device().unwrap().0;
+        let out = |first: u16| crate::prefs::OutputPref {
+            device: device.clone(),
+            first_channel: first,
+            channels: 2,
+            alias: String::new(),
+        };
+        core.prefs.outputs = vec![out(0), out(8)];
+        core.open_audio();
+        watch_until(&mut core, "the outputs never opened", |c| {
+            !c.audio_opening() && c.lock().routes().len() == 2
+        });
+        assert_eq!(core.audio[0].channels, 8);
+        let routes = core.lock().routes().to_vec();
+        assert_eq!((routes[0].engine, routes[0].offset), (0, 0));
+        assert!(core.watch.rerouted == vec![1], "{:?}", core.watch.rerouted);
     }
 
     fn cell_made(core: &Core) -> bool {
@@ -2393,6 +2606,50 @@ mod tests {
         core.settle(Duration::from_secs(5));
         assert!(!core.is_preparing() && core.waiting.is_empty());
         assert!(!cell_made(&core), "the clear ran before the assign");
+    }
+
+    #[test]
+    fn files_added_while_unused_files_are_recycled_wait_for_the_move() {
+        let (mut core, dir) = core();
+        let file = dir.path().join("a.wav");
+        std::fs::write(&file, b"not really audio").unwrap();
+        let done = core.cleanup.pretend_moving();
+        core.apply(vec![
+            Intent::AssignFiles(0, 0, 0, vec![file]),
+            Intent::ClearCell(0, 0, 0),
+        ]);
+        // Neither the assign nor the edit after it has gone ahead.
+        assert!(!core.is_preparing());
+        assert_eq!(core.waiting.len(), 2);
+        core.poll_prepared();
+        assert_eq!(core.waiting.len(), 2);
+        done.send(Ok("moved".into())).unwrap();
+        core.poll_unused(false);
+        assert!(!core.cleanup.moving());
+        core.poll_prepared();
+        core.settle(Duration::from_secs(5));
+        assert!(!core.is_preparing() && core.waiting.is_empty());
+        assert!(!cell_made(&core), "the clear ran before the assign");
+    }
+
+    #[test]
+    fn a_job_started_while_unused_files_are_recycled_waits_for_the_move() {
+        let (mut core, _dir) = core();
+        core.cleanup.gate.store(true, std::sync::atomic::Ordering::Release);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = ran.clone();
+        core.start_job("Copying…".into(), move |_| {
+            r.store(true, std::sync::atomic::Ordering::Release);
+            session::JobResult::Failed("done".into())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!ran.load(std::sync::atomic::Ordering::Acquire), "the job ran during the move");
+        core.cleanup.gate.store(false, std::sync::atomic::Ordering::Release);
+        let t = Instant::now();
+        while !ran.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(t.elapsed() < Duration::from_secs(10), "the job never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -3407,6 +3664,41 @@ mod tests {
         assert_eq!(ns.name, "Taken");
         assert_eq!(ns.location, dir.path());
         assert!(ns.error.as_deref().is_some_and(|e| e.contains("already exists")));
+    }
+
+    #[test]
+    fn a_file_bubble_cannot_play_is_not_copied_into_the_session_and_says_why() {
+        let (mut core, dir) = core();
+        core.apply(vec![Intent::CreateSession(
+            dir.path().to_path_buf(),
+            "Show".into(),
+            false,
+            AfterCreate::Empty,
+        )]);
+        core.settle(Duration::from_secs(5));
+        let src = tempfile::tempdir().unwrap();
+        let good = src.path().join("Stereo.wav");
+        let bad = src.path().join("Eight.wav");
+        std::fs::write(&good, crate::testutil::wav_bytes_channels(4800, 48_000, 2)).unwrap();
+        std::fs::write(&bad, crate::testutil::wav_bytes_channels(4800, 48_000, 8)).unwrap();
+        core.assign_into_session(0, 0, 0, vec![bad, good]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while core.job.is_some() {
+            assert!(Instant::now() < until, "the copy never finished");
+            let mut intents = Vec::new();
+            core.poll_job(&mut intents);
+            core.apply(intents);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        core.settle(Duration::from_secs(5));
+        let audio = dir.path().join("Show").join(bubble_project::session::AUDIO_DIR);
+        let names: Vec<String> = std::fs::read_dir(&audio)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["Stereo.wav".to_string()], "only the stereo file is copied");
+        let said = core.prompts.error.clone().unwrap_or_default();
+        assert!(said.contains("not added") && said.contains("Eight.wav"), "said: {said}");
     }
 
     #[test]

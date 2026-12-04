@@ -108,6 +108,8 @@ A package is the session plus the audio it uses (layout verified against a real 
 
 ## D-24 Multiple outputs: machine-defined letters, one stream per device — Accepted
 
+Superseded by D-72 (the limiter, and what Apply stops).
+
 As in the reference, outputs are set up per machine (Settings → Outputs): tick channel ranges on any device (stereo pairs, single mono channels, or 5.1 groups of six), give them optional aliases and order them. The order gives the letters: Output A, Output B, … A cart stores only its letter, so a project plays on whatever "Output B" is on the machine it is opened on; a letter not set up there falls back to Output A. Every output is shared with other applications (WASAPI shared mode on Windows, CoreAudio and ALSA/PipeWire as normal), never exclusive.
 
 The app opens one stream (and mixer) per distinct device, with as many channels as its outputs need, all at one sample rate: **48 kHz by default** (Settings → Sample Rate), 32-bit float when the device offers it (CoreAudio always does). The mixer works in 32-bit float throughout. Assets are resampled once to that rate, which is why every device must run at it; a device that cannot is reported and its outputs fall back to Output A. Each voice writes to its output's channel range: mono sums L+R at half level each; stereo is the normal L/R path; 5.1 routes a six-channel source channel for channel (other sources to its front L/R). Exclusive groups and stop-others act across devices: the controller sends the matching stop to every other device's mixer. The safety limiter is per device, so outputs that share a device share its limiter.
@@ -221,6 +223,8 @@ The main window is ported to Slint as a second binary, `crates/bubble-slint` (`B
 - **Design** (2026-10-23, agreed on the "Bubble main window design" canvas): system font with plain figures; tiles with one icon row after an output badge, the state border and progress as one shape, a pulsing Learn border, "|" or Shift-Return line breaks; one non-modal busy popover for all background work (loading audio, copying, opening, importing, converting) instead of per-tile text; page tabs with the current page inverted and a yellow bar when something on it plays; PAGE STOP / ALL STOP; quick edit as a popover beside the cart (Label, Colour, Gain, Output, Fade Out, Group, Hotkey; Loop / Play Next / Stop All toggles; Copy, Paste, Replace File, Delete); native context menus with destructive items last; dialog buttons in each platform's order; cupertino widgets on macOS, fluent elsewhere, with flat buttons. View ▸ Interface Size is removed from both interfaces.
 
 ## D-42 Settings split by where they belong: this computer or the session — Accepted (app)
+
+Superseded by D-72 (what Apply stops).
 
 The settings grew one at a time, in menus and two windows. They are now in two places, by what they depend on:
 
@@ -351,3 +355,11 @@ Every fade uses a raised cosine on the level, (1 − cos(π·t)) / 2: slow to le
 ## D-70 Built-in typefaces only — Accepted (interface, 2026-12-02)
 
 On Windows the interface and the default tile lettering are Segoe UI Variable (Windows 11), or Selawik where Windows does not have it (Windows 10); Selawik is Microsoft's open match for Segoe UI and is built in. A session's tile typeface can only be one of the faces built into BubbleWorks, all under the SIL Open Font License: Atkinson Hyperlegible Next, Inter, Noto Sans, Selawik and Source Sans 3, no weights offered: each is built in at semibold, the weight tile labels are drawn in (Selawik also regular and bold, for the interface). No fonts installed on the PC are offered, so a session looks the same on every machine. A session that already names another font keeps it and shows it in the list. macOS is unchanged for now.
+
+## D-71 Channel mapping keeps line-up level — Accepted (engine, 2026-12-03)
+
+A line-up tone reads the same level whatever the output. A mono file on a stereo output plays on both sides at its own level (dual mono), and pan is a balance that turns one side down; it was constant power, which put a mono file 3 dB low on each side. A stereo file on a mono output is (L + R) / 2, so the same −18 dBFS on both sides reads −18 dBFS. A 6-channel file on a 5.1 output plays channel for channel; on a stereo or mono output it folds to Lo/Ro (centre and surrounds at −3 dB, LFE dropped). Only mono, stereo and 5.1 files are accepted: a 6-channel file is taken as L R C LFE Ls Rs (broadcast and WAV order, not the consumer order with centre and LFE on 5 and 6), and files of any other width are refused when loaded, with the reason shown, rather than guessed at. A tone on every channel of a 5.1 file therefore reads louder folded to stereo (−18 dBFS on all six reads about −10.3 dBFS), as the standard downmix intends; mono and stereo line-up tones read the same everywhere. A route past a device's last channel plays nowhere rather than on its first channels, which could be another output's. Cart Setup's meter has a bar per channel of the cart's output (one for mono, two for stereo, six for 5.1).
+
+## D-72 A limiter per output; Apply stops only changed outputs — Accepted (engine, 2026-12-03)
+
+The safety limiter works per BubbleWorks output, not per device: a loud 5.1 output on channels 3–8 no longer turns down the stereo output on channels 1–2 of the same device. Pressing Apply in Settings > Audio hard-stops whatever plays on an output whose device or channels change, or that is removed (owner's rule), and from then on its carts play as now set up; carts on unchanged outputs keep playing, and a note before Apply says which outputs will stop. A change of sample rate or buffer size still reopens every device and stops everything. An output keeps its letter and its carts when its device or channels change.

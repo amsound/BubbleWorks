@@ -254,3 +254,76 @@ fn packed_24_bit_samples_read_back_exactly() {
         assert_eq!(buf.frame(i / 2).get(i % 2), *v as f32 / 8_388_608.0, "frame read {i}");
     }
 }
+
+#[test]
+fn only_mono_stereo_and_5_1_files_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    for ch in 1..=8u16 {
+        let path = dir.path().join(format!("c{ch}.wav"));
+        let spec = hound::WavSpec {
+            channels: ch,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..4800 * ch as usize {
+            w.write_sample(1000i16).unwrap();
+        }
+        w.finalize().unwrap();
+        let r = load_for_engine(&path, 48_000);
+        if matches!(ch, 1 | 2 | 6) {
+            assert!(r.is_ok(), "{ch} channels: {:?}", r.err());
+        } else {
+            let Err(e) = r else {
+                panic!("{ch} channels accepted");
+            };
+            let e = e.to_string();
+            assert!(e.contains(&format!("{ch}-channel")), "{ch}: {e}");
+        }
+    }
+}
+
+#[test]
+fn an_earlier_conversion_is_recognised_and_another_file_is_not() {
+    use bubble_engine::loader::{convert_to_wav, is_conversion_of};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("Bed.wav");
+    tone_wav(&src, 44_100, 16, 1.5);
+    let dst = dir.path().join("Bed 48k.wav");
+    convert_to_wav(&src, &dst, 48_000).unwrap();
+    assert_eq!(is_conversion_of(&src, &dst, 48_000), Some(44_100));
+    // At another engine rate it is not the one wanted.
+    assert_eq!(is_conversion_of(&src, &dst, 44_100), None);
+    // A different file of the same name (another length) is not taken for it.
+    let other = dir.path().join("Other.wav");
+    tone_wav(&other, 44_100, 16, 2.0);
+    assert_eq!(is_conversion_of(&other, &dst, 48_000), None);
+    // Nor is a missing one.
+    assert_eq!(is_conversion_of(&src, &dir.path().join("none.wav"), 48_000), None);
+}
+
+#[test]
+fn a_file_with_more_than_six_channels_is_refused_before_copying() {
+    use bubble_engine::loader::check_playable;
+    let dir = tempfile::tempdir().unwrap();
+    let ok = dir.path().join("Stereo.wav");
+    tone_wav(&ok, 48_000, 16, 0.1);
+    assert!(check_playable(&ok).is_ok());
+    let eight = dir.path().join("Eight.wav");
+    let spec = hound::WavSpec {
+        channels: 8,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(&eight, spec).unwrap();
+    for _ in 0..4800 * 8 {
+        w.write_sample(0i16).unwrap();
+    }
+    w.finalize().unwrap();
+    assert!(check_playable(&eight).is_err());
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, b"not audio").unwrap();
+    assert!(check_playable(&text).is_err());
+}

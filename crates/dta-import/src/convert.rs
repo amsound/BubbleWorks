@@ -19,8 +19,9 @@ use crate::dta::{self, HotKey, MidiMsg, Session};
 use crate::paths::{DriveMap, PathTranslator, windows_file_name};
 use crate::report::{AssetReport, CartReport, CartStatus, Report, Source, Summary, Unsupported};
 
-/// Largest grid a Bubble page supports.
-const MAX_GRID: i32 = 16;
+/// Largest grid a BubbleWorks page can be set up with (columns, rows).
+const MAX_COLS: i32 = bubble_project::validate::MAX_COLS as i32;
+const MAX_ROWS: i32 = bubble_project::validate::MAX_ROWS as i32;
 
 /// Marks values whose meaning has not yet been confirmed with a known-value save.
 const UNCONFIRMED: &str = "legacy encoding not yet confirmed by a known-value save; check it";
@@ -76,10 +77,10 @@ impl Layout {
             return Err(err);
         }
         let per_page = (cols * rows) as usize;
-        if per_page > (MAX_GRID * MAX_GRID) as usize {
+        if per_page > (MAX_COLS * MAX_ROWS) as usize {
             return Err(err);
         }
-        if cols <= MAX_GRID && rows <= MAX_GRID {
+        if cols <= MAX_COLS && rows <= MAX_ROWS {
             return Ok(Layout {
                 ref_cols: cols as u16,
                 per_page,
@@ -88,7 +89,10 @@ impl Layout {
                 reflowed: false,
             });
         }
-        let new_cols = cols.min(MAX_GRID);
+        // Wide enough that the rows fit too.
+        let new_cols = cols
+            .max((per_page as i32 + MAX_ROWS - 1) / MAX_ROWS)
+            .min(MAX_COLS);
         let new_rows = (per_page as i32 + new_cols - 1) / new_cols;
         Ok(Layout {
             ref_cols: cols as u16,
@@ -367,7 +371,7 @@ pub fn convert(
     let session_unsupported = Vec::new();
     if layout.reflowed {
         session_warnings.push(format!(
-            "reference grid {} × {} exceeds BubbleWorks' 16 × 16; buttons were reflowed row by row into {} × {}",
+            "reference grid {} × {} exceeds BubbleWorks' 20 × 10; buttons were reflowed row by row into {} × {}",
             session.grid_columns, session.grid_rows, layout.cols, layout.rows
         ));
     }
@@ -377,7 +381,7 @@ pub fn convert(
     let offset = (-session.gain_offset as f32).clamp(GAIN_MIN_DB, GAIN_MAX_DB);
     session_warnings.push(format!(
         "reference gain offset {offset} dB not imported: BubbleWorks' output level is set on \
-         each computer (Audio ▸ Output Level, −10 dB by default); cart gains kept as stored"
+         each computer (Audio > Output Level, −10 dB by default); cart gains kept as stored"
     ));
     if !session.options.hotkeys_on {
         session_warnings.push(
@@ -465,7 +469,7 @@ pub fn convert(
     }
     if assets_missing > 0 {
         manual.push(format!(
-            "Relink {assets_missing} missing file(s) (File ▸ Relink Missing Files…)"
+            "Relink {assets_missing} missing file(s) (File > Relink Missing Files…)"
         ));
     }
     let midi_bindings = project
@@ -1203,10 +1207,17 @@ mod tests {
         assert_eq!(l.position(5), (0, 1, 0));
         assert_eq!(l.position(15), (1, 0, 0));
         assert_eq!(l.position(319), (21, 0, 4));
+        // The reference's widest layouts fit as they are now.
         let wide = Layout::new(20, 8).unwrap();
-        assert!(wide.reflowed);
-        assert_eq!((wide.cols, wide.rows), (16, 10));
-        assert_eq!(wide.position(20), (0, 1, 4));
+        assert!(!wide.reflowed);
+        assert_eq!((wide.cols, wide.rows), (20, 8));
+        assert_eq!(wide.position(20), (0, 1, 0));
+        assert!(!Layout::new(16, 10).unwrap().reflowed);
+        // Too tall: made wider so the rows fit.
+        let tall = Layout::new(8, 16).unwrap();
+        assert!(tall.reflowed);
+        assert_eq!((tall.cols, tall.rows), (13, 10));
+        assert_eq!(tall.position(13), (0, 1, 0));
         assert!(Layout::new(0, 3).is_err());
         assert!(Layout::new(20, 16).is_err());
     }

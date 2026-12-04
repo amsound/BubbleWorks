@@ -14,18 +14,19 @@ const HOLD_S: f32 = 1.0;
 pub const TICKS: &[f32] = &[0.0, -10.0, -18.0, -60.0];
 
 #[derive(Clone, Copy, Debug)]
+/// Up to six channels (a 5.1 output); a mono or stereo meter uses the first one or two.
 pub struct Ppm {
-    level: [f32; 2],
-    hold: [f32; 2],
-    hold_age: [f32; 2],
+    level: [f32; 6],
+    hold: [f32; 6],
+    hold_age: [f32; 6],
 }
 
 impl Default for Ppm {
     fn default() -> Self {
         Ppm {
-            level: [FLOOR_DB; 2],
-            hold: [FLOOR_DB; 2],
-            hold_age: [0.0; 2],
+            level: [FLOOR_DB; 6],
+            hold: [FLOOR_DB; 6],
+            hold_age: [0.0; 6],
         }
     }
 }
@@ -40,9 +41,9 @@ pub fn to_db(lin: f32) -> f32 {
 
 impl Ppm {
     /// Feeds the linear peaks seen since the last frame, `dt` seconds ago.
-    pub fn update(&mut self, peak: (f32, f32), dt: f32) {
+    pub fn update(&mut self, peak: [f32; 6], dt: f32) {
         let dt = dt.clamp(0.0, 0.5);
-        for (i, p) in [peak.0, peak.1].into_iter().enumerate() {
+        for (i, p) in peak.into_iter().enumerate() {
             let db = to_db(p);
             let fallen = self.level[i] - FALL_DB_PER_S * dt;
             self.level[i] = db.max(fallen).max(FLOOR_DB);
@@ -56,13 +57,13 @@ impl Ppm {
         }
     }
 
-    /// Left and right level (dBFS).
-    pub fn level(&self) -> [f32; 2] {
+    /// Level per channel (dBFS).
+    pub fn level(&self) -> [f32; 6] {
         self.level
     }
 
-    /// Left and right peak-hold (dBFS).
-    pub fn hold(&self) -> [f32; 2] {
+    /// Peak-hold per channel (dBFS).
+    pub fn hold(&self) -> [f32; 6] {
         self.hold
     }
 
@@ -103,11 +104,11 @@ mod tests {
     #[test]
     fn rises_instantly_and_falls_20_db_in_0_6_s() {
         let mut m = Ppm::default();
-        m.update((0.5, 0.25), 0.02);
+        m.update([0.5, 0.25, 0.0, 0.0, 0.0, 0.0], 0.02);
         assert!((m.level()[0] - (-6.02)).abs() < 0.01);
         assert!((m.level()[1] - (-12.04)).abs() < 0.01);
         for _ in 0..6 {
-            m.update((0.0, 0.0), 0.1);
+            m.update([0.0; 6], 0.1);
         }
         assert!((m.level()[0] - (-26.02)).abs() < 0.05, "{}", m.level()[0]);
     }

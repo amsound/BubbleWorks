@@ -651,7 +651,7 @@ fn tile_time_reflects_trim_and_speed() {
     run(&mut c, &mut m, 9600);
     assert_eq!(c.runtime()[&cart].speed, 1.0);
     let peaks = c.take_cart_peaks();
-    let (l, _) = peaks[&cart];
+    let l = peaks[&cart][0];
     assert!((20.0 * l.log10() + 18.0).abs() < 0.3, "meter sees −18 dBFS");
     // x0: slows to 0 % and the cart ends there.
     c.edit_cart(cart, |x| x.slowdown_ms = 100);
@@ -931,7 +931,7 @@ fn pages_move_and_paste_replaces_layout() {
     let (mut c, _m) = setup();
     c.assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
         .unwrap();
-    let p2 = c.add_page("Two", 2, 3);
+    let p2 = c.add_page("Two", 2, 3).unwrap();
     c.set_current_page(0);
     c.move_page(0, p2);
     assert_eq!(c.project().pages[0].name, "Two");
@@ -978,7 +978,7 @@ fn reassign_outputs_by_scope() {
     let f = test_file("1kHz_16_48_AB_M18.wav");
     let a = c.assign_file(0, 0, 0, &f).unwrap();
     let b = c.assign_file(0, 0, 1, &f).unwrap();
-    let p2 = c.add_page("Two", 2, 2);
+    let p2 = c.add_page("Two", 2, 2).unwrap();
     let d = c.assign_file(p2, 0, 0, &f).unwrap();
     for id in [a, b, d] {
         c.edit_cart(id, |x| x.output = "B".into());
@@ -1677,6 +1677,98 @@ fn tone_wav(path: &Path, seconds: f32) {
         w.write_sample(s).unwrap();
     }
     w.finalize().unwrap();
+}
+
+#[test]
+fn a_fade_out_changed_while_a_cart_plays_is_heard_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.wav");
+    tone_wav(&path, 1.0);
+    let (mut c, mut m) = setup();
+    let cart = c.assign_file(0, 0, 0, &path).unwrap();
+    wait_ready(&mut c);
+    let peak = |s: &[f32]| s.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+    c.trigger(cart, TriggerSource::Ui, None);
+    let full = peak(&run(&mut c, &mut m, 9600));
+    // As quick edit does: a 0.9 s fade-out with 0.8 s to go. The cart is inside it
+    // from now on, so it is already quieter half way through what is left (with the
+    // old 0.1 s fade it would still be at full level there).
+    c.edit_cart(cart, |x| x.fade_out = Some(bubble_project::FadeSpec::ms(900)));
+    run(&mut c, &mut m, 14_400);
+    let later = peak(&run(&mut c, &mut m, 4800));
+    assert!(later < full * 0.75, "{later} against {full}");
+    assert!(later > 0.0, "still playing");
+}
+
+#[test]
+fn in_edit_mode_a_left_click_plays_and_stops_whatever_the_mouse_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.wav");
+    tone_wav(&path, 4.0);
+    let (mut c, mut m) = setup();
+    let cart = c.assign_file(0, 0, 0, &path).unwrap();
+    wait_ready(&mut c);
+    // There the right button opens quick edit, so the left one has to stop too.
+    c.set_machine(Machine {
+        mouse_mode: bubble_project::MouseMode::LeftPlayRightStop,
+        ..c.machine()
+    });
+    c.pointer_down_editing(cart);
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, cart), CartState::Playing);
+    c.pointer_down_editing(cart);
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, cart), CartState::Stopping);
+}
+
+#[test]
+fn a_session_has_at_most_twelve_pages_and_grids_of_twenty_by_ten() {
+    use bubble_project::validate::{MAX_COLS, MAX_PAGES, MAX_ROWS};
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    while c.project().pages.len() < MAX_PAGES {
+        assert!(c.add_page("More", 4, 6).is_some());
+    }
+    assert!(!c.can_add_page());
+    assert_eq!(c.add_page("Thirteenth", 4, 6), None);
+    assert_eq!(c.project().pages.len(), 12);
+
+    // Up to 20 columns by 10 rows, and no further.
+    assert!(c.resize_page(0, MAX_ROWS, MAX_COLS).is_ok());
+    assert!(c.resize_page(0, MAX_ROWS + 1, MAX_COLS).is_err());
+    assert!(c.resize_page(0, MAX_ROWS, MAX_COLS + 1).is_err());
+    // A page from an older session, taller than that, may shrink but not grow, in
+    // either direction.
+    let mut p = c.project().clone();
+    p.pages[1].rows = 16;
+    c.replace_project(p, None);
+    assert!(c.resize_page(1, 16, 6).is_ok());
+    assert!(c.resize_page(1, 17, 6).is_err());
+    assert!(c.resize_page(1, 16, 7).is_err());
+    assert!(c.resize_page(1, 12, 5).is_ok());
+    assert!(c.resize_page(1, 13, 5).is_err());
+}
+
+#[test]
+fn files_past_the_last_page_are_refused_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    c.resize_page(0, 1, 1).unwrap();
+    while c.can_add_page() {
+        c.add_page("More", 1, 1);
+    }
+    // Twelve one-cart pages, so the thirteenth and fourteenth files have no room.
+    let files: Vec<PathBuf> = (0..14)
+        .map(|i| {
+            let f = dir.path().join(format!("{i}.wav"));
+            tone_wav(&f, 0.1);
+            f
+        })
+        .collect();
+    let out = c.assign_files(0, 0, 0, &files);
+    assert_eq!(out.len(), 14);
+    assert_eq!(out.iter().filter(|r| r.is_ok()).count(), 12);
+    assert!(out[12].as_ref().is_err_and(|e| e.contains("at most 12 pages")));
+    assert_eq!(c.project().pages.len(), 12);
 }
 
 /// How many "engine busy" rejections the playout log holds.
@@ -2390,4 +2482,83 @@ fn rearming_twice_in_a_row_still_prepares_every_file() {
     for id in [a, b] {
         assert_eq!(state(&c, id), CartState::Ready, "every file ends ready");
     }
+}
+
+#[test]
+fn a_cart_on_an_output_with_nowhere_safe_to_play_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.wav");
+    tone_wav(&path, 4.0);
+    let (h, mut m) = Engine::new(EngineConfig::new(SR, 2));
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    // Output A plays; Output B's device is missing and the only stand-in would be
+    // Output A's channels, so B is silent.
+    c.attach_outputs(
+        vec![h],
+        vec![
+            Route {
+                engine: 0,
+                offset: 0,
+                channels: 2,
+            },
+            Route::SILENT,
+        ],
+    );
+    let a = c.assign_file(0, 0, 0, &path).unwrap();
+    let b = c.assign_file(0, 0, 1, &path).unwrap();
+    c.edit_cart(b, |x| x.output = "B".into());
+    wait_ready(&mut c);
+    assert!(!c.trigger(b, TriggerSource::Mouse, None));
+    assert!(c.log().iter().any(|e| e.cart == Some(b)
+        && e.kind == LogKind::Rejected("output not available".into())));
+    assert!(c.trigger(a, TriggerSource::Mouse, None));
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert_ne!(state(&c, b), CartState::Playing);
+}
+
+#[test]
+fn changing_an_output_stops_only_what_plays_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.wav");
+    tone_wav(&path, 4.0);
+    let (h, mut m) = Engine::new(EngineConfig::new(SR, 4));
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    let route = |offset| Route {
+        engine: 0,
+        offset,
+        channels: 2,
+    };
+    c.attach_outputs(vec![h], vec![route(0), route(2)]);
+    let a = c.assign_file(0, 0, 0, &path).unwrap();
+    let b = c.assign_file(0, 0, 1, &path).unwrap();
+    c.edit_cart(b, |x| x.output = "B".into());
+    wait_ready(&mut c);
+    c.trigger(a, TriggerSource::Mouse, None);
+    c.trigger(b, TriggerSource::Mouse, None);
+    run(&mut c, &mut m, 480);
+    assert_eq!((state(&c, a), state(&c, b)), (CartState::Playing, CartState::Playing));
+    // Output B's settings change: what plays on it stops at once, A plays on.
+    assert_eq!(c.kill_outputs(&[1]), 1);
+    run(&mut c, &mut m, 480);
+    assert_eq!(state(&c, a), CartState::Playing);
+    assert_ne!(state(&c, b), CartState::Playing);
+}
+
+#[test]
+fn adding_a_session_past_twelve_pages_adds_nothing_and_says_why() {
+    let mut c = Controller::new(Controller::new_project("Test"), None);
+    while c.project().pages.len() < 10 {
+        assert!(c.add_page("More", 4, 6).is_some());
+    }
+    let mut other = Controller::new_project("Other");
+    while other.pages.len() < 3 {
+        other.pages.push(bubble_project::Page::new("Added", 4, 6));
+    }
+    let e = c.append_project(other.clone()).unwrap_err();
+    assert!(e.contains("more than 12 pages"), "{e}");
+    assert_eq!(c.project().pages.len(), 10);
+    other.pages.truncate(2);
+    assert_eq!(c.append_project(other), Ok(10));
+    assert_eq!(c.project().pages.len(), 12);
 }

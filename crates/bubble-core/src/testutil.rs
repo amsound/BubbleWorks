@@ -53,23 +53,31 @@ pub(crate) fn repeat(once: fn()) {
 /// A short 16-bit mono WAV file, as bytes: `frames` frames of a quiet tone at `rate` Hz.
 /// Written by hand so the tests need no audio library and no fixture files.
 pub(crate) fn wav_bytes(frames: u32, rate: u32) -> Vec<u8> {
-    let data_len = frames * 2;
+    wav_bytes_channels(frames, rate, 1)
+}
+
+/// As [`wav_bytes`], with `channels` channels (the same tone on each).
+pub(crate) fn wav_bytes_channels(frames: u32, rate: u32, channels: u16) -> Vec<u8> {
+    let ch = channels as u32;
+    let data_len = frames * 2 * ch;
     let mut b = Vec::with_capacity(44 + data_len as usize);
     b.extend_from_slice(b"RIFF");
     b.extend_from_slice(&(36 + data_len).to_le_bytes());
     b.extend_from_slice(b"WAVEfmt ");
     b.extend_from_slice(&16u32.to_le_bytes());
     b.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    b.extend_from_slice(&1u16.to_le_bytes()); // mono
+    b.extend_from_slice(&channels.to_le_bytes());
     b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&(rate * 2 * ch).to_le_bytes());
+    b.extend_from_slice(&(2 * channels).to_le_bytes());
     b.extend_from_slice(&16u16.to_le_bytes());
     b.extend_from_slice(b"data");
     b.extend_from_slice(&data_len.to_le_bytes());
     for n in 0..frames {
         let s = ((n as f32 * 440.0 / rate as f32 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
-        b.extend_from_slice(&s.to_le_bytes());
+        for _ in 0..channels {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
     }
     b
 }

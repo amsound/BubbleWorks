@@ -204,9 +204,9 @@ impl Core {
                     if ctl.cancelled() {
                         return JobResult::Cancelled;
                     }
-                    match collect_file(&dir, &f) {
+                    match copy_in(&dir, &f) {
                         Ok(p) => out.push(p),
-                        Err(e) => errors.push(e.to_string()),
+                        Err(e) => errors.push(e),
                     }
                     ctl.step();
                 }
@@ -243,9 +243,9 @@ impl Core {
                     if ctl.cancelled() {
                         break;
                     }
-                    match collect_file(&dir, &p) {
+                    match copy_in(&dir, &p) {
                         Ok(c) => moves.push((id, c)),
-                        Err(e) => errors.push(e.to_string()),
+                        Err(e) => errors.push(e),
                     }
                     ctl.step();
                 }
@@ -288,12 +288,19 @@ impl Core {
         control: JobControl,
         f: impl FnOnce(&JobControl) -> JobResult + Send + 'static,
     ) {
+        crate::log::info(&format!("job started: {label}"));
         let (tx, rx) = channel();
         let theirs = control.clone();
         let repaint = self.repaint.clone();
+        // Files being moved to the Recycle Bin (Session Settings' Clean up…): the job
+        // could reuse one of them, so it starts on the disk once they are gone.
+        let gate = self.cleanup.gate.clone();
         std::thread::Builder::new()
             .name("bubble-job".into())
             .spawn(move || {
+                while gate.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 let _ = tx.send(f(&theirs));
                 repaint();
             })
@@ -312,14 +319,15 @@ impl Core {
         let Ok(result) = job.rx.try_recv() else {
             return;
         };
+        crate::log::info(&format!("job finished: {}", job.label));
         self.job = None;
-        let report = |errors: Vec<String>, this: &mut Core| {
+        let report_as = |heading: &str, errors: Vec<String>, this: &mut Core| {
             if !errors.is_empty() {
-                this.prompts.error = Some(format!(
-                    "Some files could not be copied:\n{}",
-                    errors.join("\n")
-                ));
+                this.prompts.error = Some(format!("{heading}\n{}", errors.join("\n")));
             }
+        };
+        let report = |errors: Vec<String>, this: &mut Core| {
+            report_as("Some files could not be copied:", errors, this)
         };
         match result {
             JobResult::Cancelled => crate::log::info("cancelled"),
@@ -328,7 +336,7 @@ impl Core {
                     intents.push(Intent::AssignFiles(p, r, c, files));
                     self.want_wav_check(false);
                 }
-                report(errors, self);
+                report_as("Some files were not added:", errors, self);
             }
             JobResult::Collected(moves, errors) => {
                 intents.push(Intent::Retarget(moves));
@@ -425,9 +433,9 @@ impl Core {
                         if ctl.cancelled() {
                             return JobResult::Cancelled;
                         }
-                        match collect_file(&dir, &f) {
+                        match copy_in(&dir, &f) {
                             Ok(p) => out.push(p),
-                            Err(e) => errors.push(e.to_string()),
+                            Err(e) => errors.push(e),
                         }
                         ctl.step();
                     }
@@ -498,6 +506,8 @@ impl Core {
                             if ctl.cancelled() {
                                 return JobResult::Cancelled;
                             }
+                            // A copy of the session as it is: every file goes,
+                            // so the new session never points back at the old one.
                             match collect_file(&dir, &p) {
                                 Ok(c) => moves.push((id, c)),
                                 Err(e) => errors.push(e.to_string()),
@@ -535,4 +545,15 @@ impl Core {
             }
         });
     }
+}
+
+/// Copies a file into the session's Audio folder, unless Bubble could not play it
+/// (more than 5.1, a format it does not read): that is refused with the reason, and
+/// nothing is copied.
+fn copy_in(dir: &Path, f: &Path) -> Result<PathBuf, String> {
+    let name = f
+        .file_name()
+        .map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().to_string());
+    bubble_engine::loader::check_playable(f).map_err(|e| format!("{name}: {e}"))?;
+    collect_file(dir, f).map_err(|e| e.to_string())
 }

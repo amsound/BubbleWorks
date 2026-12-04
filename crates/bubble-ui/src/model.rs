@@ -384,12 +384,20 @@ pub fn label_style(d: &Display) -> LabelStyle {
     }
 }
 
+/// A name's words one per line, which the page tab measures: the widest line is the
+/// widest word as drawn (by counting letters, "WOMEN'S" loses to "Fixtures"), and a
+/// word too wide for the tab would otherwise be broken across lines.
+fn words(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join("\n")
+}
+
 pub fn page_tabs(snap: &Snapshot) -> Vec<PageTab> {
     snap.project
         .pages
         .iter()
         .map(|p| PageTab {
             name: p.name.as_str().into(),
+            words: words(&p.name).into(),
             playing: p.cells.iter().any(|c| {
                 snap.runtime
                     .get(&c.cart.id)
@@ -468,6 +476,17 @@ pub fn fade_choices(cart: &Cart, default_ms: u32) -> (Vec<String>, Vec<Option<u3
     (labels, values, index)
 }
 
+/// A cart with no exclusive group, in quick edit and Cart Setup ("None" alone did not
+/// say what, beside no label in quick edit).
+pub fn no_group() -> String {
+    if cfg!(target_os = "macos") {
+        "No Group"
+    } else {
+        "No group"
+    }
+    .to_string()
+}
+
 pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
     let control = cart.control;
     let button = snap
@@ -479,7 +498,7 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
     let (keys, midi) = key_and_midi_names(cart, &snap.project);
     let outputs = core.output_labels(&cart.output);
     let (fades, _, fade) = fade_choices(cart, snap.project.settings.default_fade_out_ms);
-    let mut groups = vec!["None".to_string()];
+    let mut groups = vec![no_group()];
     groups.extend(
         snap.project
             .groups
@@ -536,6 +555,13 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_measures_every_word_of_its_name() {
+        assert_eq!(words("WOMEN'S  Fixtures"), "WOMEN'S\nFixtures");
+        assert_eq!(words("Goals"), "Goals");
+        assert_eq!(words("  "), "");
+    }
 
     #[test]
     fn progress_is_passed_on_only_as_finely_as_drawn() {

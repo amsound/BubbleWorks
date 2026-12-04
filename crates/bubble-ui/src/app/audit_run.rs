@@ -172,6 +172,22 @@ fn script() -> Vec<Step> {
             CloseSetup,
         ];
     }
+    // BUBBLE_AUDIT_SCRIPT=meter: Cart Setup's meter while the first cart plays (one bar
+    // per channel of its output; BUBBLE_AUDIT_MONO=1 makes Output A mono,
+    // BUBBLE_AUDIT_51=1 5.1 on a silent test device).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("meter") {
+        return vec![
+            Wait(4000),
+            OpenSetup,
+            Wait(1500),
+            SetupPlay,
+            Wait(1500),
+            Shot("cart-setup-meter"),
+            SetupPlay,
+            Wait(300),
+            CloseSetup,
+        ];
+    }
     // BUBBLE_AUDIT_SCRIPT=speedbar: the first cart's Speed Bar stopped and playing (dark),
     // playing (light), then after x0 (halted): speedbar-*.png, against the board.
     if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("speedbar") {
@@ -752,7 +768,7 @@ fn shot(app: &Rc<RefCell<App>>, name: &'static str) {
     let saved = match name {
         n if n.starts_with("cart-setup-r5-") => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
         "cart-setup" | "cart-setup-trim" | "cart-setup-sections" | "cart-setup-playing" | "cart-setup-zoom2"
-        | "cart-setup-zoom5" => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
+        | "cart-setup-zoom5" | "cart-setup-meter" => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
         "settings" | "settings-audio-dark" | "settings-audio-light" | "settings-midi-light" => {
             a.settings.as_ref().is_some_and(|s| save(s.win.window()))
         }

@@ -40,11 +40,15 @@ pub fn prepare() -> &'static str {
 /// Whether Windows has Segoe UI Variable (Windows 11).
 #[cfg(not(target_os = "macos"))]
 pub fn segoe_variable() -> bool {
-    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-    std::path::Path::new(&windir)
-        .join("Fonts")
-        .join("SegUIVar.ttf")
-        .is_file()
+    // Looked for once: Session Settings asks on every update.
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&windir)
+            .join("Fonts")
+            .join("SegUIVar.ttf")
+            .is_file()
+    })
 }
 
 /// The monospaced face for readouts: Cascadia Mono, built into Bubble (ui/fonts, SIL

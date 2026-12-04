@@ -20,11 +20,11 @@ use bubble_project::{
     Action, BindingSource, Cart, FadeSpec, OutroStart, Retrigger, Section, Sections, StopScope,
     Trim,
 };
-use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use uuid::Uuid;
 
 use crate::model;
-use crate::{PopupRow, SetupInfo, WaveMark, WaveRegion};
+use crate::{MeterBar, PopupRow, SetupInfo, WaveMark, WaveRegion};
 
 /// Pixels either side of a handle (or the playhead) that grab it.
 const GRAB: f32 = 12.0;
@@ -136,6 +136,11 @@ pub struct Setup {
     /// Pointer x in the wave area, while it is over or dragging in it.
     pointer: Option<f32>,
     ppm: Ppm,
+    /// The meter's bars, one per channel of the cart's output.
+    meter: std::rc::Rc<VecModel<MeterBar>>,
+    /// Peaks are thrown away until then: on opening (what the cart played before is
+    /// still held) and when the output changes (the stopped audition's last block).
+    meter_quiet_until: Instant,
     last_meter: Instant,
     wave_sig: (u64, u64, u32, u32, usize, u32),
     /// The first waveform image's time has been logged.
@@ -379,6 +384,8 @@ impl Setup {
             by_touch: false,
             pointer: None,
             ppm: Ppm::default(),
+            meter: std::rc::Rc::new(VecModel::default()),
+            meter_quiet_until: Instant::now() + Duration::from_millis(150),
             last_meter: Instant::now(),
             wave_sig: (0, 0, 0, 0, 0, 0),
             wave_timed: false,
@@ -410,8 +417,14 @@ impl Setup {
         if d.speed != b.speed {
             intents.push(Intent::LiveSpeedRamp(self.id, b.speed, 40));
         }
+        if d.pan != b.pan {
+            intents.push(Intent::LivePan(self.id, b.pan));
+        }
         if d.looping != b.looping {
             intents.push(Intent::LiveLoop(self.id, b.looping));
+        }
+        if (d.fade_in, d.fade_out) != (b.fade_in, b.fade_out) {
+            intents.push(Intent::LiveFades(self.id, b.fade_in, b.fade_out));
         }
         if self.trims_of(d) != self.trims_of(b) {
             let (start, end) = self.trims_of(b);
@@ -909,12 +922,16 @@ impl Setup {
         }
     }
 
-    pub fn pan(&mut self, v: f32) {
+    pub fn pan(&mut self, v: f32, snap: &Snapshot, intents: &mut Vec<Intent>) {
         self.draft.pan = if v.abs() < 0.02 {
             0.0
         } else {
             (v * 100.0).round() / 100.0
         };
+        // Heard at once while it plays, as gain is (saved with the cart on OK).
+        if self.playing(snap) {
+            intents.push(Intent::LivePan(self.id, self.draft.pan));
+        }
     }
 
     pub fn speed(&mut self, v: f32, snap: &Snapshot, intents: &mut Vec<Intent>) {
@@ -932,7 +949,7 @@ impl Setup {
     pub fn reset(&mut self, what: &str, snap: &Snapshot, intents: &mut Vec<Intent>) {
         match what {
             "gain" => self.gain(0.0, snap, intents),
-            "pan" => self.pan(0.0),
+            "pan" => self.pan(0.0, snap, intents),
             _ => self.speed(1.0, snap, intents),
         }
         self.push = true;
@@ -1223,7 +1240,7 @@ impl Setup {
                 }
             }
             _ => {
-                rows.push((Pick::Group(None), "None".into(), c.group.is_none()));
+                rows.push((Pick::Group(None), model::no_group(), c.group.is_none()));
                 for (i, g) in snap.project.groups.iter().enumerate() {
                     rows.push((
                         Pick::Group(Some(g.id)),
@@ -1245,13 +1262,22 @@ impl Setup {
             .collect()
     }
 
-    pub fn chosen(&mut self, id: i32) {
+    pub fn chosen(&mut self, id: i32, snap: &Snapshot, intents: &mut Vec<Intent>) {
         let Some(p) = usize::try_from(id)
             .ok()
             .and_then(|i| self.popup.get(i).cloned())
         else {
             return;
         };
+        // A new output stops the audition at once (as Apply does for an output that
+        // changes): the next play is on the new output, as the meter now shows.
+        if let Pick::Output(i) = p
+            && self.draft.output != bubble_project::output_letter(i)
+            && self.playing(snap)
+        {
+            intents.push(Intent::KillCart(self.id));
+        }
+        let playing = self.playing(snap);
         let c = &mut self.draft;
         match p {
             Pick::Output(i) => c.output = bubble_project::output_letter(i),
@@ -1271,6 +1297,10 @@ impl Setup {
             }
             Pick::Retrigger(r) => c.retrigger = r,
             Pick::Group(g) => c.group = g,
+        }
+        // A fade picked while the preview plays is heard now, as Loop and the trims are.
+        if playing && matches!(p, Pick::FadeIn(_) | Pick::FadeOut(_)) {
+            intents.push(Intent::LiveFades(self.id, self.draft.fade_in, self.draft.fade_out));
         }
     }
 
@@ -1392,34 +1422,46 @@ impl Setup {
         let (a, b) = self.trims();
         let (in_x, out_x) = (self.x_of(a), self.x_of(b));
         let mut fade = String::new();
-        // Every fade is the S-curve (D-69): drawn as that curve, level by height, in 24
-        // steps from `x0` to `x1` (rising for a fade-in, falling for a fade-out).
-        let curve = |x0: f32, x1: f32, rising: bool| {
+        // Every fade is the S-curve (D-69), drawn as that curve, level by height, in 24
+        // steps over the part of the file between `t0` and `t1` (seconds) where it is
+        // heard. `level` gives the fade's level at a time: a fade longer than the cart
+        // is drawn starting part way, as it plays, not squeezed in whole.
+        let curve = |t0: f64, t1: f64, level: &dyn Fn(f64) -> f32| {
             let mut p = String::new();
             for k in 0..=24 {
-                let t = k as f32 / 24.0;
-                let level = log_fade(if rising { t } else { 1.0 - t });
-                let (x, y) = (x0 + (x1 - x0) * t, h * (1.0 - level));
+                let t = t0 + (t1 - t0) * k as f64 / 24.0;
+                let (x, y) = (self.x_of(t), h * (1.0 - level(t)));
                 p += &format!("{}{x:.1} {y:.1}", if k == 0 { "M" } else { "L" });
             }
             p
         };
+        // The engine times a fade at the cart's own speed: at 2x a 1 s fade covers 2 s
+        // of the file.
+        let speed = self.draft.speed.clamp(0.05, bubble_engine::mixer::MAX_SPEED) as f64;
         if has_audio {
             // Where the cart really fades: in where it starts, out into where it ends.
             // In sections that is the start of the Intro (or Main) and the end of the
             // Outro; with no Outro, Main loops and never fades out by itself. Not the
             // edges of the section being edited (B-068).
             let secs = |t: Trim| (t.in_frames as f64 / self.rate, (t.out_frames as f64 / self.rate).min(self.dur));
-            let (start, end) = match self.sections() {
+            // `last`: where the cart's audio ends, which a long fade-in can run up to
+            // (on into Main past a short Intro).
+            let (start, end, last) = match self.sections() {
                 Some(sec) => (
                     Some(secs(sec.intro_on().unwrap_or(sec.main))),
                     sec.outro_on().map(secs),
+                    secs(sec.outro_on().unwrap_or(sec.main)).1,
                 ),
-                None => (Some((a, b)), (!self.draft.looping).then_some((a, b))),
+                None => (Some((a, b)), (!self.draft.looping).then_some((a, b)), b),
             };
-            if let (Some(f), Some((s0, s1))) = (self.draft.fade_in.filter(|f| f.ms > 0), start) {
-                let e = self.x_of((s0 + f.ms as f64 / 1000.0).min(s1));
-                fade += &curve(self.x_of(s0), e, true);
+            // The fade-in runs on from where the cart starts, into Main if the Intro is
+            // shorter, up to where the cart ends.
+            if let (Some(f), Some((s0, _))) = (self.draft.fade_in.filter(|f| f.ms > 0), start) {
+                let span = f.ms as f64 / 1000.0 * speed;
+                let e = (s0 + span).min(last);
+                if e > s0 {
+                    fade += &curve(s0, e, &|t| log_fade(((t - s0) / span) as f32));
+                }
             }
             let fo = self
                 .draft
@@ -1427,8 +1469,11 @@ impl Setup {
                 .map_or(snap.project.settings.default_fade_out_ms, |f| f.ms);
             // A cart fades out into its own end as when it is stopped (not a loop).
             if let (true, Some((e0, e1))) = (fo > 0, end) {
-                let s = self.x_of((e1 - fo as f64 / 1000.0).max(e0));
-                fade += &curve(s, self.x_of(e1), false);
+                let span = fo as f64 / 1000.0 * speed;
+                let s = (e1 - span).max(e0);
+                if e1 > s {
+                    fade += &curve(s, e1, &|t| log_fade(((e1 - t) / span) as f32));
+                }
             }
         }
         win.set_fade_path(fade.into());
@@ -1523,22 +1568,42 @@ impl Setup {
         win.set_running(playing && !self.paused(snap));
         let dt = self.last_meter.elapsed().as_secs_f32();
         self.last_meter = Instant::now();
-        self.ppm.update(
-            core.take_peaks().get(&self.id).copied().unwrap_or_default(),
-            dt,
-        );
+        // As many bars as the cart's output has channels: what plays out, so a mono
+        // file on a stereo output shows its pan.
+        let bars = match core.lock().output_channels(&self.draft.output) {
+            1 => 1,
+            6 => 6,
+            _ => 2,
+        };
+        if self.meter.row_count() != bars {
+            // A new output starts from nothing: no level carried over from the old one.
+            if self.meter.row_count() != 0 {
+                self.ppm = Ppm::default();
+                self.meter_quiet_until = Instant::now() + Duration::from_millis(150);
+            }
+            self.meter.set_vec(vec![MeterBar::default(); bars]);
+            win.set_meter(ModelRc::from(self.meter.clone()));
+        }
+        let peaks = core.take_peaks().get(&self.id).copied().unwrap_or_default();
+        let quiet = Instant::now() < self.meter_quiet_until;
+        self.ppm.update(if quiet { Default::default() } else { peaks }, dt);
         let (lv, hd) = (self.ppm.level(), self.ppm.hold());
         let colour = |db: f32| match zone(db) {
             2 => Color::from_rgb_u8(0xE5, 0x39, 0x35),
             1 => Color::from_rgb_u8(0xFB, 0x8C, 0x00),
             _ => Color::from_rgb_u8(0x43, 0xA0, 0x47),
         };
-        win.set_level_l(scale_pos(lv[0]));
-        win.set_level_r(scale_pos(lv[1]));
-        win.set_hold_l(scale_pos(hd[0]));
-        win.set_hold_r(scale_pos(hd[1]));
-        win.set_hold_l_colour(colour(hd[0]));
-        win.set_hold_r_colour(colour(hd[1]));
+        let meter = &self.meter;
+        for i in 0..bars {
+            let bar = MeterBar {
+                level: scale_pos(lv[i]),
+                hold: scale_pos(hd[i]),
+                hold_colour: colour(hd[i]),
+            };
+            if meter.row_data(i).as_ref() != Some(&bar) {
+                meter.set_row_data(i, bar);
+            }
+        }
 
         // The settings.
         let c = &self.draft;
@@ -1549,7 +1614,7 @@ impl Setup {
         let group = c
             .group
             .and_then(|g| snap.project.groups.iter().position(|x| x.id == g))
-            .map_or("None".to_string(), |i| {
+            .map_or(model::no_group(), |i| {
                 snap.project.groups[i].display_name(i)
             });
         let keys: Vec<String> = snap

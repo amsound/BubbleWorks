@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::command::{
-    CartKey, EndReason, EngineCommand, EngineEvent, Fade, FadeCurve, PlayParams, Retrigger,
-    StopOthers, StopTarget, VoiceId,
+    CartKey, EndReason, EngineCommand, EngineEvent, Fade, FadeCurve, LIMIT_CHANNELS, PlayParams,
+    Retrigger, StopOthers, StopTarget, VoiceId,
 };
 use crate::engine::Garbage;
 use crate::playable::{MAX_CHANNELS, Playable};
@@ -38,6 +38,9 @@ pub const MAX_BLOCK: usize = 256;
 const PARAM_RAMP_MS: f32 = 10.0;
 /// Minimum ramp used for "immediate" stops, restarts and steals to avoid clicks.
 const KILL_RAMP_MS: f32 = 2.0;
+/// How quickly a level an edit raises comes back up (a fade taken away or shortened
+/// past where the cart is, Loop turned on in its end fade): slow enough not to jump out.
+const EASE_UP_MS: f32 = 30.0;
 /// Safety limiter ceiling (−0.3 dBFS).
 const LIMITER_CEILING: f32 = 0.966_051;
 const LIMITER_RELEASE_MS: f32 = 50.0;
@@ -110,6 +113,16 @@ enum EnvState {
         pos: u32,
         total: u32,
         curve: FadeCurve,
+        /// The level it rises from (0 at a start; part way after a change of length).
+        from: f32,
+        /// Frames since the fade-in began, across changes of length.
+        since: u32,
+        /// The cart's own fade-in (not a seek's or a start's short guard ramp): only
+        /// that follows an edit of the cart's fade-in.
+        own: bool,
+        /// The fade-in length asked for, so an edit that leaves it as it was (a new
+        /// fade-out, an undo) does not restart its curve.
+        want: u32,
     },
     Out {
         pos: u32,
@@ -138,6 +151,10 @@ impl Envelope {
                     pos: 0,
                     total: fade_in.frames,
                     curve: fade_in.curve,
+                    from: 0.0,
+                    since: 0,
+                    own: false,
+                    want: fade_in.frames,
                 },
                 level: 0.0,
             }
@@ -152,6 +169,37 @@ impl Envelope {
         match self.state {
             EnvState::Out { pos, total, .. } => Some(total - pos),
             _ => None,
+        }
+    }
+
+    /// A fade-in still running takes a new length: it carries on from its level over
+    /// what is left of `fade` since the fade-in began (at least `min_frames`, so a
+    /// fade taken away or shortened past now eases up rather than jumping).
+    fn retime_in(&mut self, fade: Fade, min_frames: u32) {
+        if let EnvState::In {
+            since,
+            own: true,
+            want,
+            ..
+        } = self.state
+            && want != fade.frames
+        {
+            self.state = EnvState::In {
+                pos: 0,
+                total: fade.frames.saturating_sub(since).max(min_frames.max(1)),
+                curve: fade.curve,
+                from: self.level,
+                since,
+                own: true,
+                want: fade.frames,
+            };
+        }
+    }
+
+    /// Marks a fade-in just started as the cart's own.
+    fn own_fade_in(&mut self) {
+        if let EnvState::In { own, .. } = &mut self.state {
+            *own = true;
         }
     }
 
@@ -176,9 +224,17 @@ impl Envelope {
     fn next(&mut self) -> (f32, bool) {
         match &mut self.state {
             EnvState::Sustain => (1.0, false),
-            EnvState::In { pos, total, curve } => {
+            EnvState::In {
+                pos,
+                total,
+                curve,
+                from,
+                since,
+                ..
+            } => {
                 *pos += 1;
-                self.level = shape(*curve, *pos as f32 / *total as f32);
+                *since += 1;
+                self.level = *from + (1.0 - *from) * shape(*curve, *pos as f32 / *total as f32);
                 if *pos >= *total {
                     self.state = EnvState::Sustain;
                     self.level = 1.0;
@@ -216,9 +272,9 @@ struct Voice {
     frac: f64,
     /// Playback rate (1 = normal, 0 = stopped in place).
     rate: Ramp,
-    /// Output peaks of this voice since the last status publish.
-    peak_l: f32,
-    peak_r: f32,
+    /// Output peaks of this voice per channel of its output since the last status
+    /// publish.
+    peaks: crate::status::VoicePeaks,
     start: usize,
     end: usize,
     looping: bool,
@@ -237,6 +293,10 @@ struct Voice {
     /// The play's own speed (its preset), for the fade into its end: the live speed bar
     /// does not move that fade's level.
     play_speed: f32,
+    /// The level of the fade into the end as last applied (negative before the first
+    /// frame), so an edit that moves the end or turns Loop on or off while the cart
+    /// plays eases to the new level rather than jumping to it.
+    end_level: f32,
     group: u32,
     page: u32,
     started_seq: u64,
@@ -259,8 +319,7 @@ impl Voice {
             pos: 0,
             frac: 0.0,
             rate: Ramp::new(1.0),
-            peak_l: 0.0,
-            peak_r: 0.0,
+            peaks: [0.0; crate::status::METER_CHANNELS],
             start: 0,
             end: 0,
             looping: false,
@@ -274,6 +333,7 @@ impl Voice {
             env: Envelope::start(Fade::NONE),
             fade_out: Fade::NONE,
             play_speed: 1.0,
+            end_level: -1.0,
             group: 0,
             page: 0,
             started_seq: 0,
@@ -300,8 +360,7 @@ impl Voice {
             pos: self.pos,
             frac: self.frac,
             rate: self.rate,
-            peak_l: self.peak_l,
-            peak_r: self.peak_r,
+            peaks: self.peaks,
             start: self.start,
             end: self.end,
             looping: self.looping,
@@ -315,6 +374,7 @@ impl Voice {
             env: self.env,
             fade_out: self.fade_out,
             play_speed: self.play_speed,
+            end_level: self.end_level,
             group: self.group,
             page: self.page,
             started_seq: self.started_seq,
@@ -393,17 +453,12 @@ fn fetch(
     }
 }
 
-/// Pan gains for a source with `channels` channels.
-fn pan_gains(pan: f32, channels: u16) -> (f32, f32) {
+/// Pan gains for a source with `channels` channels: balance, unity at centre. A mono
+/// file plays on both sides of a stereo output at its own level (dual mono: a −18 dBFS
+/// tone reads −18 dBFS on each side), and panning turns one side down.
+fn pan_gains(pan: f32, _channels: u16) -> (f32, f32) {
     let pan = pan.clamp(-1.0, 1.0);
-    if channels == 1 {
-        // Constant-power (−3 dB at centre).
-        let a = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-        (a.cos(), a.sin())
-    } else {
-        // Balance for stereo and above: unity at centre.
-        ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
-    }
+    ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
 }
 
 /// Reads one source frame (`n` channels) as a stereo pair.
@@ -414,19 +469,14 @@ fn source_lr(frame: &[f32; MAX_CHANNELS], n: usize) -> (f32, f32) {
     match n {
         1 => (s(0), s(0)),
         2 => (s(0), s(1)),
-        // Quad (L R Ls Rs): fold surrounds at −3 dB.
-        4 => (s(0) + s(2) * M3DB, s(1) + s(3) * M3DB),
-        // 3 ch (L R C) and 5.1/7.1 in WAV order (L R C LFE Ls Rs …): centre and the first
-        // surround pair at −3 dB, LFE and further channels dropped.
-        n => {
-            let c = s(2) * M3DB;
-            let (ls, rs) = if n >= 6 {
-                (s(4) * M3DB, s(5) * M3DB)
-            } else {
-                (0.0, 0.0)
-            };
-            (s(0) + c + ls, s(1) + c + rs)
-        }
+        // 5.1 in broadcast/WAV order (L R C LFE Ls Rs): ITU-R BS.775 Lo/Ro, centre and
+        // surrounds at −3 dB, LFE dropped. Files of other widths are refused when
+        // loaded (mono, stereo and 5.1 only); anything else here plays its first two.
+        n if n >= 6 => (
+            s(0) + (s(2) + s(4)) * M3DB,
+            s(1) + (s(2) + s(5)) * M3DB,
+        ),
+        _ => (s(0), s(1)),
     }
 }
 
@@ -444,10 +494,15 @@ pub struct Mixer {
     seq: u64,
     master: Ramp,
     limiter_enabled: bool,
-    limiter_gain: f32,
+    /// Gain of each limiter (one per Bubble output on this device, see
+    /// `limit_group`).
+    limiter_gain: [f32; LIMIT_CHANNELS],
+    /// Each device channel's limiter; channels past the end use the last entry's.
+    limit_group: [u8; LIMIT_CHANNELS],
     limiter_release: f32,
     param_ramp: u32,
     kill_ramp: u32,
+    ease_up: u32,
     /// Start ramp (frames) for voices that begin on a non-silent sample.
     declick: u32,
 }
@@ -478,10 +533,12 @@ impl Mixer {
             seq: 0,
             master: Ramp::new(1.0),
             limiter_enabled: true,
-            limiter_gain: 1.0,
+            limiter_gain: [1.0; LIMIT_CHANNELS],
+            limit_group: [0; LIMIT_CHANNELS],
             limiter_release: 1.0 - (-1.0 / (LIMITER_RELEASE_MS * 0.001 * sr)).exp(),
             param_ramp: ((PARAM_RAMP_MS * sr / 1000.0) as u32).max(1),
             kill_ramp: ((KILL_RAMP_MS * sr / 1000.0) as u32).max(1),
+            ease_up: ((EASE_UP_MS * sr / 1000.0) as u32).max(1),
             declick: (declick_ms.max(0.0) * sr / 1000.0) as u32,
         }
     }
@@ -590,6 +647,24 @@ impl Mixer {
                     v.rate.set(speed.clamp(0.0, MAX_SPEED), ramp_frames);
                 }
             }
+            EngineCommand::SetFades {
+                cart,
+                fade_in,
+                fade_out,
+            } => {
+                let ease = self.ease_up;
+                // A voice already stopping keeps the fade it is stopping with: a new
+                // fade-out would otherwise lift the level it is fading down from.
+                for v in self
+                    .voices
+                    .iter_mut()
+                    .filter(|v| v.active && v.cart == cart && !v.stopping())
+                {
+                    // The fade into the end eases to its new level (`end_level`).
+                    v.fade_out = fade_out;
+                    v.env.retime_in(fade_in, ease);
+                }
+            }
             EngineCommand::SetLoop { cart, looping } => {
                 for v in self
                     .voices
@@ -637,9 +712,19 @@ impl Mixer {
                 }
             }
             EngineCommand::SetMaster { gain } => self.master.set(gain.max(0.0), self.param_ramp),
+            // Sent again on every reattach: only a real change lets a limiter go,
+            // so a cart being held down does not jump in level.
+            EngineCommand::SetLimiterGroups { groups } => {
+                if groups != self.limit_group {
+                    self.limit_group = groups;
+                    self.limiter_gain = [1.0; LIMIT_CHANNELS];
+                }
+            }
             EngineCommand::SetLimiter { enabled } => {
-                self.limiter_enabled = enabled;
-                self.limiter_gain = 1.0;
+                if enabled != self.limiter_enabled {
+                    self.limiter_enabled = enabled;
+                    self.limiter_gain = [1.0; LIMIT_CHANNELS];
+                }
             }
         }
     }
@@ -763,8 +848,8 @@ impl Mixer {
         v.frac = 0.0;
         v.rate = Ramp::new(p.speed.clamp(0.0, MAX_SPEED));
         v.play_speed = p.speed.clamp(0.05, MAX_SPEED);
-        v.peak_l = 0.0;
-        v.peak_r = 0.0;
+        v.end_level = -1.0;
+        v.peaks = [0.0; crate::status::METER_CHANNELS];
         v.start = start;
         v.end = end;
         v.looping = p.looping;
@@ -799,20 +884,26 @@ impl Mixer {
             p.fade_in
         };
         v.env = Envelope::start(fade_in);
+        if fade_in == p.fade_in {
+            v.env.own_fade_in();
+        }
         v.fade_out = p.fade_out;
         v.group = p.group;
         v.page = p.page;
         v.started_seq = self.seq;
         v.pending_reason = EndReason::Stopped;
-        // A route outside this device falls back to its first channels.
-        let mut w = (p.output_channels.max(1) as usize).min(self.channels);
-        let mut off = p.output_offset as usize;
+        // Never narrower than the device allows (a stereo stand-in on a one-channel
+        // device plays mono). A route past the device's last channel plays nowhere
+        // (width 0): falling back to its first channels could be another output's.
+        let w = (p.output_channels.max(1) as usize).min(self.channels);
+        let off = p.output_offset as usize;
         if off + w > self.channels {
-            off = 0;
-            w = w.min(self.channels);
+            v.out_off = 0;
+            v.out_w = 0;
+        } else {
+            v.out_off = off;
+            v.out_w = w;
         }
-        v.out_off = off;
-        v.out_w = w;
         self.emit(EngineEvent::VoiceStarted { cart, voice: id });
     }
 
@@ -885,6 +976,8 @@ impl Mixer {
                     (v.start, v.end, v.section, v.looping) = (start, end, section, looping);
                     v.pos = target;
                     v.frac = 0.0;
+                    // A seek fades in at its new place, so the end's level starts there.
+                    v.end_level = -1.0;
                     v.env = Envelope::start(Fade {
                         frames: ramp,
                         curve: FadeCurve::Linear,
@@ -905,8 +998,8 @@ impl Mixer {
         (copy.start, copy.end, copy.section, copy.looping) = (start, end, section, looping);
         copy.pos = target;
         copy.frac = 0.0;
-        copy.peak_l = 0.0;
-        copy.peak_r = 0.0;
+        copy.end_level = -1.0;
+        copy.peaks = [0.0; crate::status::METER_CHANNELS];
         copy.started_seq = self.seq;
         copy.pending_reason = EndReason::Stopped;
         copy.env = Envelope::start(Fade {
@@ -956,6 +1049,8 @@ impl Mixer {
 
     fn render_block(&mut self, out: &mut [f32], frames: usize) {
         let ch = self.channels;
+        let kill = self.kill_ramp;
+        let ease = self.ease_up;
         let (mut underruns, mut underrun_frames, mut wait_frames) = (0u64, 0u64, 0u64);
         for idx in 0..self.voices.len() {
             if !self.voices[idx].active {
@@ -1051,17 +1146,32 @@ impl Mixer {
                     // seeks, speed and Play Next as before); a stop meanwhile fades down
                     // from this level. Over the fade's length at the play's own speed,
                     // reaching silence on its last frame.
-                    let at_end = if v.fade_out.frames > 0 && v.after_out().is_none() {
+                    let (target, slope) = if v.fade_out.frames > 0 && v.after_out().is_none() {
                         let left = v.end.saturating_sub(v.pos) as f32 - f - 1.0;
                         let span = v.fade_out.frames as f32 * v.play_speed;
+                        // The steepest the fade itself moves in one frame (no curve is
+                        // steeper than 7 per unit, the exponential at its top), with room.
+                        let slope = 8.0 * v.rate.cur.max(v.play_speed) / span;
                         if left < span {
-                            shape(v.fade_out.curve, left / span)
+                            (shape(v.fade_out.curve, left / span), slope)
                         } else {
-                            1.0
+                            (1.0, slope)
                         }
                     } else {
-                        1.0
+                        (1.0, 0.0)
                     };
+                    // Followed exactly while the fade runs; a jump (Loop turned off, the
+                    // Out point or the fade-out changed while inside the fade) goes down
+                    // over the 2 ms safety ramp instead of clicking, and up over 30 ms.
+                    let at_end = if v.end_level < 0.0 {
+                        target
+                    } else {
+                        let down = slope.max(1.0 / kill as f32);
+                        // (A fade only ever goes down, so a rise is always an edit's.)
+                        let up = 1.0 / ease as f32;
+                        v.end_level + (target - v.end_level).clamp(-down, up)
+                    };
+                    v.end_level = at_end;
                     let g = v.gain.next() * env * moving * at_end;
                     if direct {
                         // Keep the pan ramps moving; balance does not apply to 5.1.
@@ -1074,10 +1184,10 @@ impl Mixer {
                             } else {
                                 a[c]
                             };
+                            // The meter reads what is written.
                             *s += x * g;
+                            v.peaks[c] = v.peaks[c].max((x * g).abs());
                         }
-                        v.peak_l = v.peak_l.max((a[0] * g).abs());
-                        v.peak_r = v.peak_r.max((a[1] * g).abs());
                     } else {
                         let (mut l, mut r) = source_lr(&a, n);
                         if f > 0.0 {
@@ -1087,14 +1197,18 @@ impl Mixer {
                         }
                         let (ol, or) = (l * g * v.pan_l.next(), r * g * v.pan_r.next());
                         let o = &mut out[i * ch + v.out_off..i * ch + v.out_off + v.out_w];
-                        if v.out_w == 1 {
-                            o[0] += 0.5 * (ol + or);
+                        if v.out_w == 0 {
+                            // Nowhere to play (see `start`).
+                        } else if v.out_w == 1 {
+                            let mono = 0.5 * (ol + or);
+                            o[0] += mono;
+                            v.peaks[0] = v.peaks[0].max(mono.abs());
                         } else {
                             o[0] += ol;
                             o[1] += or;
+                            v.peaks[0] = v.peaks[0].max(ol.abs());
+                            v.peaks[1] = v.peaks[1].max(or.abs());
                         }
-                        v.peak_l = v.peak_l.max(ol.abs());
-                        v.peak_r = v.peak_r.max(or.abs());
                     }
                     if done {
                         finished = Some(v.pending_reason);
@@ -1134,22 +1248,34 @@ impl Mixer {
                 *s *= m;
             }
             if self.limiter_enabled {
-                let p = o.iter().fold(0.0f32, |a, s| a.max(s.abs()));
-                let needed = if p > LIMITER_CEILING {
-                    LIMITER_CEILING / p
-                } else {
-                    1.0
-                };
-                self.limiter_gain = if needed < self.limiter_gain {
-                    needed
-                } else {
-                    // Release towards unity, but never above what this frame allows.
-                    needed.min(self.limiter_gain + (1.0 - self.limiter_gain) * self.limiter_release)
-                };
-                if self.limiter_gain < 0.9999 {
-                    limited = true;
-                    for s in o.iter_mut() {
-                        *s *= self.limiter_gain;
+                // Each output's own peak sets its own limiter: a loud output never
+                // turns down another output on the same device.
+                let group = |c: usize| self.limit_group[c.min(LIMIT_CHANNELS - 1)] as usize;
+                let mut peaks = [0.0f32; LIMIT_CHANNELS];
+                let mut used = 0usize;
+                for (c, s) in o.iter().enumerate() {
+                    let g = group(c);
+                    peaks[g] = peaks[g].max(s.abs());
+                    used = used.max(g + 1);
+                }
+                for (gain, p) in self.limiter_gain[..used].iter_mut().zip(&peaks[..used]) {
+                    let needed = if *p > LIMITER_CEILING {
+                        LIMITER_CEILING / p
+                    } else {
+                        1.0
+                    };
+                    *gain = if needed < *gain {
+                        needed
+                    } else {
+                        // Release towards unity, but never above what this frame allows.
+                        needed.min(*gain + (1.0 - *gain) * self.limiter_release)
+                    };
+                }
+                for (c, s) in o.iter_mut().enumerate() {
+                    let gain = self.limiter_gain[group(c)];
+                    if gain < 0.9999 {
+                        limited = true;
+                        *s *= gain;
                     }
                 }
             }
@@ -1270,9 +1396,8 @@ impl Mixer {
                     v.section,
                 );
                 self.status
-                    .publish_voice_meter(i, v.peak_l, v.peak_r, v.rate.cur);
-                v.peak_l = 0.0;
-                v.peak_r = 0.0;
+                    .publish_voice_meter(i, &v.peaks, v.rate.cur);
+                v.peaks = [0.0; crate::status::METER_CHANNELS];
             } else {
                 self.status.clear_voice(i);
             }

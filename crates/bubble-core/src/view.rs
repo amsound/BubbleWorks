@@ -266,10 +266,7 @@ impl Core {
         } else if let Some(n) = self.audio_notice() {
             out.push(item(n, Level::Warn));
         } else if !self.output_errors.is_empty() {
-            out.push(item(
-                "Some outputs are unavailable (Audio ▸ Outputs)".into(),
-                Level::Warn,
-            ));
+            out.push(item("Some outputs are unavailable".into(), Level::Warn));
         }
         if self.audio_error.is_none()
             && let Some((_, name, rate)) = self.rate_mismatches().first()
@@ -301,6 +298,15 @@ impl Core {
                     crate::app::audio_out::outputs_text(outputs)
                 ),
                 Level::Error,
+            ));
+        }
+        if let Some(job) = &self.closing_after_job {
+            out.push(item(
+                format!(
+                    "Closing when \u{201c}{}\u{201d} is done; close again to close now",
+                    job.trim_end_matches('…')
+                ),
+                Level::Warn,
             ));
         }
         if let Some((note, at)) = &self.import_note
@@ -413,7 +419,11 @@ impl Core {
 
     /// Copies audio from outside the session into it once nothing else is running.
     pub fn collect_when_idle(&mut self) {
-        if self.want_collect && self.job.is_none() && self.opening.is_none() {
+        if self.want_collect
+            && self.job.is_none()
+            && self.opening.is_none()
+            && !self.cleanup.moving()
+        {
             self.want_collect = false;
             self.collect_external();
         }

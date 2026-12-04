@@ -31,10 +31,22 @@ pub fn prepare() -> Option<PathBuf> {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::create_dir_all(home.join("config"));
     // No system volume question to answer, and the clock not chosen yet.
-    let _ = std::fs::write(
-        home.join("config").join("preferences.json"),
-        "{\"skip_volume_check\": true}",
-    );
+    // BUBBLE_AUDIT_MONO=1: Output A is the system default's channel 1 alone (mono).
+    // BUBBLE_AUDIT_51=1: Output A is 5.1 on a silent 6-channel test device, and the
+    // first cart's file is 5.1 with each channel at its own level.
+    let prefs = if surround() {
+        // SAFETY: called first thing in `main`, before any other thread exists.
+        unsafe { std::env::set_var("BUBBLE_TEST_DEVICE", "6") };
+        let name = bubble_engine::device::test_device().map(|d| d.0).unwrap_or_default();
+        format!(
+            "{{\"skip_volume_check\": true, \"outputs\": [{{\"device\": \"{name}\", \"first_channel\": 0, \"channels\": 6}}]}}"
+        )
+    } else if std::env::var("BUBBLE_AUDIT_MONO").as_deref() == Ok("1") {
+        "{\"skip_volume_check\": true, \"outputs\": [{\"device\": \"\", \"first_channel\": 0, \"channels\": 1}]}".into()
+    } else {
+        "{\"skip_volume_check\": true}".into()
+    };
+    let _ = std::fs::write(home.join("config").join("preferences.json"), prefs);
     // The soak may open a session of its own (`BUBBLE_SOAK_SESSION`, a copy: it is saved
     // into) instead of the made one.
     let own = soak()
@@ -92,7 +104,9 @@ fn make_session(dir: &Path) -> std::io::Result<PathBuf> {
     for (file, secs, hz, lead) in tones {
         // The first cart's file is music-like, so Cart Setup's waveform has real
         // detail to judge (a steady tone draws as a flat band).
-        if file == "long-a.wav" {
+        if file == "long-a.wav" && surround() {
+            write_51(&audio.join(file), secs)?;
+        } else if file == "long-a.wav" {
             write_music(&audio.join(file), secs)?;
         } else {
             write_tone(&audio.join(file), secs, hz, lead)?;
@@ -140,6 +154,48 @@ fn make_session(dir: &Path) -> std::io::Result<PathBuf> {
     let path = dir.join("Audit Session.bubble");
     bubble_project::save(&mut project, &path).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(path)
+}
+
+/// Whether the audit plays on a 5.1 output (`BUBBLE_AUDIT_51=1`).
+fn surround() -> bool {
+    std::env::var("BUBBLE_AUDIT_51").as_deref() == Ok("1")
+}
+
+/// A 5.1 (L R C LFE Ls Rs) 16-bit 48 kHz 1 kHz tone, each channel at its own level
+/// (−6, −9, −12, −24, −15 and −18 dBFS), so a six-bar meter shows which bar is which.
+fn write_51(path: &Path, secs: f32) -> std::io::Result<()> {
+    const DB: [f32; 6] = [-6.0, -9.0, -12.0, -24.0, -15.0, -18.0];
+    let rate = 48_000u32;
+    let n = (secs * rate as f32) as u32;
+    let bytes = n * 12;
+    let mut b = Vec::with_capacity(68 + bytes as usize);
+    b.extend(b"RIFF");
+    b.extend((60 + bytes).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(40u32.to_le_bytes());
+    b.extend(0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE: needed past 2 channels
+    b.extend(6u16.to_le_bytes());
+    b.extend(rate.to_le_bytes());
+    b.extend((rate * 12).to_le_bytes());
+    b.extend(12u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend(22u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend(0x3Fu32.to_le_bytes()); // FL FR FC LFE BL BR
+    b.extend(1u32.to_le_bytes()); // KSDATAFORMAT_SUBTYPE_PCM
+    b.extend([0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
+    b.extend(b"data");
+    b.extend(bytes.to_le_bytes());
+    let gains = DB.map(|d| 10f32.powf(d / 20.0));
+    let fade = rate as f32 * 0.005;
+    for i in 0..n {
+        let env = (i as f32 / fade).min((n - i) as f32 / fade).min(1.0);
+        let s = (TAU * 1000.0 * i as f32 / rate as f32).sin() * env;
+        for g in gains {
+            b.extend(((s * g * 32767.0) as i16).to_le_bytes());
+        }
+    }
+    std::fs::write(path, b)
 }
 
 /// A mono 16-bit 48 kHz sine with short fades after `lead` seconds of silence (no audio

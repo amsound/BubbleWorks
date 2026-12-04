@@ -49,8 +49,34 @@ pub struct OutputDeviceInfo {
     pub supports_48k: bool,
 }
 
+/// A test aid: `BUBBLE_TEST_DEVICE=<channels>` adds an output device with that many
+/// channels (1–64) that plays nowhere, so outputs and meters wider than the hardware
+/// (5.1) can be seen working. Its name, and channel count.
+pub fn test_device() -> Option<(String, u16)> {
+    let n: u16 = std::env::var("BUBBLE_TEST_DEVICE").ok()?.trim().parse().ok()?;
+    (1..=64)
+        .contains(&n)
+        .then(|| (format!("Test device ({n} channels, silent)"), n))
+}
+
 /// Lists output devices of the default host.
 pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, DeviceError> {
+    let mut out = list_host_devices()?;
+    if let Some((name, n)) = test_device() {
+        out.push(OutputDeviceInfo {
+            id: name.clone(),
+            name,
+            is_default: false,
+            default_sample_rate: Some(48_000),
+            default_channels: Some(n),
+            max_channels: n,
+            supports_48k: true,
+        });
+    }
+    Ok(out)
+}
+
+fn list_host_devices() -> Result<Vec<OutputDeviceInfo>, DeviceError> {
     let host = cpal::default_host();
     let default_id = host
         .default_output_device()
@@ -90,6 +116,36 @@ pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, DeviceError> {
     Ok(out)
 }
 
+/// The system's id for the current default output (as `AudioOutput::device_id`), or
+/// `None` when there is none.
+pub fn default_output_id() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.id().to_string())
+}
+
+/// The system default output, to open.
+///
+/// Windows: the device that is the default now, opened as any named device is. cpal
+/// opens "the default" through a different Windows call (ActivateAudioInterfaceAsync)
+/// which, just after the default device was unplugged, failed with "Cannot change
+/// thread mode after it is set" and left the outputs on it silent. Following a new
+/// default is Bubble's job instead (`Core::watch_audio`), as for any device.
+fn default_endpoint(host: &cpal::Host) -> Result<cpal::Device, DeviceError> {
+    let default = host.default_output_device().ok_or(DeviceError::NoDevice)?;
+    #[cfg(windows)]
+    {
+        let id = default.id().map_err(backend)?;
+        host.output_devices()
+            .map_err(backend)?
+            .find(|d| d.id().is_ok_and(|i| i == id))
+            .ok_or(DeviceError::NoDevice)
+    }
+    #[cfg(not(windows))]
+    Ok(default)
+}
+
 /// Requested output settings. `None` fields use the device defaults.
 #[derive(Clone, Debug, Default)]
 pub struct OutputRequest {
@@ -114,10 +170,15 @@ pub enum StreamProblem {
 
 /// A running output stream with its engine. Dropping it stops audio.
 pub struct AudioOutput {
-    _stream: cpal::Stream,
+    _stream: Option<cpal::Stream>,
+    /// The test device's clock (see [`test_device`]), in place of a stream.
+    _test: Option<TestClock>,
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: u16,
+    /// The channels it was asked for: more than `channels` when the device has fewer
+    /// (reopening it would not give more).
+    pub wanted_channels: u16,
     pub buffer: BufferSize,
     pub sample_format: String,
     /// Windows: the device's rate, or its mix rate if only that is off (Windows converts
@@ -137,9 +198,21 @@ pub struct AudioOutput {
 impl AudioOutput {
     /// Opens the device, builds the engine and starts the stream.
     pub fn open(req: &OutputRequest) -> Result<(AudioOutput, EngineHandle), DeviceError> {
+        if let Some((name, n)) = test_device()
+            && req.device_name.as_deref() == Some(name.as_str())
+        {
+            // Like a real device, it refuses more channels than it has.
+            if req.min_channels.unwrap_or(1) > n {
+                return Err(DeviceError::Backend(format!(
+                    "{name} cannot run {} channel(s)",
+                    req.min_channels.unwrap_or(1)
+                )));
+            }
+            return Ok(open_test(req, name, n));
+        }
         let host = cpal::default_host();
         let device = match &req.device_name {
-            None => host.default_output_device().ok_or(DeviceError::NoDevice)?,
+            None => default_endpoint(&host)?,
             Some(name) => host
                 .output_devices()
                 .map_err(backend)?
@@ -248,10 +321,12 @@ impl AudioOutput {
         stream.play().map_err(backend)?;
         Ok((
             AudioOutput {
-                _stream: stream,
+                _stream: Some(stream),
+                _test: None,
                 device_name,
                 sample_rate: config.sample_rate,
                 channels: config.channels,
+                wanted_channels: want_ch.max(config.channels),
                 buffer: config.buffer_size,
                 sample_format: sample_format.to_string(),
                 device_rate,
@@ -268,6 +343,69 @@ impl AudioOutput {
     pub fn take_problems(&self) -> Vec<StreamProblem> {
         self.problems.try_iter().collect()
     }
+}
+
+/// Runs a test device's mixer in real time on its own thread, as a device would.
+struct TestClock {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TestClock {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn open_test(req: &OutputRequest, name: String, channels: u16) -> (AudioOutput, EngineHandle) {
+    let rate = req.sample_rate.unwrap_or(48_000);
+    let frames = req.buffer_frames.unwrap_or(480).max(64) as usize;
+    let mut ecfg = EngineConfig::new(rate, channels);
+    if let Some(v) = req.voices {
+        ecfg.voices = v;
+    }
+    let (handle, mut mixer) = Engine::new(ecfg);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name("bubble-test-device".into())
+        .spawn(move || {
+            let mut buf = vec![0.0f32; frames * channels as usize];
+            let period = std::time::Duration::from_secs_f64(frames as f64 / rate as f64);
+            let mut next = Instant::now();
+            while !stopping.load(Relaxed) {
+                mixer.process(&mut buf);
+                next += period;
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                } else {
+                    next = Instant::now();
+                }
+            }
+        })
+        .ok();
+    let (_ptx, prx) = mpsc::channel();
+    (
+        AudioOutput {
+            _stream: None,
+            _test: Some(TestClock { stop, thread }),
+            device_name: name.clone(),
+            sample_rate: rate,
+            channels,
+            wanted_channels: req.min_channels.unwrap_or(1).max(channels),
+            buffer: BufferSize::Fixed(frames as u32),
+            sample_format: "f32 (test device)".into(),
+            device_rate: None,
+            rate_note: None,
+            device_id: Some(name),
+            volume: None,
+            problems: prx,
+        },
+        handle,
+    )
 }
 
 /// Scratch size for non-f32 devices; larger callbacks are processed in chunks.

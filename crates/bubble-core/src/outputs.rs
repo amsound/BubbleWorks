@@ -100,17 +100,15 @@ pub fn next_free(list: &[OutputPref], devices: &[(String, u16)]) -> Option<Outpu
     None
 }
 
-/// Old letter → new letter for every output whose letter changes between `old` and
-/// `new` (matched by device and channels); removed outputs map to "A".
-pub fn letter_changes(old: &[OutputPref], new: &[OutputPref]) -> HashMap<String, String> {
-    let same = |a: &OutputPref, b: &OutputPref| {
-        a.device == b.device && a.first_channel == b.first_channel && a.channels == b.channels
-    };
-    old.iter()
-        .enumerate()
-        .filter_map(|(i, o)| {
+/// Old letter → new letter for every output whose letter changes. `origins` gives,
+/// for each new output in order, the place it had among the `old_len` old outputs
+/// (None: added). An output keeps its carts whatever its device or channels become;
+/// carts on a removed output go to Output A.
+pub fn letter_changes(old_len: usize, origins: &[Option<usize>]) -> HashMap<String, String> {
+    (0..old_len)
+        .filter_map(|i| {
             let from = bubble_project::output_letter(i);
-            let to = new.iter().position(|n| same(o, n)).map_or_else(
+            let to = origins.iter().position(|o| *o == Some(i)).map_or_else(
                 || bubble_project::output_letter(0),
                 bubble_project::output_letter,
             );
@@ -119,13 +117,109 @@ pub fn letter_changes(old: &[OutputPref], new: &[OutputPref]) -> HashMap<String,
         .collect()
 }
 
+/// What Apply in Settings ▸ Audio does to carts playing now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyEffect {
+    /// The sample rate or buffer changed: every device reopens, everything stops.
+    StopsAll,
+    /// Carts playing on these outputs (0 = A, letters as they are now) stop.
+    Stops(Vec<usize>),
+    /// Nothing that plays now changes.
+    StopsNothing,
+}
+
 impl Core {
-    /// Makes `list` this machine's outputs and restarts audio. Letters are places in
-    /// the list, so removing or reordering outputs changes them: carts follow their
-    /// output to its new letter, and carts on a removed output go to Output A (one
-    /// undo step).
-    pub fn set_outputs(&mut self, list: Vec<OutputPref>, custom_order: bool) {
-        let map = letter_changes(&self.prefs.effective_outputs(), &list);
+    /// What applying `list` (`origins` as for [`Core::set_outputs`]) with this rate and
+    /// buffer would do to carts playing now. An output whose device or channels change,
+    /// or that is removed, stops what plays on it: from then on its carts play as now
+    /// set up. So does an output on a device that has to reopen (it needs more
+    /// channels, or nothing uses it any more), and a missing output playing on the
+    /// stand-in when another output now takes the stand-in's channels.
+    pub fn apply_effect(
+        &self,
+        list: &[OutputPref],
+        origins: &[Option<usize>],
+        rate: u32,
+        buffer: Option<u32>,
+    ) -> ApplyEffect {
+        if rate != self.prefs.rate() || buffer != self.prefs.buffer_frames {
+            return ApplyEffect::StopsAll;
+        }
+        let place = |o: &OutputPref| (o.device.clone(), o.first_channel, o.channels);
+        let need = |name: &str| {
+            list.iter()
+                .filter(|o| o.device == name)
+                .map(|o| o.first_channel + o.channels)
+                .max()
+        };
+        let closing: Vec<&str> = self
+            .audio_keys
+            .iter()
+            .zip(&self.audio)
+            .filter(|(k, a)| match need(k) {
+                Some(n) => n > a.wanted_channels,
+                None => !k.is_empty(),
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let stand_in_taken = self.stand_in_taken(list, &[]);
+        let stops: Vec<usize> = self
+            .prefs
+            .effective_outputs()
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| {
+                let now = origins
+                    .iter()
+                    .position(|g| *g == Some(*i))
+                    .and_then(|j| list.get(j));
+                now.is_none_or(|n| place(n) != place(o))
+                    || closing.contains(&o.device.as_str())
+                    || (stand_in_taken && self.watch.rerouted.contains(i))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if stops.is_empty() {
+            ApplyEffect::StopsNothing
+        } else {
+            ApplyEffect::Stops(stops)
+        }
+    }
+
+    /// Makes `list` this machine's outputs and restarts audio. `origins` says where
+    /// each output of `list` was in the outputs in use (None: added). Letters are
+    /// places in the list, so removing an output changes the letters after it: carts
+    /// follow their output to its new letter, and carts on a removed output go to
+    /// Output A (one undo step). Changing an output's device or channels keeps its
+    /// letter and its carts.
+    ///
+    /// Only devices whose outputs changed are reopened: carts playing on the others
+    /// carry on. `restart_all` (the sample rate or buffer changed) reopens every one.
+    pub fn set_outputs(
+        &mut self,
+        list: Vec<OutputPref>,
+        origins: &[Option<usize>],
+        custom_order: bool,
+        restart_all: bool,
+    ) {
+        debug_assert_eq!(list.len(), origins.len());
+        // Whatever plays on a changed output stops now (before the letters move), so
+        // nothing keeps playing as it was set up before.
+        if let ApplyEffect::Stops(outs) = self.apply_effect(
+            &list,
+            origins,
+            self.prefs.rate(),
+            self.prefs.buffer_frames,
+        ) {
+            let n = self.lock().kill_outputs(&outs);
+            if n > 0 {
+                crate::log::info(&format!(
+                    "outputs changed: stopped {n} cart(s) on {}",
+                    crate::app::audio_out::outputs_text(&outs)
+                ));
+            }
+        }
+        let map = letter_changes(self.prefs.effective_outputs().len(), origins);
         if !map.is_empty() {
             let n = self.lock().remap_outputs(&map);
             crate::log::info(&format!("outputs changed: {map:?}; {n} cart(s) updated"));
@@ -133,7 +227,11 @@ impl Core {
         self.prefs.outputs = list;
         self.prefs.outputs_custom_order = custom_order;
         self.save_prefs();
-        self.open_audio();
+        if restart_all {
+            self.open_audio();
+        } else {
+            self.rebuild_audio(&[], true);
+        }
     }
 }
 
@@ -171,11 +269,21 @@ mod tests {
 
     #[test]
     fn carts_follow_outputs_and_removed_ones_go_to_a() {
-        let old = vec![out("", 0, 2), out("D", 0, 2), out("D", 2, 2)];
-        let new = vec![out("D", 2, 2), out("", 0, 2)];
-        let m = letter_changes(&old, &new);
+        // Was A, B, C; now C, A (B removed).
+        let m = letter_changes(3, &[Some(2), Some(0)]);
         assert_eq!(m["A"], "B");
         assert_eq!(m["B"], "A");
         assert_eq!(m["C"], "A");
+    }
+
+    #[test]
+    fn changing_a_device_or_channels_keeps_the_letter() {
+        // B and C moved to other devices or channels in place: no letter changes, so
+        // no cart moves (they used to go to Output A).
+        assert!(letter_changes(4, &[Some(0), Some(1), Some(2), Some(3)]).is_empty());
+        // B removed and a new output added at the end: C → B, D → C, B → A.
+        let m = letter_changes(4, &[Some(0), Some(2), Some(3), None]);
+        assert_eq!(m.len(), 3);
+        assert_eq!((m["B"].as_str(), m["C"].as_str(), m["D"].as_str()), ("A", "B", "C"));
     }
 }

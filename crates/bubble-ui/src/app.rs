@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bubble_control::{CartState as Cs, InputEvent, MouseButton};
+use bubble_core::app::cleanup::UnusedState;
 use bubble_core::app::{AfterCreate, AfterSave, Core};
 use bubble_core::dialogs::{AUDIO_EXTS, OPEN_EXTS, Purpose};
 use bubble_core::menu::{Cmd, MenuState};
@@ -99,6 +100,8 @@ enum Dialog {
     NewSession,
     Relink,
     DeletePage,
+    /// Session Settings' Clean up…: move the unused audio files to the Recycle Bin?
+    CleanUp,
     /// Clear Log… in the Playout Log.
     ClearLog,
     /// Windows: the new session's Audio files setting, asked after the Save dialog
@@ -191,6 +194,10 @@ pub struct App {
     ask_audio: bool,
     confirm_close: bool,
     confirm_quit: bool,
+    /// Closing was asked for while a job ran (a conversion, a copy): the window stays
+    /// until it is done and applied, then closing is asked again (with its save
+    /// question), so the job's work is neither lost nor done twice.
+    quit_after_job: bool,
     /// About Bubble is up.
     about: bool,
     /// Windows' shutdown is held back until the question about unsaved work is answered.
@@ -204,6 +211,8 @@ pub struct App {
     start_idle: Option<Instant>,
     /// Delete Page… asked for this page; the dialog confirms.
     delete_page: Option<usize>,
+    /// Clean up… asked to move these unused audio files; the dialog confirms.
+    clean_up: Option<Vec<(std::path::PathBuf, u64)>>,
     place: bubble_core::view::PlaceTracker,
     mods: ModifiersState,
     /// A bound key reached a window instead of the hot key hook while it should have
@@ -784,8 +793,8 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
     on_setup!(win, me, on_gain_changed, |s, a, snap, i, v| {
         s.gain(v, &snap, i);
     });
-    on_setup!(win, me, on_pan_changed, |s, a, _snap, _i, v| {
-        s.pan(v);
+    on_setup!(win, me, on_pan_changed, |s, a, snap, i, v| {
+        s.pan(v, &snap, i);
     });
     on_setup!(win, me, on_speed_changed, |s, a, snap, i, v| {
         s.speed(v, &snap, i);
@@ -836,8 +845,8 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
             }
         });
     });
-    on_setup!(win, me, on_popup_chosen, |s, a, _snap, _i, id| {
-        s.chosen(id);
+    on_setup!(win, me, on_popup_chosen, |s, a, snap, i, id| {
+        s.chosen(id, &snap, i);
     });
     on_setup!(win, me, on_nudge, |s, a, snap, i, which, d| {
         s.nudge(which.as_str(), d as f64, &snap, i);
@@ -1467,6 +1476,13 @@ fn wire_session_settings(win: &crate::SessionSettingsWindow, me: &std::rc::Weak<
                 if snap.project.pages.len() > 1 {
                     a.delete_page = Some(row.max(0) as usize);
                 }
+            } else if what.as_str() == "clean-up" {
+                // Asks first, listing the files as counted.
+                if let Some(UnusedState::Counted(u)) = &a.core.cleanup.state
+                    && !u.files.is_empty()
+                {
+                    a.clean_up = Some(u.files.clone());
+                }
             } else {
                 s.action(what.as_str(), row.max(0) as usize, &snap, i);
             }
@@ -1640,6 +1656,31 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
     let a = app.clone();
     ui.window().on_close_requested(move || {
         let keep = with(&a, |app| {
+            // A job still running (converting to WAV, copying files) finishes first: its
+            // files would otherwise be made but not in the saved session, and made again
+            // when it next opens. Its progress stays shown and it can be cancelled.
+            // Asked again meanwhile: closing goes ahead now (a job that never ends, a
+            // share that stopped answering, must not keep Bubble open).
+            if let Some(j) = app.core.job.as_ref().filter(|_| !app.allow_close) {
+                if app.quit_after_job {
+                    log_info(&format!(
+                        "close requested again while \"{}\" runs: closing now",
+                        j.label
+                    ));
+                    app.quit_after_job = false;
+                    app.core.closing_after_job = None;
+                    app.core.cancel_job();
+                } else {
+                    log_info(&format!(
+                        "close requested while \"{}\" runs: closing once it is done",
+                        j.label
+                    ));
+                    app.quit_after_job = true;
+                    app.core.closing_after_job = Some(j.label.clone());
+                    app.tick();
+                    return true;
+                }
+            }
             // Edits still on their way in (a slow folder being checked) count as unsaved.
             let dirty = app.lock().is_dirty() || app.core.has_unapplied_work();
             if dirty && !app.allow_close {
@@ -1962,6 +2003,7 @@ impl App {
             ask_audio: false,
             confirm_close: false,
             confirm_quit: false,
+            quit_after_job: false,
             about: false,
             shutdown_held: false,
             allow_close: false,
@@ -1969,6 +2011,7 @@ impl App {
             start_answered: false,
             start_idle: None,
             delete_page: None,
+            clean_up: None,
             place: Default::default(),
             mods: ModifiersState::empty(),
             hook_miss_logged: false,
@@ -2100,16 +2143,25 @@ impl App {
             }
         }
         // Windows wants to shut down with unsaved work: it has been held back, so ask.
+        // A job still running is waited for first, as when closing (it stays held).
         if self.core.session_end_held() {
             window::bring_to_front(&ui);
-            if self.lock().is_dirty() || self.core.has_unapplied_work() {
+            if let Some(j) = &self.core.job {
+                log_info(&format!(
+                    "Windows is shutting down while \"{}\" runs: asking once it is done",
+                    j.label
+                ));
+                self.quit_after_job = true;
+                self.core.closing_after_job = Some(j.label.clone());
+            } else if self.lock().is_dirty() || self.core.has_unapplied_work() {
                 self.confirm_close = true;
             } else {
                 self.confirm_quit = true;
             }
             self.shutdown_held = true;
         }
-        if self.shutdown_held && !self.confirm_close && !self.confirm_quit {
+        if self.shutdown_held && !self.confirm_close && !self.confirm_quit && !self.quit_after_job
+        {
             self.shutdown_held = false;
             window::release_shutdown(&ui);
         }
@@ -2179,6 +2231,8 @@ impl App {
         // Before poll_job, so audio a finished job adds is in the project by now.
         self.core.wav_check_when_idle();
         self.core.poll_job(&mut intents);
+        // Session Settings' unused audio files: counted on a helper thread while open.
+        self.core.poll_unused(self.session_settings.is_some());
         self.core.collect_when_idle();
         self.core.file_results(&snap, &mut intents);
         if let Some(i) = self.alerts.poll()
@@ -2251,6 +2305,32 @@ impl App {
         self.core.autosave();
         if std::mem::take(&mut self.core.quit_after_save) {
             self.quit_after_apply();
+        }
+        // The job that held up closing is done and applied: ask to close again, once
+        // nothing has played for a couple of seconds (not a question mid-show).
+        if self.quit_after_job
+            && self.core.job.is_none()
+            && !self.core.has_unapplied_work()
+            && self.last_playing.elapsed() >= Duration::from_secs(2)
+        {
+            self.quit_after_job = false;
+            self.core.closing_after_job = None;
+            if self.shutdown_held {
+                // Windows is waiting: its question straight away, shutdown still held.
+                if self.lock().is_dirty() {
+                    self.confirm_close = true;
+                } else {
+                    self.confirm_quit = true;
+                }
+            } else {
+                let w = self.ui.clone();
+                slint::Timer::single_shot(Duration::from_millis(1), move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.window()
+                            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                    }
+                });
+            }
         }
         if self.place.due() {
             self.core.save_prefs();
@@ -2561,6 +2641,7 @@ impl App {
 
         // Bottom bar.
         sync(&self.pages, model::page_tabs(snap));
+        ui.set_can_add_page(snap.project.pages.len() < bubble_project::validate::MAX_PAGES);
         ui.set_current_page(snap.page as i32);
         ui.set_renaming(self.renaming.map_or(-1, |i| i as i32));
         ui.set_bar_height(bar_height(self.prefs.bar_size));
@@ -2607,6 +2688,19 @@ impl App {
         if let Some(s) = &mut self.session_settings {
             settings::share_theme!(ui, s.win);
             s.set_outputs(self.core.prefs.effective_outputs());
+            s.set_converting(
+                self.core
+                    .job
+                    .as_ref()
+                    .filter(|j| j.label.starts_with("Converting"))
+                    .map(|j| match progress_text(&j.control) {
+                        Some(p) => format!("{} ({p})", j.label.trim_end_matches('…')),
+                        None => j.label.clone(),
+                    })
+                    .unwrap_or_default(),
+            );
+            let (text, can) = unused_text(self.core.cleanup.state.as_ref());
+            s.set_unused(&text, can);
             s.show(snap);
         }
         if let Some(l) = &mut self.playout_log {
@@ -3128,8 +3222,13 @@ impl App {
             // Shift-drag moves and Option-drag copies (handled on release).
             Some(_) if shift || alt => {}
             Some(cart) => {
-                // Trigger on press, not on release.
-                intents.push(Intent::PointerDown(cart, MouseButton::Primary));
+                // Trigger on press, not on release. In Edit mode a click always
+                // plays and stops: the right button opens quick edit there.
+                intents.push(if self.edit_mode {
+                    Intent::EditPress(cart)
+                } else {
+                    Intent::PointerDown(cart, MouseButton::Primary)
+                });
                 self.pressed = Some(cart);
                 self.selected = Some(cart);
                 self.cursor_empty = None;
@@ -3150,7 +3249,7 @@ impl App {
     fn cell_tap(&mut self, idx: i32, intents: &mut Vec<Intent>) {
         match self.cart_at(idx) {
             Some(cart) => {
-                intents.push(Intent::PointerDown(cart, MouseButton::Primary));
+                intents.push(Intent::EditPress(cart));
                 intents.push(Intent::PointerUp(cart));
                 self.selected = Some(cart);
                 self.cursor_empty = None;
@@ -4494,12 +4593,12 @@ impl App {
         s.set_outputs(self.core.prefs.effective_outputs());
         s.show(&self.core.snapshot());
         // As Settings: as tall as its first page, the rest scroll, centred each time.
-        s.win.window().set_size(slint::LogicalSize::new(660.0, 556.0));
+        s.win.window().set_size(slint::LogicalSize::new(660.0, 624.0));
         let was = s.win.get_section();
         s.win.set_section(0);
         let general = s.win.get_wanted();
         s.win.set_section(was);
-        let h = window::settings_height(ui.window(), general, 556.0);
+        let h = window::settings_height(ui.window(), general, 624.0);
         s.win.window().set_size(slint::LogicalSize::new(660.0, h));
         window::centre_on_screen(s.win.window(), ui.window(), 660.0, h);
         let _ = s.win.show();
@@ -4750,6 +4849,8 @@ impl App {
             Some(Dialog::NewSession)
         } else if self.delete_page.is_some() {
             Some(Dialog::DeletePage)
+        } else if self.clean_up.is_some() {
+            Some(Dialog::CleanUp)
         } else if self.clear_log {
             Some(Dialog::ClearLog)
         } else if self.about {
@@ -5138,6 +5239,36 @@ impl App {
                     ..Default::default()
                 }
             }
+            Dialog::CleanUp => {
+                let files = self.clean_up.as_deref().unwrap_or_default();
+                let n = files.len();
+                let bytes: u64 = files.iter().map(|(_, b)| b).sum();
+                const SHOWN: usize = 8;
+                let mut list: Vec<String> = files
+                    .iter()
+                    .take(SHOWN)
+                    .map(|(p, _)| {
+                        let f = p.file_name().map(|n| n.to_string_lossy().to_string());
+                        format!("\u{201c}{}\u{201d}", f.unwrap_or_default())
+                    })
+                    .collect();
+                if n > SHOWN {
+                    list.push(format!("\u{2026} and {} more", n - SHOWN));
+                }
+                let bin = if cfg!(windows) { "Recycle Bin" } else { "Bin" };
+                let what = if n == 1 { "file" } else { "files" };
+                Alert {
+                    title: format!("Move {n} unused audio {what} to the {bin}?"),
+                    info: format!(
+                        "{}\n\n{} in all. You can restore them from the {bin}.",
+                        list.join("\n"),
+                        size_text(bytes)
+                    ),
+                    buttons: buttons(&[name("Move to Bin", "Move to Recycle Bin"), "Cancel".into()]),
+                    destructive: Some(0),
+                    ..Default::default()
+                }
+            }
             Dialog::Relink => {
                 let names: Vec<String> = snap
                     .missing
@@ -5303,6 +5434,7 @@ impl App {
         match (d, idx) {
             (Dialog::Error, _) => p.error = None,
             (Dialog::ConfirmClose, 0) => {
+                log_info("unsaved changes question answered: save");
                 self.confirm_close = false;
                 if snap.path.is_some() {
                     // Quits once it is safely written (`tick`), and not if that fails.
@@ -5314,11 +5446,15 @@ impl App {
                 }
             }
             (Dialog::ConfirmClose, 2) => {
+                log_info("unsaved changes question answered: don't save");
                 self.confirm_close = false;
                 self.core.discard_on_exit = true;
                 self.quit_after_apply();
             }
-            (Dialog::ConfirmClose, _) => self.confirm_close = false,
+            (Dialog::ConfirmClose, _) => {
+                log_info("unsaved changes question answered: cancel");
+                self.confirm_close = false;
+            }
             (Dialog::ConfirmQuit, 0) => {
                 log_info("quit question answered: quit");
                 self.confirm_quit = false;
@@ -5402,6 +5538,22 @@ impl App {
                     if let Some(l) = &mut self.playout_log {
                         l.cleared(&self.core, &snap);
                     }
+                }
+            }
+            (Dialog::CleanUp, i) => {
+                if let Some(files) = self.clean_up.take()
+                    && i == 0
+                {
+                    let n = files.len();
+                    log_info(&format!("unused audio files: moving {n} to the Recycle Bin (asked)"));
+                    // Windows' question (a file too big for the Recycle Bin) sits on
+                    // Session Settings, never disabling the cart wall.
+                    let owner = self
+                        .session_settings
+                        .as_ref()
+                        .map_or(0, |s| window::hwnd(s.win.window()));
+                    self.core
+                        .recycle_unused(files.into_iter().map(|(p, _)| p).collect(), owner);
                 }
             }
             (Dialog::DeletePage, i) => {
@@ -5844,3 +5996,38 @@ mod wake_tests {
     }
 }
 
+
+/// The unused audio files row: "12 files, 340 MB", "Counting…" or "None", and whether
+/// Clean up… has anything to do.
+fn unused_text(state: Option<&UnusedState>) -> (String, bool) {
+    match state {
+        None | Some(UnusedState::Counting) => ("Counting\u{2026}".into(), false),
+        Some(UnusedState::Counted(u)) if u.files.is_empty() => ("None".into(), false),
+        Some(UnusedState::Counted(u)) => {
+            let n = u.files.len();
+            let what = if n == 1 { "file" } else { "files" };
+            (format!("{n} {what}, {}", size_text(u.bytes)), true)
+        }
+        Some(UnusedState::Failed(e)) => (
+            format!("Could not check: {}", e.lines().next().unwrap_or_default()),
+            false,
+        ),
+    }
+}
+
+/// A file size as people read it: "820 KB", "4.2 MB", "340 MB", "1.3 GB".
+fn size_text(bytes: u64) -> String {
+    let b = bytes as f64;
+    let (v, unit) = if b >= 1e9 {
+        (b / 1e9, "GB")
+    } else if b >= 1e6 {
+        (b / 1e6, "MB")
+    } else {
+        (b / 1e3, "KB")
+    };
+    if v < 10.0 && unit != "KB" {
+        format!("{v:.1} {unit}")
+    } else {
+        format!("{:.0} {unit}", v.max(if bytes > 0 { 1.0 } else { 0.0 }))
+    }
+}

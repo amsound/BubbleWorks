@@ -2,8 +2,8 @@
 //! `ProjectSettings`, its groups and pages), each in its own window (ui/settings.slint).
 //!
 //! Both change things as they are edited, except the outputs, sample rate and buffer
-//! size: applying those restarts audio and stops whatever plays, so they are a draft
-//! until Apply. Text fields are only refilled from Rust when what they show changed
+//! size: applying those stops whatever plays on the outputs that change (everything,
+//! for a new rate or buffer), so they are a draft until Apply. Text fields are only refilled from Rust when what they show changed
 //! from outside (an undo, the menus), so typing in them is never interrupted.
 
 use std::time::{Duration, Instant};
@@ -244,10 +244,10 @@ pub fn appearance_text(a: Appearance) -> String {
 
 fn mouse_text(m: MouseMode) -> String {
     match m {
-        MouseMode::Toggle => name("Plays or Stops It", "Plays or stops it"),
+        MouseMode::Toggle => name("Left Click Plays and Stops", "Left click plays and stops"),
         MouseMode::LeftPlayRightStop => name(
-            "Plays It (Right-Click Stops)",
-            "Plays it (right-click stops)",
+            "Left Click Plays, Right Click Stops",
+            "Left click plays, right click stops",
         ),
     }
 }
@@ -297,6 +297,9 @@ pub struct Settings {
     pub win: SettingsWindow,
     /// The outputs, sample rate and buffer size as edited (applied by Apply).
     outputs: Vec<OutputPref>,
+    /// For each row, its place in the outputs in use (None: added here), so carts stay
+    /// with their output when its device or channels change.
+    origins: Vec<Option<usize>>,
     rate: u32,
     buffer: Option<u32>,
     picks: Vec<Pick>,
@@ -313,6 +316,7 @@ impl Settings {
         let mut s = Settings {
             win,
             outputs: Vec::new(),
+            origins: Vec::new(),
             rate: 0,
             buffer: None,
             picks: Vec::new(),
@@ -329,20 +333,49 @@ impl Settings {
     /// Back to the outputs, rate and buffer in use.
     pub fn revert(&mut self, core: &Core) {
         self.outputs = core.prefs.effective_outputs();
+        self.origins = (0..self.outputs.len()).map(Some).collect();
         self.rate = core.prefs.rate();
         self.buffer = core.prefs.buffer_frames;
     }
 
+    /// What Apply will stop, said above the Apply button.
+    fn apply_note(&self, core: &Core) -> String {
+        use bubble_core::outputs::ApplyEffect;
+        match core.apply_effect(&self.outputs, &self.origins, self.rate, self.buffer) {
+            ApplyEffect::StopsAll => "Applying restarts audio: anything playing stops.".into(),
+            ApplyEffect::Stops(outs) => format!(
+                "Applying stops anything playing on {}.",
+                bubble_core::app::audio_out::outputs_text(&outs)
+            ),
+            ApplyEffect::StopsNothing => "Applying stops nothing that is playing.".into(),
+        }
+    }
+
     /// Outputs, rate or buffer differ from what plays now (names apply at once).
     pub fn audio_changed(&self, core: &Core) -> bool {
+        !self.outputs_as_in_use(core)
+            || self.origins.iter().enumerate().any(|(i, o)| *o != Some(i))
+            || self.rate != core.prefs.rate()
+            || self.buffer != core.prefs.buffer_frames
+    }
+
+    /// Whether the draft's outputs are the ones in use, row for row.
+    fn outputs_as_in_use(&self, core: &Core) -> bool {
         let key = |l: &[OutputPref]| -> Vec<(String, u16, u16)> {
             l.iter()
                 .map(|o| (o.device.clone(), o.first_channel, o.channels))
                 .collect()
         };
-        key(&self.outputs) != key(&core.prefs.effective_outputs())
-            || self.rate != core.prefs.rate()
-            || self.buffer != core.prefs.buffer_frames
+        key(&self.outputs) == key(&core.prefs.effective_outputs())
+    }
+
+    /// Rows edited back to the outputs in use are those outputs again (a removed row
+    /// added back as it was keeps its letter and carts), not a removal and an addition
+    /// still waiting for a later Apply.
+    fn settle_origins(&mut self, core: &Core) {
+        if self.outputs_as_in_use(core) {
+            self.origins = (0..self.outputs.len()).map(Some).collect();
+        }
     }
 
     /// The devices to offer: (id, shown name, channels), the system default first.
@@ -435,7 +468,7 @@ impl Settings {
                     // Bubble could not set it: the user must, or Windows converts again.
                     format!(
                         "Windows runs this device at {}. Set it to {} in Sound settings \
-                         (the device's Properties ▸ Advanced ▸ Default format).",
+                         (the device's Properties > Advanced > Default format).",
                         bubble_core::view::khz(rate),
                         bubble_core::view::khz(core.prefs.rate())
                     )
@@ -461,6 +494,7 @@ impl Settings {
         w.set_buffer(menu::buffer_label(self.buffer).into());
         w.set_file_link(!p.no_file_link);
         w.set_audio_changed(self.audio_changed(core));
+        w.set_apply_note(self.apply_note(core).into());
         w.set_audio_problem(core.audio_error.clone().unwrap_or_default().into());
         w.set_scanning(core.devices_scan.is_some());
 
@@ -629,6 +663,7 @@ impl Settings {
                 }
             }
         }
+        self.settle_origins(core);
         None
     }
 
@@ -642,8 +677,10 @@ impl Settings {
         }
         // A name never needs audio restarted: it applies at once when this output is
         // the one in use at that letter.
+        // The output this row was when the window opened (rows removed since move
+        // the ones after them up).
         let mut in_use = core.prefs.effective_outputs();
-        if let Some(u) = in_use.get_mut(row)
+        if let Some(u) = self.origins.get(row).copied().flatten().and_then(|i| in_use.get_mut(i))
             && (&u.device, u.first_channel, u.channels) == (&o.device, o.first_channel, o.channels)
             && u.alias != o.alias
         {
@@ -679,20 +716,28 @@ impl Settings {
                     .collect();
                 if let Some(o) = outputs::next_free(&self.outputs, &devs) {
                     self.outputs.push(o);
+                    self.origins.push(None);
+                    self.settle_origins(core);
                 }
             }
             "remove-output" => {
                 if row < self.outputs.len() {
                     self.outputs.remove(row);
+                    self.origins.remove(row);
+                    self.settle_origins(core);
                 }
             }
             "rescan" => core.scan_devices(),
             "revert" => self.revert(core),
             "apply" => {
+                // A new rate or buffer size reopens every device; otherwise only the
+                // devices whose outputs changed, so carts elsewhere carry on.
+                let restart_all =
+                    self.rate != core.prefs.rate() || self.buffer != core.prefs.buffer_frames;
                 core.prefs.sample_rate = self.rate;
                 core.prefs.buffer_frames = self.buffer;
                 // Letters stay as shown here (no sorting by device).
-                core.set_outputs(self.outputs.clone(), true);
+                core.set_outputs(self.outputs.clone(), &self.origins, true, restart_all);
                 self.revert(core);
             }
             "rescan-midi" => return Some(Cmd::RescanMidi),
@@ -1003,7 +1048,7 @@ impl SessionSettings {
         w.set_move_page_count(carts_text(page).into());
         w.set_has_groups(!p.groups.is_empty());
         w.set_move_group(
-            gi.map_or("None".into(), |i| p.groups[i].display_name(i))
+            gi.map_or_else(crate::model::no_group, |i| p.groups[i].display_name(i))
                 .into(),
         );
         w.set_move_group_count(
@@ -1059,6 +1104,23 @@ impl SessionSettings {
         v.sort_by_key(|l| bubble_project::output_index(l).unwrap_or(usize::MAX));
         v.dedup();
         v
+    }
+
+    /// What a running conversion to WAV has done ("" when none runs).
+    pub fn set_converting(&self, text: String) {
+        if self.win.get_converting() != text.as_str() {
+            self.win.set_converting(text.into());
+        }
+    }
+
+    /// The unused audio files row: what it says, and whether Clean up… is offered.
+    pub fn set_unused(&self, text: &str, can: bool) {
+        if self.win.get_unused() != text {
+            self.win.set_unused(text.into());
+        }
+        if self.win.get_can_clean_up() != can {
+            self.win.set_can_clean_up(can);
+        }
     }
 
     pub fn set_outputs(&mut self, outputs: Vec<OutputPref>) {
@@ -1134,12 +1196,15 @@ impl SessionSettings {
                     cols: pg.cols as i32,
                     fewer_rows: pg.rows > 1 && menu::grid_fits(snap, i, pg.rows - 1, pg.cols),
                     fewer_cols: pg.cols > 1 && menu::grid_fits(snap, i, pg.rows, pg.cols - 1),
+                    more_rows: pg.rows < bubble_project::validate::grid_limit(pg.rows, pg.cols).0,
+                    more_cols: pg.cols < bubble_project::validate::grid_limit(pg.rows, pg.cols).1,
                     numbers: format!("{first}–{last}").into(),
                 }
             })
             .collect();
         refresh(&mut self.shown_pages, pages, |m| w.set_pages(m));
         w.set_can_delete_page(p.pages.len() > 1);
+        w.set_can_add_page(p.pages.len() < bubble_project::validate::MAX_PAGES);
     }
 
     pub fn choices(&mut self, field: &str, _row: usize, snap: &Snapshot) {
@@ -1239,19 +1304,25 @@ impl SessionSettings {
                 let current = s.display.font.clone();
                 // The default, named after the face it draws; a session naming that
                 // same face (saved where it was not the default) ticks it too.
+                // When the default is itself a built-in face (Selawik on Windows 10),
+                // its one row names it, so picking it keeps that face on every machine
+                // rather than whatever another machine's default is.
                 let default = default_typeface();
-                add(
-                    SessionPick::Typeface(None),
-                    default.into(),
-                    true,
-                    current.as_deref().is_none_or(|c| c == default),
-                );
-                for f in TYPEFACES.iter().filter(|f| **f != default) {
+                if !TYPEFACES.contains(&default) {
+                    add(
+                        SessionPick::Typeface(None),
+                        default.into(),
+                        true,
+                        current.as_deref().is_none_or(|c| c == default),
+                    );
+                }
+                for f in TYPEFACES {
                     add(
                         SessionPick::Typeface(Some(f.to_string())),
                         f.to_string(),
                         true,
-                        current.as_deref() == Some(*f),
+                        current.as_deref() == Some(*f)
+                            || (*f == default && current.is_none()),
                     );
                 }
                 if let Some(c) = current.filter(|c| !TYPEFACES.contains(&c.as_str())) {
@@ -1425,8 +1496,8 @@ impl SessionSettings {
             "add-page" => intents.push(Intent::AddPage),
             "rows-up" | "rows-down" | "cols-up" | "cols-down" => {
                 if let Some(pg) = snap.project.pages.get(row) {
-                    let max = bubble_project::validate::MAX_GRID;
-                    let step = |v: u16, up: bool| {
+                    let (max_r, max_c) = bubble_project::validate::grid_limit(pg.rows, pg.cols);
+                    let step = |v: u16, up: bool, max: u16| {
                         if up {
                             (v + 1).min(max)
                         } else {
@@ -1434,10 +1505,10 @@ impl SessionSettings {
                         }
                     };
                     let (r, c) = match what {
-                        "rows-up" => (step(pg.rows, true), pg.cols),
-                        "rows-down" => (step(pg.rows, false), pg.cols),
-                        "cols-up" => (pg.rows, step(pg.cols, true)),
-                        _ => (pg.rows, step(pg.cols, false)),
+                        "rows-up" => (step(pg.rows, true, max_r), pg.cols),
+                        "rows-down" => (step(pg.rows, false, max_r), pg.cols),
+                        "cols-up" => (pg.rows, step(pg.cols, true, max_c)),
+                        _ => (pg.rows, step(pg.cols, false, max_c)),
                     };
                     if (r, c) != (pg.rows, pg.cols) && menu::grid_fits(snap, row, r, c) {
                         intents.push(Intent::ResizePage(row, r, c));

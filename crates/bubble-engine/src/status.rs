@@ -87,12 +87,19 @@ pub(crate) struct VoiceSlotStatus {
     length: AtomicU64,
     looping: AtomicBool,
     section: AtomicU32,
-    /// Output peaks since the UI last took them (f32 bits; fetch_max works for ≥ 0).
-    peak_l: AtomicU32,
-    peak_r: AtomicU32,
+    /// Output peaks per output channel since the UI last took them (f32 bits;
+    /// fetch_max works for ≥ 0).
+    peaks: [AtomicU32; METER_CHANNELS],
     /// Current playback rate (f32 bits).
     speed: AtomicU32,
 }
+
+/// Channels a voice's meter reports: enough for a 5.1 output.
+pub const METER_CHANNELS: usize = 6;
+
+/// A voice's output peaks, linear, per channel of its output: one for a mono output,
+/// two for stereo, six for 5.1 (the rest 0).
+pub type VoicePeaks = [f32; METER_CHANNELS];
 
 /// Snapshot of one active voice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,30 +241,34 @@ impl EngineStatus {
         s.looping.store(looping, Relaxed);
     }
 
-    pub(crate) fn publish_voice_meter(&self, slot: usize, l: f32, r: f32, speed: f32) {
+    pub(crate) fn publish_voice_meter(&self, slot: usize, peaks: &VoicePeaks, speed: f32) {
         let s = &self.voices[slot];
-        s.peak_l.fetch_max(l.max(0.0).to_bits(), Relaxed);
-        s.peak_r.fetch_max(r.max(0.0).to_bits(), Relaxed);
+        for (a, p) in s.peaks.iter().zip(peaks) {
+            a.fetch_max(p.max(0.0).to_bits(), Relaxed);
+        }
         s.speed.store(speed.to_bits(), Relaxed);
     }
 
     /// Returns and resets each active voice's output peaks (linear, after gain and pan),
     /// for per-cart level meters. Allocation-free.
-    pub fn take_voice_peaks(&self, mut f: impl FnMut(CartKey, f32, f32)) {
+    pub fn take_voice_peaks(&self, mut f: impl FnMut(CartKey, VoicePeaks)) {
         for s in self.voices.iter() {
             let cart = s.cart.load(Relaxed);
-            let l = f32::from_bits(s.peak_l.swap(0, Relaxed));
-            let r = f32::from_bits(s.peak_r.swap(0, Relaxed));
+            let mut peaks = [0.0; METER_CHANNELS];
+            for (p, a) in peaks.iter_mut().zip(&s.peaks) {
+                *p = f32::from_bits(a.swap(0, Relaxed));
+            }
             if cart != NO_CART {
-                f(CartKey(cart), l, r);
+                f(CartKey(cart), peaks);
             }
         }
     }
 
     pub(crate) fn clear_voice(&self, slot: usize) {
         let s = &self.voices[slot];
-        s.peak_l.store(0, Relaxed);
-        s.peak_r.store(0, Relaxed);
+        for a in &s.peaks {
+            a.store(0, Relaxed);
+        }
         s.phase.store(0, Relaxed);
         s.cart.store(NO_CART, Relaxed);
     }

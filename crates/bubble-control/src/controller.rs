@@ -170,6 +170,33 @@ pub struct Route {
     pub channels: u16,
 }
 
+/// Each channel of engine `engine`'s device: which output's limiter it belongs to
+/// (1, 2, … in route order; 0 for channels no output uses). Outputs sharing channels
+/// (several on the stand-in) share the first one's.
+fn limiter_groups(routes: &[Route], engine: usize) -> [u8; bubble_engine::LIMIT_CHANNELS] {
+    let mut groups = [0u8; bubble_engine::LIMIT_CHANNELS];
+    let mut next = 1u8;
+    for r in routes.iter().filter(|r| r.engine == engine) {
+        let span = r.offset as usize..(r.offset + r.channels) as usize;
+        let span = span.start.min(groups.len())..span.end.min(groups.len());
+        if groups[span.clone()].iter().all(|g| *g == 0) && !span.is_empty() {
+            groups[span].fill(next);
+            next = next.saturating_add(1).min(bubble_engine::LIMIT_CHANNELS as u8 - 1);
+        }
+    }
+    groups
+}
+
+impl Route {
+    /// An output with nowhere safe to play: its carts are refused rather than heard
+    /// on another output's channels.
+    pub const SILENT: Route = Route {
+        engine: usize::MAX,
+        offset: 0,
+        channels: 2,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CartRuntime {
     pub state: CartState,
@@ -259,6 +286,9 @@ pub struct Controller {
     /// The ids of engines last detached, by their status (a kept stream is attached
     /// again), and the next new id.
     detached_ids: Vec<(Arc<bubble_engine::EngineStatus>, u64)>,
+    /// Stops still waiting for room on detached engines, by engine id: sent once the
+    /// same engine is attached again (a reopen that keeps it), dropped otherwise.
+    detached_stops: Vec<(u64, EngineCommand)>,
     next_engine_id: u64,
     /// Output letter (index) → where it plays.
     routes: Vec<Route>,
@@ -387,6 +417,7 @@ impl Controller {
             engines: Vec::new(),
             engine_ids: Vec::new(),
             detached_ids: Vec::new(),
+            detached_stops: Vec::new(),
             next_engine_id: 0,
             routes: Vec::new(),
             assets: AssetCache::new(),
@@ -434,6 +465,16 @@ impl Controller {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// The session now and every state undo or redo could bring back (shared, not
+    /// copied): the files any of them uses are still in use.
+    pub fn projects_kept(&self) -> Vec<Arc<Project>> {
+        let mut v = Vec::with_capacity(1 + self.undo.len() + self.redo.len());
+        v.push(self.project.clone());
+        v.extend(self.undo.iter().cloned());
+        v.extend(self.redo.iter().cloned());
+        v
     }
 
     pub fn project_dir(&self) -> Option<PathBuf> {
@@ -654,9 +695,11 @@ impl Controller {
                 .all(|w| w[0].status().sample_rate() == w[1].status().sample_rate()),
             "all output devices must share one sample rate"
         );
-        // Stops kept for the old engines mean nothing to the new ones.
+        // Stops kept for engines that are gone mean nothing to the new ones; those for
+        // an engine kept through the reopen still have to reach it.
         self.deferred_stops.clear();
         let known = std::mem::take(&mut self.detached_ids);
+        let waiting = std::mem::take(&mut self.detached_stops);
         let before: Vec<u64> = known.iter().map(|(_, id)| *id).collect();
         self.engine_ids = engines
             .iter()
@@ -673,6 +716,15 @@ impl Controller {
             .collect();
         self.engines = engines;
         self.routes = routes;
+        self.deferred_stops = waiting
+            .into_iter()
+            .filter_map(|(id, cmd)| {
+                self.engine_ids
+                    .iter()
+                    .position(|e| *e == id)
+                    .map(|i| (i, cmd))
+            })
+            .collect();
         let gone: Vec<u64> = before
             .into_iter()
             .filter(|id| !self.engine_ids.contains(id))
@@ -715,7 +767,14 @@ impl Controller {
     /// Disconnects every engine (the caller drops the streams).
     pub fn detach_engines(&mut self) -> Vec<EngineHandle> {
         self.routes.clear();
-        self.deferred_stops.clear();
+        let ids = &self.engine_ids;
+        let waiting: Vec<(u64, EngineCommand)> = std::mem::take(&mut self.deferred_stops)
+            .into_iter()
+            .filter_map(|(e, cmd)| ids.get(e).map(|id| (*id, cmd)))
+            .collect();
+        if !waiting.is_empty() {
+            self.detached_stops = waiting;
+        }
         // Already detached (a reopen detaches first, then again before attaching):
         // the ids of the engines detached before are kept, so the plays on them can
         // still be ended in the log when the outputs come back without them.
@@ -739,6 +798,22 @@ impl Controller {
 
     pub fn engines(&self) -> &[EngineHandle] {
         &self.engines
+    }
+
+    /// Where outputs A, B, … play now.
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    /// New routes on the engines attached now (while devices are being reopened, so
+    /// a trigger never plays where its output no longer is), with each output's own
+    /// limiter.
+    pub fn set_routes(&mut self, routes: Vec<Route>) {
+        self.routes = routes;
+        for e in 0..self.engines.len() {
+            let groups = limiter_groups(&self.routes, e);
+            self.send_to(e, EngineCommand::SetLimiterGroups { groups });
+        }
     }
 
     /// Number of outputs (A, B, …) currently available.
@@ -768,6 +843,13 @@ impl Controller {
     pub fn any_voice(&self) -> bool {
         let mut any = false;
         self.for_each_voice(|_| any = true);
+        any
+    }
+
+    /// Whether a voice of this cart is sounding (or stopping) on any output.
+    fn sounding(&self, key: CartKey) -> bool {
+        let mut any = false;
+        self.for_each_voice(|v| any |= v.cart == key);
         any
     }
 
@@ -804,6 +886,11 @@ impl Controller {
         let limiter = self.machine.limiter;
         self.send(EngineCommand::SetMaster { gain });
         self.send(EngineCommand::SetLimiter { enabled: limiter });
+        // A limiter per output: each output's channels on its device are one group.
+        for e in 0..self.engines.len() {
+            let groups = limiter_groups(&self.routes, e);
+            self.send_to(e, EngineCommand::SetLimiterGroups { groups });
+        }
     }
 
     /// Sends to every engine (stops, gain, speed… reach a cart wherever it plays).
@@ -1318,10 +1405,20 @@ impl Controller {
 
     /// Mouse/touch press on a cart.
     pub fn pointer_down(&mut self, cart: Uuid, button: MouseButton) {
+        self.press(cart, button, self.machine.mouse_mode);
+    }
+
+    /// Left click or tap on a cart in Edit mode: plays and stops whatever the mouse
+    /// setting, because there the right button opens quick edit instead of stopping.
+    pub fn pointer_down_editing(&mut self, cart: Uuid) {
+        self.press(cart, MouseButton::Primary, MouseMode::Toggle);
+    }
+
+    fn press(&mut self, cart: Uuid, button: MouseButton, mode: MouseMode) {
         if button == MouseButton::Primary && self.press_starts_outro(cart) {
             return;
         }
-        match (self.machine.mouse_mode, button) {
+        match (mode, button) {
             (MouseMode::Toggle, MouseButton::Primary) => {
                 if self.resume_if_slowed(cart) {
                 } else if self.is_playing(cart).is_some() {
@@ -1445,6 +1542,15 @@ impl Controller {
             _ => audio.clone(),
         };
         let route = self.route_for(&c);
+        if route.engine >= self.engines.len() {
+            self.log_push_by(
+                Some(cart),
+                label,
+                LogKind::Rejected("output not available".into()),
+                Some(source),
+            );
+            return false;
+        }
         let mut params = self.play_params(&c, page_idx, *info, velocity);
         params.output_offset = route.offset;
         params.output_channels = route.channels;
@@ -1624,14 +1730,7 @@ impl Controller {
             (None, Some(t)) => (at(t.in_frames), Some(at(t.out_frames))),
             (None, None) => (0, None),
         };
-        // Every fade is the S-curve (raised cosine), the reference player's own shape
-        // for its "Log" fades (D-69): linear in dB dropped too soon and clipped the
-        // ends of songs. The curve stored with a fade is kept in the session but not
-        // used (owner: no choice of curve).
-        let fade = |f: FadeSpec| Fade {
-            frames: (f.ms as u64 * rate as u64 / 1000) as u32,
-            curve: FadeCurve::RaisedCosine,
-        };
+        let (fade_in, fade_out) = engine_fades(c, s.default_fade_out_ms, rate);
         let retrigger = match c.retrigger.unwrap_or(s.default_retrigger) {
             Retrigger::Restart => bubble_engine::Retrigger::Restart,
             Retrigger::Overlap => bubble_engine::Retrigger::Overlap,
@@ -1654,8 +1753,8 @@ impl Controller {
                 .min(bubble_project::validate::MAX_PLAY_DELAY_MS) as u64
                 * rate as u64
                 / 1000) as u32,
-            fade_in: c.fade_in.map(fade).unwrap_or(Fade::NONE),
-            fade_out: fade(c.fade_out.unwrap_or(FadeSpec::ms(s.default_fade_out_ms))),
+            fade_in,
+            fade_out,
             retrigger,
             group,
             page: page_idx as u32 + 1,
@@ -1680,6 +1779,32 @@ impl Controller {
         } else {
             self.send(EngineCommand::Kill { target });
         }
+    }
+
+    /// Stops at once every cart sounding on these outputs (0 = A; a letter not set up
+    /// on this machine plays on A): their settings are about to change. Returns how
+    /// many were stopped.
+    pub fn kill_outputs(&mut self, outputs: &[usize]) -> usize {
+        let mut sounding = std::collections::HashSet::new();
+        self.for_each_voice(|v| {
+            sounding.insert(v.cart);
+        });
+        let n = self.routes.len().max(1);
+        let carts: Vec<Uuid> = self
+            .project
+            .pages
+            .iter()
+            .flat_map(|p| p.cells.iter().map(|c| &c.cart))
+            .filter(|c| {
+                let out = output_index(&c.output).filter(|i| *i < n).unwrap_or(0);
+                outputs.contains(&out) && self.keys.get(&c.id).is_some_and(|k| sounding.contains(k))
+            })
+            .map(|c| c.id)
+            .collect();
+        for &c in &carts {
+            self.stop_cart(c, false);
+        }
+        carts.len()
     }
 
     pub fn stop_page(&mut self, page: usize) {
@@ -1732,18 +1857,30 @@ impl Controller {
     // ----- inputs ---------------------------------------------------------
 
     /// Output peaks per playing cart since the last call (linear, after gain/pan).
-    pub fn take_cart_peaks(&self) -> HashMap<Uuid, (f32, f32)> {
-        let mut out: HashMap<Uuid, (f32, f32)> = HashMap::new();
+    /// Per channel of the cart's output: one for mono, two for stereo, six for 5.1.
+    pub fn take_cart_peaks(&self) -> HashMap<Uuid, bubble_engine::VoicePeaks> {
+        let mut out: HashMap<Uuid, bubble_engine::VoicePeaks> = HashMap::new();
         for e in &self.engines {
-            e.status().take_voice_peaks(|k, l, r| {
+            e.status().take_voice_peaks(|k, peaks| {
                 if let Some(id) = self.by_key.get(&k.0) {
                     let p = out.entry(*id).or_default();
-                    p.0 = p.0.max(l);
-                    p.1 = p.1.max(r);
+                    for (a, b) in p.iter_mut().zip(peaks) {
+                        *a = a.max(b);
+                    }
                 }
             });
         }
         out
+    }
+
+    /// The channels of a cart's output as it would play now: 1, 2 or 6.
+    pub fn output_channels(&self, output: &str) -> u16 {
+        let n = self.routes.len().max(1);
+        output_index(output)
+            .filter(|i| *i < n)
+            .or(Some(0))
+            .and_then(|i| self.routes.get(i))
+            .map_or(2, |r| r.channels)
     }
 
     /// Moves a playing cart to `seconds` from the start of its file (kept within
@@ -1782,6 +1919,26 @@ impl Controller {
         });
     }
 
+    /// Sets a playing cart's fades now (not saved), e.g. while auditioning in Cart
+    /// Setup (`None`: no fade-in; the session's default fade-out).
+    pub fn set_live_fades(
+        &mut self,
+        id: Uuid,
+        fade_in: Option<FadeSpec>,
+        fade_out: Option<FadeSpec>,
+    ) {
+        let key = self.key(id);
+        let mut c = Cart::new();
+        (c.fade_in, c.fade_out) = (fade_in, fade_out);
+        let (fade_in, fade_out) =
+            engine_fades(&c, self.project.settings.default_fade_out_ms, self.rate());
+        self.send(EngineCommand::SetFades {
+            cart: key,
+            fade_in,
+            fade_out,
+        });
+    }
+
     /// Turns looping on or off for a playing cart now (not saved).
     pub fn set_live_loop(&mut self, cart: Uuid, looping: bool) {
         let key = self.key(cart);
@@ -1793,6 +1950,12 @@ impl Controller {
         let key = self.key(cart);
         let gain = if muted { 0.0 } else { db_to_gain(gain_db) };
         self.send(EngineCommand::SetGain { cart: key, gain });
+    }
+
+    /// Sets a playing cart's pan now (not saved), e.g. while auditioning in Cart Setup.
+    pub fn set_live_pan(&mut self, cart: Uuid, pan: f32) {
+        let key = self.key(cart);
+        self.send(EngineCommand::SetPan { cart: key, pan });
     }
 
     /// Speed bar: set a playing cart's speed now (not saved), ramping over `ramp_ms`.
@@ -2202,6 +2365,13 @@ impl Controller {
                     cart: key,
                     looping: c.looping && !c.sections.is_some_and(|s| s.on),
                 });
+                let (fade_in, fade_out) =
+                    engine_fades(&c, self.project.settings.default_fade_out_ms, self.rate());
+                self.send(EngineCommand::SetFades {
+                    cart: key,
+                    fade_in,
+                    fade_out,
+                });
             }
         }
         self.apply_master();
@@ -2367,6 +2537,21 @@ impl Controller {
                 ramp_frames: ramp,
             });
         }
+        // A playing cart takes its new fades now (quick edit, Cart Setup's OK). Only
+        // when it sounds: a paste of fades onto hundreds of carts would otherwise fill
+        // the engine's command queue and a trigger right after would be refused.
+        if (before.fade_in != after.fade_in || before.fade_out != after.fade_out)
+            && self.sounding(key)
+        {
+            let rate = self.rate();
+            let (fade_in, fade_out) =
+                engine_fades(&after, self.project.settings.default_fade_out_ms, rate);
+            self.send(EngineCommand::SetFades {
+                cart: key,
+                fade_in,
+                fade_out,
+            });
+        }
         // The cart's own Loop as a fresh start would use it: not with Sections on.
         let loops = |c: &Cart| c.looping && !c.sections.is_some_and(|s| s.on);
         if loops(&before) != loops(&after) {
@@ -2384,6 +2569,28 @@ impl Controller {
         if before != self.project.settings {
             self.mark_dirty();
             self.apply_master();
+        }
+        // Playing carts that use the default fade-out take the new one now (only those
+        // sounding: one command per cart of a big session would overflow the queue).
+        if before.default_fade_out_ms != self.project.settings.default_fade_out_ms {
+            let mut playing: HashSet<u32> = HashSet::new();
+            self.for_each_voice(|v| {
+                playing.insert(v.cart.0);
+            });
+            for k in playing {
+                let Some(c) = self.by_key.get(&k).and_then(|id| self.project.cart(*id)) else {
+                    continue;
+                };
+                if c.fade_out.is_none() {
+                    let (fade_in, fade_out) =
+                        engine_fades(c, self.project.settings.default_fade_out_ms, self.rate());
+                    self.send(EngineCommand::SetFades {
+                        cart: CartKey(k),
+                        fade_in,
+                        fade_out,
+                    });
+                }
+            }
         }
     }
 
@@ -2520,12 +2727,19 @@ impl Controller {
         }
         let cells = self.free_cells_after(page, row, col, prepared.len() - 1);
         let mut out = Vec::new();
+        let total = prepared.len();
         for (f, (p, r, c)) in prepared
             .into_iter()
             .zip(std::iter::once((page, row, col)).chain(cells))
         {
             out.push(self.assign_prepared(p, r, c, f).map_err(|e| e.to_string()));
         }
+        // Past the last page there is no room (a session has at most MAX_PAGES).
+        let full = format!(
+            "no room: a session has at most {} pages",
+            bubble_project::validate::MAX_PAGES
+        );
+        out.resize(total, Err(full));
         out
     }
 
@@ -2549,7 +2763,10 @@ impl Controller {
                     .last()
                     .map_or((4, 6), |l| (l.rows, l.cols));
                 let name = format!("Page {}", self.project.pages.len() + 1);
-                self.add_page(&name, rows, cols);
+                // No more pages can be added: the files left over are not placed.
+                if self.add_page(&name, rows, cols).is_none() {
+                    break;
+                }
             }
             let pg = &self.project.pages[p];
             let cols = pg.cols as u32;
@@ -2628,11 +2845,23 @@ impl Controller {
         self.mark_dirty();
     }
 
-    pub fn add_page(&mut self, name: &str, rows: u16, cols: u16) -> usize {
+    /// Adds a page at the end; `None` when the session has the most pages it can have
+    /// (`MAX_PAGES`). The grid is kept within `MAX_ROWS` × `MAX_COLS`.
+    pub fn add_page(&mut self, name: &str, rows: u16, cols: u16) -> Option<usize> {
+        if !self.can_add_page() {
+            return None;
+        }
         self.checkpoint("add-page");
+        let rows = rows.clamp(1, bubble_project::validate::MAX_ROWS);
+        let cols = cols.clamp(1, bubble_project::validate::MAX_COLS);
         Arc::make_mut(&mut self.project).pages.push(Page::new(name, rows, cols));
         self.mark_dirty();
-        self.project.pages.len() - 1
+        Some(self.project.pages.len() - 1)
+    }
+
+    /// Whether another page can be added (fewer than `MAX_PAGES`).
+    pub fn can_add_page(&self) -> bool {
+        self.project.pages.len() < bubble_project::validate::MAX_PAGES
     }
 
     /// Removes a page and its carts. The last page cannot be removed.
@@ -2663,7 +2892,16 @@ impl Controller {
     /// its audio references, carts and triggers come along; its exclusive groups map
     /// onto this session's by position (G1 → G1), adding groups where needed. One undo
     /// step. Returns the index of the first added page.
-    pub fn append_project(&mut self, other: Project) -> usize {
+    pub fn append_project(&mut self, other: Project) -> Result<usize, String> {
+        // All or nothing: a session has at most MAX_PAGES pages.
+        let max = bubble_project::validate::MAX_PAGES;
+        let (have, adding) = (self.project.pages.len(), other.pages.len());
+        if have + adding > max {
+            return Err(format!(
+                "Nothing was added: its {adding} page{} and this session's {have} would be more than {max} pages",
+                if adding == 1 { "" } else { "s" }
+            ));
+        }
         self.checkpoint("append");
         let first = self.project.pages.len();
         let mut group_map: HashMap<Uuid, Uuid> = HashMap::new();
@@ -2693,7 +2931,7 @@ impl Controller {
         let dir = self.project_dir();
         self.assets.sync(&self.project, dir.as_deref());
         self.mark_dirty();
-        first
+        Ok(first)
     }
 
     /// Moves carts from one output to another (`from` = `None`: from any output).
@@ -2863,15 +3101,18 @@ impl Controller {
 
     /// Resizes a page grid; refuses if carts would fall outside.
     pub fn resize_page(&mut self, page: usize, rows: u16, cols: u16) -> Result<(), ControlError> {
-        let max = bubble_project::validate::MAX_GRID;
-        if !(1..=max).contains(&rows) || !(1..=max).contains(&cols) {
-            return Err(ControlError::Invalid(format!("grid must be 1–{max}")));
-        }
         let p = self
             .project
             .pages
             .get(page)
             .ok_or_else(|| ControlError::Invalid("no such page".into()))?;
+        // Within 10 rows by 20 columns; an older page beyond that may still shrink.
+        let (max_r, max_c) = bubble_project::validate::grid_limit(p.rows, p.cols);
+        if !(1..=max_r).contains(&rows) || !(1..=max_c).contains(&cols) {
+            return Err(ControlError::Invalid(format!(
+                "a grid has at most {max_r} rows and {max_c} columns"
+            )));
+        }
         if p.cells.iter().any(|c| c.row >= rows || c.col >= cols) {
             return Err(ControlError::Invalid(
                 "carts would fall outside the new grid; move or clear them first".into(),
@@ -3348,5 +3589,62 @@ pub fn display_label(c: &Cart, p: &Project) -> String {
 fn name_after_file(project: &mut Project, path: &Path) {
     if let Some(stem) = path.file_stem() {
         project.name = stem.to_string_lossy().into_owned();
+    }
+}
+
+/// A cart's fade-in and fade-out for the engine, at `rate`. Every fade is the S-curve
+/// (raised cosine), the reference player's own shape for its "Log" fades (D-69):
+/// linear in dB dropped too soon and clipped the ends of songs. The curve stored with
+/// a fade is kept in the session but not used (owner: no choice of curve).
+fn engine_fades(c: &Cart, default_fade_out_ms: u32, rate: u32) -> (Fade, Fade) {
+    let fade = |f: FadeSpec| Fade {
+        frames: (f.ms as u64 * rate as u64 / 1000) as u32,
+        curve: FadeCurve::RaisedCosine,
+    };
+    (
+        c.fade_in.map(fade).unwrap_or(Fade::NONE),
+        fade(c.fade_out.unwrap_or(FadeSpec::ms(default_fade_out_ms))),
+    )
+}
+
+#[cfg(test)]
+mod limiter_tests {
+    use super::*;
+
+    fn route(engine: usize, offset: u16, channels: u16) -> Route {
+        Route {
+            engine,
+            offset,
+            channels,
+        }
+    }
+
+    #[test]
+    fn each_output_is_its_own_limiter_group_on_its_device() {
+        // A on Ch 1-2 and C on Ch 3-8 (5.1) of engine 0; B on engine 1.
+        let routes = [route(0, 0, 2), route(1, 0, 2), route(0, 2, 6)];
+        let g = limiter_groups(&routes, 0);
+        assert_eq!(&g[..9], &[1, 1, 2, 2, 2, 2, 2, 2, 0]);
+        let g = limiter_groups(&routes, 1);
+        assert_eq!(&g[..3], &[1, 1, 0]);
+    }
+
+    #[test]
+    fn outputs_sharing_channels_share_a_limiter_and_silent_ones_take_none() {
+        // Two missing outputs on the stand-in's Ch 1-2, a third with nowhere to play.
+        let routes = [route(0, 0, 2), route(0, 0, 2), Route::SILENT];
+        let g = limiter_groups(&routes, 0);
+        assert_eq!(&g[..3], &[1, 1, 0]);
+    }
+
+    #[test]
+    fn channels_past_the_last_limiter_are_cut_off_not_a_panic() {
+        let last = bubble_engine::LIMIT_CHANNELS as u16;
+        let g = limiter_groups(&[route(0, last - 1, 6)], 0);
+        assert_eq!(g[bubble_engine::LIMIT_CHANNELS - 1], 1);
+        // Many outputs: group numbers stop below the table's size.
+        let many: Vec<Route> = (0..last).map(|c| route(0, c, 1)).collect();
+        let g = limiter_groups(&many, 0);
+        assert!(g.iter().all(|x| (*x as usize) < bubble_engine::LIMIT_CHANNELS));
     }
 }

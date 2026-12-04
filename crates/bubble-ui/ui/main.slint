@@ -7,12 +7,12 @@ import { Theme, TextCommand, FlatButton, Panel, PopupRow, SysButton } from "them
 import { TileView, Tile, TileLive, LabelStyle, CartState } from "tile.slint";
 import { BottomBar, PageTab, StatusItem } from "bar.slint";
 import { QuickEditPanel, QuickEdit } from "quickedit.slint";
-import { CartSetupWindow, SetupInfo, WaveMark, WaveRegion } from "cartsetup.slint";
+import { CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar } from "cartsetup.slint";
 import { SettingsWindow, SessionSettingsWindow, OutputRow, PortRow, GroupRow, PageRow, StatusLine, OutputUse } from "settings.slint";
 import { SpeedBarWindow, SpeedInfo } from "speedbar.slint";
 import { PlayoutLogWindow, LogRow } from "playoutlog.slint";
 
-export { Theme, TextCommand, Tile, TileLive, LabelStyle, CartState, PageTab, StatusItem, QuickEdit, PopupRow, CartSetupWindow, SetupInfo, WaveMark, WaveRegion, SettingsWindow, SessionSettingsWindow, OutputRow, PortRow, GroupRow, PageRow, SpeedBarWindow, SpeedInfo, PlayoutLogWindow, LogRow, StatusLine, OutputUse }
+export { Theme, TextCommand, Tile, TileLive, LabelStyle, CartState, PageTab, StatusItem, QuickEdit, PopupRow, CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar, SettingsWindow, SessionSettingsWindow, OutputRow, PortRow, GroupRow, PageRow, SpeedBarWindow, SpeedInfo, PlayoutLogWindow, LogRow, StatusLine, OutputUse }
 
 // A menu entry; a separator has the separator title (see `src/menu.rs`).
 export struct MenuEntryData {
@@ -100,6 +100,8 @@ export component MainWindow inherits Window {
     in property <LabelStyle> label-style: { font: "", weight: 400, size: 1, small: 1, h-align: 1, v-align: 1 };
     in property <bool> edit-mode: true;
     in property <[PageTab]> pages;
+    // Fewer pages than the most a session can have (12): the + is shown in Edit mode.
+    in property <bool> can-add-page: true;
     in property <int> current-page;
     in property <[StatusItem]> status;
     in property <bool> status-clickable;
@@ -597,6 +599,7 @@ export component MainWindow inherits Window {
         height: root.bar-top ? root.bar-height : root.height - self.y;
         // No tabs before there is a session: they would only be the empty one's.
         pages: root.starting ? [] : root.pages;
+        can-add-page: root.can-add-page;
         current: root.current-page;
         edit-mode: root.edit-mode;
         status: root.status;
