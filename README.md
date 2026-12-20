@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><b>Download</b></a> ·
-  <a href="docs/user-guide.md">User guide</a> ·
-  <a href="docs/decisions.md">Design decisions</a>
+  <a href="https://github.com/amsound/BubbleWorks/releases/latest"><b>Download</b></a> ·
+  <a href="https://github.com/amsound/BubbleWorks/blob/HEAD/docs/user-guide.md">User guide</a> ·
+  <a href="https://github.com/amsound/BubbleWorks/blob/HEAD/docs/decisions.md">Design decisions</a>
 </p>
 
 <table>
