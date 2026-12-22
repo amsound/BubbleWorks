@@ -145,12 +145,17 @@ impl Picker {
                 Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                 _ => 0,
             };
-            std::thread::Builder::new()
+            // Kept here: if the thread can't start, the dialog counts as cancelled.
+            let failed = tx.clone();
+            let started = std::thread::Builder::new()
                 .name("bubble-colour".into())
                 .spawn(move || {
                     let _ = tx.send(choose_colour(rgb, owner));
-                })
-                .expect("spawn colour dialog thread");
+                });
+            if let Err(e) = started {
+                bubble_core::log::info(&format!("could not start the Colour dialog: {e}"));
+                let _ = failed.send(None);
+            }
         }
         #[cfg(not(windows))]
         {

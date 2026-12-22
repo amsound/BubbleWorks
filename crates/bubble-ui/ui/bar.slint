@@ -62,7 +62,7 @@ component Tab inherits Rectangle {
     // inactive tab's would, on the bar's centre line.
     property <length> inset: current ? 6px : 0px;
     property <length> r: 8px;
-    background: current ? Theme.cart-panel : Theme.tab-off;
+    background: current ? Theme.cart-panel : ta.pressed ? Theme.tab-press : ta.has-hover ? Theme.tab-hover : Theme.tab-off;
     border-width: current ? 0px : 1px;
     border-color: Theme.tab-off-border;
     border-top-left-radius: current && !at-top ? 0 : r;
@@ -343,8 +343,6 @@ export component BottomBar inherits Rectangle {
     in property <bool> status-clickable;
     // 0 small, 1 medium, 2 large (Settings ▸ General ▸ Page Bar Size).
     in property <int> size;
-    // The + button's dashed outline, as a path for a `tab-h` square (from Rust).
-    in property <string> plus-dashes;
 
     callback toggle-mode();
     callback select-page(int);
@@ -419,6 +417,21 @@ export component BottomBar inherits Rectangle {
             return -1;
         }
         return i;
+    }
+
+    // The bar button at a point in the bar: 1 Edit, 2 Page, 3 All (0: none). Quick
+    // edit's cover uses it so a press there acts at once instead of only closing it.
+    public pure function button-at(x: length, y: length) -> int {
+        if x >= edit-btn.x && x < edit-btn.x + edit-btn.width && y >= edit-btn.y && y < edit-btn.y + edit-btn.height {
+            return 1;
+        }
+        if x >= page-btn.x && x < page-btn.x + page-btn.width && y >= page-btn.y && y < page-btn.y + page-btn.height {
+            return 2;
+        }
+        if x >= stop-btn.x && x < stop-btn.x + stop-btn.width && y >= stop-btn.y && y < stop-btn.y + stop-btn.height {
+            return 3;
+        }
+        return 0;
     }
 
     // On whole device pixels at any display scale (125%, 150%…), so edges and text
@@ -519,30 +532,19 @@ export component BottomBar inherits Rectangle {
             }
         }
     }
-    // Add page (Edit mode, while there is room): a tab-high square with a dashed outline.
+    // Add page (Edit mode, while there is room): a tab-high square drawn as an inactive
+    // tab, with Fluent's + (its ink about 14 dp across in the 20 dp file).
     if show-plus: Rectangle {
         x: snap(tabs-end + gap);
         y: snap(off-y);
         width: tab-h;
         height: tab-h;
         border-radius: 8px;
-        background: plus-ta.has-hover ? Theme.tab-off : transparent;
+        border-width: 1px;
+        border-color: Theme.tab-off-border;
+        background: plus-ta.pressed ? Theme.tab-press : plus-ta.has-hover ? Theme.tab-hover : Theme.tab-off;
         accessible-role: button;
         accessible-label: "Add page";
-        Path {
-            width: parent.width;
-            height: parent.height;
-            // Drawn as given, in points: the default fit keeps the viewbox's proportions
-            // inside the box less the line width, which shifted and shrank the drawing.
-            fit: preserve;
-            viewbox-width: parent.width / 1px;
-            viewbox-height: parent.height / 1px;
-            commands: root.plus-dashes;
-            stroke: Theme.tab-off-border;
-            stroke-width: 1px;
-            fill: transparent;
-        }
-        // Fluent's + (its ink is about 14 dp across in the 20 dp file, as the drawn one).
         SvgIcon {
             files: ThemeIcons.add;
             dp: 20px;
@@ -605,7 +607,7 @@ export component BottomBar inherits Rectangle {
         // outline shows (owner, 2026-11-28).
         fill: edit-mode ? Theme.edit-on : Theme.dark ? Theme.strip : Theme.bar-button;
         hover-fill: edit-mode ? Theme.edit-on.brighter(8%) : Theme.dark ? Theme.bar-button : Theme.bar-button.brighter(8%);
-        line: Theme.bar-button-line;
+        line: edit-mode ? Theme.edit-on-line : Theme.bar-button-line;
         line-width: 1px;
         ink: edit-mode ? Theme.edit-on-text : Theme.bar-button-text;
         press-fill: Theme.edit-held;
@@ -670,7 +672,7 @@ export component BottomBar inherits Rectangle {
         pad: 0;
         icon: hand;
         fill: Theme.all-stop;
-        line: Theme.bar-button-line;
+        line: Theme.all-stop-line;
         line-width: 1px;
         ink: #ffffff;
         clicked => {

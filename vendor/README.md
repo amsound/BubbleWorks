@@ -24,6 +24,24 @@ marked `Bubble:`:
 `i-slint-backend-winit` is Slint's winit backend at 1.18.1, unchanged apart from the lines
 marked `Bubble:`:
 
+- `lib.rs` (`live`), `winitwindowadapter.rs` (`_live`), `renderer/femtovg/glcontext.rs`
+  (`_live`): counts of window adapters and OpenGL window surfaces alive, and OpenGL
+  contexts ever made,
+  for the soak's health line (B-114: windows stopped opening after 1.5 h).
+- `renderer/femtovg/glcontext.rs` (`KEPT`, `KEPT_CONFIG`, `CURRENT_SURFACE`, `Drop`),
+  `renderer/femtovg.rs` and `winitwindowadapter.rs` (`forget_kept_context`): on Windows one
+  OpenGL configuration and one context are made for the first window and every later
+  window draws with them on its own surface; the context is made current per surface, and
+  a closing window lets go of it while its surface still exists. The Intel driver on the
+  Go 3 kept 16 MB of GPU memory for every context made and deleted (200 bare contexts:
+  3.2 GB), so after about 170 tool windows no context could be made and no window opened
+  (B-114). A window rebuilt after drawing failures starts from a fresh context.
+  Test aid `BUBBLE_TEST_FAIL_GL_AFTER=n`: every window after the first n fails to be made.
+  `lib.rs` (`let_go_of_kept_graphics`): the app lets go of the kept context once its event
+  loop ends, so it goes with the last window rather than in process teardown. The kept
+  configuration assumes the first window (the main window) lives longest. On macOS one
+  context per window stays; the only change there is a context made not current before
+  it is deleted.
 - `lib.rs` (`FIRST_SHOW_HOOK`), `winitwindowadapter.rs` (`set_visibility`): the app is
   called just before each winit window is first shown (every window, also when remade), so
   Bubble can show its main window already maximised in one step (winit shows a window,

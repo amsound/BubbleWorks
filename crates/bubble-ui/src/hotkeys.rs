@@ -12,7 +12,7 @@
 
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use slint::winit_030::winit::keyboard::KeyCode;
 
@@ -163,6 +163,7 @@ mod imp {
     use std::time::{Duration, Instant};
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::mpsc::{Sender, channel};
+    use std::sync::TryLockError;
 
     use bubble_control::{Controller, InputEvent};
     use slint::winit_030::winit::keyboard::PhysicalKey;

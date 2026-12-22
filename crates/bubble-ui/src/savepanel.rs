@@ -128,9 +128,17 @@ pub fn show(req: Request, window: &slint::Window, done: Done) {
         Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
         _ => None,
     };
-    std::thread::Builder::new()
+    // Shared with the thread: if it can't start, the panel counts as cancelled.
+    let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+    let theirs = done.clone();
+    let started = std::thread::Builder::new()
         .name("bubble-save-panel".into())
         .spawn(move || {
+            let done = |c| {
+                if let Some(d) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    d(c);
+                }
+            };
             let mut d = rfd::FileDialog::new()
                 .set_title(&req.title)
                 .set_directory(&req.location)
@@ -142,8 +150,13 @@ pub fn show(req: Request, window: &slint::Window, done: Done) {
                 path,
                 convert: None,
             }));
-        })
-        .expect("spawn save panel thread");
+        });
+    if let Err(e) = started {
+        bubble_core::log::info(&format!("could not start the Save panel: {e}"));
+        if let Some(d) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            d(None);
+        }
+    }
 }
 
 /// The main window as the Save dialog's owner, from another thread (Windows).

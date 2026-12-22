@@ -642,9 +642,136 @@ pub fn on_session_end(
             unsafe { SetWindowSubclass(h.hwnd.get() as HWND, Some(proc), 1, 0) };
         }
     }
-    #[cfg(not(windows))]
+    // macOS: Quit from the Dock, a script, or logging out sends the app `terminate:`,
+    // which ended Bubble at once, show or no show. The app now answers Cancel after the
+    // same hold as on Windows (unsaved work autosaved, and the quit question shown);
+    // Bubble quits itself if the operator says so. Logging out is called off meanwhile,
+    // as macOS says, and goes ahead when tried again. (While one of Bubble's own alerts
+    // is open, such as the start-up card with no session, macOS refuses the quit itself.)
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (ui, save);
+        let _ = MAC_HOLD.set(Box::new(hold));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (ui, save, hold);
 }
+
+#[cfg(target_os = "macos")]
+static MAC_HOLD: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// macOS: teaches the app delegate (winit's) two answers it lacks, before the app has
+/// finished launching: `applicationShouldTerminate:` (see [`on_session_end`]), and
+/// `application:openURLs:`, which macOS sends for a session
+/// double-clicked in the Finder, opened with Open With, or dropped on the Dock icon, at
+/// launch or later. A file that comes while Bubble is starting opens instead of the last
+/// session; later ones go to the running copy as requests, as a second launch's do on
+/// Windows.
+#[cfg(target_os = "macos")]
+pub fn install_app_hooks() {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::sel;
+
+    /// NSTerminateCancel and NSTerminateNow.
+    const CANCEL: usize = 0;
+    const NOW: usize = 1;
+
+    unsafe extern "C-unwind" fn should_terminate(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _sender: *mut AnyObject,
+    ) -> usize {
+        match MAC_HOLD.get() {
+            Some(hold) => {
+                bubble_core::log::info(
+                    "macOS asked Bubble to quit (the Dock, a script or logging out)",
+                );
+                if hold() { CANCEL } else { NOW }
+            }
+            // Still starting: nothing to lose yet.
+            None => NOW,
+        }
+    }
+
+    unsafe extern "C-unwind" fn open_urls(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _app: *mut AnyObject,
+        urls: *mut AnyObject,
+    ) {
+        if urls.is_null() {
+            return;
+        }
+        // SAFETY: `urls` is the NSArray<NSURL *> macOS passes; count, objectAtIndex: and
+        // a file URL's path are plain NSArray/NSURL calls.
+        let n: usize = unsafe { objc2::msg_send![urls, count] };
+        for i in 0..n {
+            let url: *mut AnyObject = unsafe { objc2::msg_send![urls, objectAtIndex: i] };
+            if url.is_null() {
+                continue;
+            }
+            let path: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+                unsafe { objc2::msg_send![url, path] };
+            let Some(path) = path else { continue };
+            let path = std::path::PathBuf::from(path.to_string());
+            bubble_core::log::info(&format!("macOS asked Bubble to open {}", path.display()));
+            if !bubble_core::instance::open_at_launch(&path)
+                && !bubble_core::instance::request_open(&path)
+            {
+                bubble_core::log::info("could not pass the file on to the running copy");
+            }
+        }
+    }
+
+    let Some(class) = AnyClass::get(c"WinitApplicationDelegate") else {
+        bubble_core::log::info("no app delegate to add Quit and Open to");
+        return;
+    };
+    let add = |sel: Sel, imp: Imp, types: &std::ffi::CStr| {
+        // SAFETY: adds a method to the delegate's class (only if it has none of that
+        // name); the function's signature matches the type encoding given.
+        let added = unsafe {
+            objc2::ffi::class_addMethod(
+                class as *const AnyClass as *mut AnyClass,
+                sel,
+                imp,
+                types.as_ptr(),
+            )
+        };
+        if !added.as_bool() {
+            bubble_core::log::info(&format!("app delegate: could not add {}", sel.name().to_string_lossy()));
+        }
+    };
+    // SAFETY: the transmutes only change the function pointers' declared types to the
+    // runtime's untyped IMP; the encodings say how they are called.
+    unsafe {
+        add(
+            sel!(applicationShouldTerminate:),
+            std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+                Imp,
+            >(should_terminate),
+            c"Q@:@",
+        );
+        add(
+            sel!(application:openURLs:),
+            std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                Imp,
+            >(open_urls),
+            c"v@:@@",
+        );
+    }
+    // No window tabs: without this macOS adds Show Tab Bar and Show All Tabs to the
+    // View menu, which Bubble has no use for.
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_app_hooks() {}
 
 /// Windows: the question about unsaved work has been answered, so Bubble no longer
 /// stands in the way of a shutdown.

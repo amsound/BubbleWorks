@@ -16,7 +16,7 @@ thiserror.workspace = true
 assert_no_alloc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Threading"] }
 
 [dev-dependencies]
 hound.workspace = true

@@ -18,12 +18,13 @@ use uuid::Uuid;
 
 use crate::autosave::{autosave_path, recovery_dir};
 use crate::dialogs::{FileDialogs, Purpose};
-use crate::midi::{MidiInputs, available_ports};
+use crate::midi::MidiInputs;
 use crate::prefs::Prefs;
 use crate::writer::{WriteDone, WriteJob, Writer};
 use crate::{cloud, crash};
 
 pub mod audio_out;
+pub mod midi_link;
 pub mod cleanup;
 pub mod convert;
 pub mod session;
@@ -86,6 +87,7 @@ struct Preparing {
 /// folder that is gone): its late answer is ignored and the intents behind it go on.
 const PREPARE_GIVE_UP: Duration = Duration::from_secs(15);
 
+
 /// How long a disk check runs before the interface says it is busy with it.
 const PREPARE_SHOWN_AFTER: Duration = Duration::from_millis(300);
 
@@ -124,6 +126,7 @@ fn is_live(intent: &Intent) -> bool {
             // `Core::apply`: it records an edit.)
             | Intent::LearnDefault(..)
             | Intent::LearnOutro(..)
+            | Intent::LearnStep(..)
             | Intent::CancelLearn
             | Intent::LiveSpeed(..)
             | Intent::SpeedNormal(..)
@@ -184,6 +187,12 @@ pub enum Intent {
     AddPage,
     MovePage(usize, usize),
     ReassignOutputs(Option<String>, String, bubble_control::ReassignScope),
+    /// Every tile of one group into another (Settings > Groups > Move tiles…).
+    MoveGroup(uuid::Uuid, uuid::Uuid),
+    /// Step to next's Learn for Play or Reset (None: cancel), and clearing one.
+    LearnStep(Option<bubble_control::StepTrigger>),
+    /// Its key (true) or its MIDI note (false).
+    ClearStep(bubble_control::StepTrigger, bool),
     /// Add an imported project's pages to this session.
     Append(Project),
     CreateControl(usize, u16, u16, bubble_project::Control, Option<Uuid>),
@@ -195,6 +204,8 @@ pub enum Intent {
     ResizePage(usize, u16, u16),
     CancelLearn,
     ClearBindings(Uuid, Option<bool>),
+    /// A cart's bindings back as they were (Tile setup's Cancel, B-108).
+    RestoreBindings(Uuid, Vec<bubble_project::Binding>),
     Relink(Uuid, PathBuf),
     Refresh,
     Input(InputEvent),
@@ -244,6 +255,8 @@ pub struct Snapshot {
     pub dirty: bool,
     pub path: Option<PathBuf>,
     pub learning: Option<bubble_control::Learn>,
+    /// The tile Step to next plays next (its white border), when it is in use.
+    pub step_mark: Option<Uuid>,
     pub pending: usize,
     pub missing: Vec<Uuid>,
     pub asset_info: HashMap<Uuid, String>,
@@ -259,7 +272,7 @@ pub enum PendingAction {
     Import(PathBuf),
     /// File ▸ Close Session: an empty cart wall, as at a first launch.
     Close,
-    /// Session ▸ Restore from Backup: that version, into the session.
+    /// File ▸ Restore from Backup: that version, into the session.
     Restore(PathBuf),
     /// File ▸ Open…: the Open panel, once leaving the session open is agreed. What is
     /// chosen then opens without asking again.
@@ -524,9 +537,8 @@ pub struct Core {
     pub output_errors: Vec<String>,
     pub midi: MidiInputs,
     pub midi_ports: Vec<String>,
-    /// MIDI being listed and opened on a helper thread: Windows can take seconds to
-    /// list its MIDI devices (10 s seen on a Surface), and nothing should wait for it.
-    pub midi_opening: Option<std::sync::mpsc::Receiver<(Vec<String>, MidiInputs, Instant)>>,
+    /// MIDI being listed, opened and closed, and the device watch ([`midi_link`]).
+    pub(crate) midi_state: midi_link::MidiState,
     pub prefs: Prefs,
     pub prompts: Prompts,
     /// A cart the interface should select (`Some(None)`: clear the selection).
@@ -569,7 +581,7 @@ pub struct Core {
     pub devices: Vec<OutputDeviceInfo>,
     /// A device scan running on a helper thread (enumeration can take seconds on
     /// Windows with Bluetooth or virtual devices).
-    pub devices_scan: Option<std::sync::mpsc::Receiver<Vec<OutputDeviceInfo>>>,
+    pub devices_scan: Option<std::sync::mpsc::Receiver<Option<Vec<OutputDeviceInfo>>>>,
     /// Background copy/import in progress.
     pub job: Option<Job>,
     /// Collect outside audio into the session once nothing else is running.
@@ -599,7 +611,7 @@ impl Core {
             midi: MidiInputs::empty(),
             // Listed in `start`, after the window is up (it can take a while).
             midi_ports: Vec::new(),
-            midi_opening: None,
+            midi_state: midi_link::MidiState::new(),
             preparing: None,
             waiting: Default::default(),
             prepare_give_up: PREPARE_GIVE_UP,
@@ -692,7 +704,7 @@ impl Core {
             ));
         };
         crash::install(self.ctrl.clone(), self.session_id);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crash::install_native(self.ctrl.clone(), self.session_id);
         self.scan_devices();
         // Opened in the background; `watch_audio` takes them when ready.
@@ -700,6 +712,7 @@ impl Core {
         self.start_event_pump();
         // Listed and opened in the background; `poll_midi` takes them when ready.
         self.open_midi();
+        self.watch_midi();
         let s = Instant::now();
         self.find_recoverable();
         step("recovery files checked", s);
@@ -715,9 +728,12 @@ impl Core {
         }
         // A file given at launch (dropped on BubbleWorks.exe, Open With → BubbleWorks) opens
         // instead of the last session; the graphics audit (a test aid) names its own.
+        // On a Mac a file from the Finder comes through the app, not the arguments.
+        let handed_over = crate::instance::take_launch_file();
         self.open_at_start = std::env::var_os("BUBBLE_AUDIT_SESSION")
             .map(PathBuf::from)
-            .or_else(|| std::env::args_os().skip(1).map(PathBuf::from).find(|p| p.is_file()));
+            .or_else(|| std::env::args_os().skip(1).map(PathBuf::from).find(|p| p.is_file()))
+            .or(handed_over);
         if self.open_at_start.is_none()
             && let Some(p) = self.prefs.last_project.clone()
         {
@@ -731,7 +747,9 @@ impl Core {
         if let Some(rx) = &self.devices_scan
             && let Ok(list) = rx.try_recv()
         {
-            self.devices = list;
+            if let Some(list) = list {
+                self.devices = list;
+            }
             self.devices_scan = None;
         }
     }
@@ -743,14 +761,19 @@ impl Core {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let repaint = self.repaint.clone();
-        std::thread::Builder::new()
+        // A thread that cannot start (the system out of resources) skips this scan; it
+        // must never end Bubble, which a panic on this thread would.
+        let started = std::thread::Builder::new()
             .name("bubble-devices".into())
             .spawn(move || {
-                let _ = tx.send(list_output_devices().unwrap_or_default());
+                // A scan that fails keeps the list from before.
+                let _ = tx.send(list_output_devices().ok());
                 repaint();
-            })
-            .expect("spawn device scan");
-        self.devices_scan = Some(rx);
+            });
+        match started {
+            Ok(_) => self.devices_scan = Some(rx),
+            Err(e) => crate::log::info(&format!("device scan not started: {e}")),
+        }
     }
 
     /// Warns when the open session lives in a cloud-synced folder, and clearly when
@@ -979,7 +1002,8 @@ impl Core {
         }
     }
 
-    /// Asked when Windows wants to end the session: whether to hold it back. It always
+    /// Asked when the system wants to end Bubble (Windows ending the session; macOS
+    /// quitting it from the Dock, a script or logging out): whether to hold it back. It always
     /// does, so the interface can ask (save, or simply quit), having autosaved any
     /// unsaved work first in case the user makes Windows go on anyway. A shutdown
     /// Windows will not wait for is not held.
@@ -998,10 +1022,10 @@ impl Core {
             if dirty {
                 let saved = crash::autosave_now(&ctrl, id);
                 crate::log::info(&format!(
-                    "holding back Windows' shutdown; autosave: {saved}"
+                    "holding back the system's quit or shutdown; autosave: {saved}"
                 ));
             } else {
-                crate::log::info("holding back Windows' shutdown to ask first");
+                crate::log::info("holding back the system's quit or shutdown to ask first");
             }
             held.store(true, std::sync::atomic::Ordering::SeqCst);
             repaint();
@@ -1061,11 +1085,17 @@ impl Core {
     pub fn output_label(&self, index: usize, detail: bool) -> String {
         let outs = self.prefs.effective_outputs();
         let letter = bubble_project::output_letter(index);
-        let Some(o) = outs.get(index) else {
-            return format!("Output {letter} (not set up here)");
+        let Some(o) = outs.get(index).filter(|o| index == 0 || !o.is_not_set_up()) else {
+            return if cfg!(target_os = "macos") {
+                format!("Output {letter} (Not Set Up Here)")
+            } else {
+                format!("Output {letter} (not set up here)")
+            };
         };
         let device = if o.device.is_empty() {
-            "System default"
+            if cfg!(target_os = "macos") { "System Default" } else { "System default" }
+        } else if o.is_test_device() {
+            crate::prefs::OutputPref::test_device_name()
         } else {
             &o.device
         };
@@ -1077,54 +1107,6 @@ impl Core {
                 o.channel_text()
             ),
             (true, _) => format!("Output {letter} - {device} {}", o.channel_text()),
-        }
-    }
-
-    /// Lists the MIDI ports and opens the chosen ones on a helper thread (the current
-    /// inputs close now); `poll_midi` takes the result. The newest request wins.
-    pub fn open_midi(&mut self) {
-        self.midi = MidiInputs::empty();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (ctrl, repaint) = (self.ctrl.clone(), self.repaint.clone());
-        let (disabled, wanted) = (self.prefs.midi_disabled, self.prefs.midi_inputs.clone());
-        std::thread::Builder::new()
-            .name("bubble-midi-open".into())
-            .spawn(move || {
-                let t = Instant::now();
-                let ports = available_ports();
-                let midi = if disabled {
-                    MidiInputs::empty()
-                } else {
-                    let r = repaint.clone();
-                    MidiInputs::open(&ctrl, &wanted, move || r())
-                };
-                let _ = tx.send((ports, midi, t));
-                repaint();
-            })
-            .expect("spawn MIDI thread");
-        self.midi_opening = Some(rx);
-    }
-
-    /// Takes MIDI once the helper thread has opened it (call every refresh).
-    pub fn poll_midi(&mut self) {
-        let Some(rx) = &self.midi_opening else { return };
-        match rx.try_recv() {
-            Ok((ports, midi, t)) => {
-                crate::log::info(&format!(
-                    "MIDI ready in {:.2} s: {} port(s), {} open",
-                    t.elapsed().as_secs_f32(),
-                    ports.len(),
-                    midi.open_ports().len()
-                ));
-                for e in &midi.errors {
-                    crate::log::info(&format!("MIDI problem: {e}"));
-                }
-                self.midi_ports = ports;
-                self.midi = midi;
-                self.midi_opening = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(_) => self.midi_opening = None,
         }
     }
 
@@ -1190,6 +1172,7 @@ impl Core {
                 dirty: c.is_dirty(),
                 path: c.path().map(|p| p.to_path_buf()),
                 learning: c.learning(),
+                step_mark: c.step_mark(),
                 pending: c.assets_pending(),
                 missing: c.missing_assets(),
                 asset_info: HashMap::new(),
@@ -1208,7 +1191,7 @@ impl Core {
                     channels,
                     secs,
                     if changed {
-                        "\n⚠ file changed since it was assigned"
+                        "\nFile changed since it was assigned"
                     } else {
                         ""
                     }
@@ -1754,7 +1737,14 @@ impl Core {
                 Intent::ReassignOutputs(from, to, scope) => {
                     let n = c.reassign_outputs(from.as_deref(), &to, &scope);
                     if n == 0 {
-                        Err("No carts matched.".to_string())
+                        Err("No tiles matched.".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+                Intent::MoveGroup(from, to) => {
+                    if c.move_group(from, to) == 0 {
+                        Err("No tiles matched.".to_string())
                     } else {
                         Ok(())
                     }
@@ -1781,10 +1771,23 @@ impl Core {
                 }
                 Intent::CancelLearn => {
                     c.cancel_learn();
+                    c.learn_step(None);
+                    Ok(())
+                }
+                Intent::LearnStep(which) => {
+                    c.learn_step(which);
+                    Ok(())
+                }
+                Intent::ClearStep(which, key) => {
+                    c.clear_step_trigger(which, key);
                     Ok(())
                 }
                 Intent::ClearBindings(id, k) => {
                     c.clear_bindings(id, k, false);
+                    Ok(())
+                }
+                Intent::RestoreBindings(id, saved) => {
+                    c.restore_bindings(id, &saved);
                     Ok(())
                 }
                 Intent::Relink(..) => {
@@ -2121,7 +2124,9 @@ impl Core {
         let (tx, rx) = std::sync::mpsc::channel();
         let repaint = self.repaint.clone();
         let p = path.clone();
-        std::thread::Builder::new()
+        // Kept here: if the thread can't start, its failure goes the usual way.
+        let failed = tx.clone();
+        let started = std::thread::Builder::new()
             .name("bubble-open".into())
             .spawn(move || {
                 // Test aid: a slow disk, to see the wall while a session opens.
@@ -2136,8 +2141,11 @@ impl Core {
                 });
                 let _ = tx.send(r);
                 repaint();
-            })
-            .expect("spawn open thread");
+            });
+        if let Err(e) = started {
+            crate::log::info(&format!("could not start opening the session: {e}"));
+            let _ = failed.send(Err(format!("The session could not be opened now ({e}). Try again.")));
+        }
         self.opening = Some((path, startup, rx));
     }
 
@@ -2388,10 +2396,6 @@ impl Core {
         }
     }
 
-    pub fn reopen_midi(&mut self) {
-        self.save_prefs();
-        self.open_midi();
-    }
 }
 
 /// A session is open, or carts are on the wall (an untitled session).
@@ -2417,7 +2421,7 @@ mod tests {
     use super::*;
 
     /// A core that keeps its preferences and logs in a throwaway folder, with no audio.
-    fn core() -> (Core, tempfile::TempDir) {
+    pub(super) fn core() -> (Core, tempfile::TempDir) {
         static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let home = HOME.get_or_init(|| {
             let d = tempfile::tempdir().unwrap();
@@ -2562,6 +2566,62 @@ mod tests {
         list[0].first_channel = 2;
         let effect = core.apply_effect(&list, &[Some(0), Some(1)], core.prefs.rate(), core.prefs.buffer_frames);
         assert_eq!(effect, crate::outputs::ApplyEffect::Stops(vec![0]));
+    }
+
+    #[test]
+    fn outputs_on_the_test_device_play_where_output_a_plays() {
+        // B-085: A on a real device, B and C on the test device (no device opened for
+        // them): their tiles play on A's stream and channels, nothing is missing or on
+        // a stand-in, and only A's device is opened.
+        let (mut core, _dir) = core();
+        let device = bubble_engine::device::test_device().unwrap().0;
+        let out = |device: &str, first: u16| crate::prefs::OutputPref {
+            device: device.into(),
+            first_channel: first,
+            channels: 2,
+            alias: String::new(),
+        };
+        let test = crate::prefs::OutputPref::TEST_DEVICE;
+        core.prefs.outputs = vec![out(&device, 2), out(test, 2), out(test, 4)];
+        core.open_audio();
+        watch_until(&mut core, "the outputs never opened", |c| {
+            !c.audio_opening() && c.lock().routes().len() == 3
+        });
+        assert_eq!(core.audio_keys, vec![device.clone()], "only A's device opens");
+        let routes = core.lock().routes().to_vec();
+        assert_eq!((routes[0].engine, routes[0].offset, routes[0].channels), (0, 2, 2));
+        assert_eq!(routes[1], routes[0]);
+        assert_eq!(routes[2], routes[0]);
+        assert!(core.watch.rerouted.is_empty() && core.watch.missing.is_empty());
+        assert!(core.output_errors.is_empty(), "{:?}", core.output_errors);
+        assert_eq!(core.audio_notice(), None);
+        // Amber badges on B and C, not on A.
+        assert!(!core.is_rerouted("A") && core.is_rerouted("B") && core.is_rerouted("C"));
+        let origins = [Some(0), Some(1), Some(2)];
+        let (rate, buffer) = (core.prefs.rate(), core.prefs.buffer_frames);
+        // B on another of the test device's pairs: nothing heard changes.
+        let mut list = core.prefs.outputs.clone();
+        list[1].first_channel = 8;
+        assert_eq!(
+            core.apply_effect(&list, &origins, rate, buffer),
+            crate::outputs::ApplyEffect::StopsNothing
+        );
+        // B onto the real device: only B stops, and it keeps its letter.
+        let mut list = core.prefs.outputs.clone();
+        list[1].device = device.clone();
+        list[1].first_channel = 4;
+        assert_eq!(
+            core.apply_effect(&list, &origins, rate, buffer),
+            crate::outputs::ApplyEffect::Stops(vec![1])
+        );
+        assert!(crate::outputs::letter_changes(3, &origins).is_empty());
+        // A moving takes B and C with it.
+        let mut list = core.prefs.outputs.clone();
+        list[0].first_channel = 0;
+        assert_eq!(
+            core.apply_effect(&list, &origins, rate, buffer),
+            crate::outputs::ApplyEffect::Stops(vec![0, 1, 2])
+        );
     }
 
     #[test]

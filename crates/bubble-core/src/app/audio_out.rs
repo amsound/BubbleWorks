@@ -142,7 +142,7 @@ fn log_opened(a: &AudioOutput) {
     }
     if let Some(d) = a.device_rate.filter(|d| *d != a.sample_rate) {
         crate::log::info(&format!(
-            "audio device {} runs at {d} Hz, Bubble at {} Hz: Windows converts",
+            "audio device {} runs at {d} Hz, Bubble at {} Hz: the system converts",
             a.device_name, a.sample_rate
         ));
     }
@@ -151,6 +151,7 @@ fn log_opened(a: &AudioOutput) {
 impl Core {
     /// Opens every output afresh (settings changed, or "Reopen audio output").
     pub fn open_audio(&mut self) {
+        self.log_test_device();
         self.rebuild_audio(&[], false);
     }
 
@@ -176,7 +177,7 @@ impl Core {
     /// they play on meanwhile, and one a cart was fired on meanwhile is kept until it
     /// has finished.
     pub(crate) fn rebuild_moving(&mut self, dead: &[usize], moving: &[usize], keep: bool) {
-        let outputs = self.prefs.effective_outputs();
+        let outputs = self.prefs.playing_outputs();
         if let Some(job) = &mut self.watch.job {
             job.dead.extend_from_slice(dead);
             self.watch.again = Some(self.watch.again.unwrap_or(true) && keep);
@@ -652,7 +653,7 @@ impl Core {
             c.attach_outputs(engines, routes);
             // The outputs changed while this job ran (the job that follows opens what
             // they need): until then they play only where they safely can.
-            let now = self.prefs.effective_outputs();
+            let now = self.prefs.playing_outputs();
             if now != outputs {
                 self.watch.routed = outputs;
                 let routes = self.meanwhile_routes(c.routes(), &now, &[]);
@@ -778,9 +779,9 @@ impl Core {
         }));
     }
 
-    /// Open devices the system runs at another rate than Bubble's mixer (Windows,
-    /// where setting it failed): (device key as in the outputs, its name, its rate).
-    /// Their audio is converted twice, once by Bubble and again by Windows.
+    /// Open devices the system runs at another rate than Bubble's mixer (where setting
+    /// it failed): (device key as in the outputs, its name, its rate).
+    /// Their audio is converted twice, once by Bubble and again by the system.
     pub fn rate_mismatches(&self) -> Vec<(String, String, u32)> {
         self.audio_keys
             .iter()
@@ -847,7 +848,7 @@ impl Core {
             self.watch.lost.extend(lost);
             // Which outputs these streams carried (a stream is one device), and whether
             // carts were playing: nothing is said afterwards if nothing was cut off.
-            let outputs = self.prefs.effective_outputs();
+            let outputs = self.prefs.playing_outputs();
             let mut named = Vec::new();
             for i in &dead {
                 if let Some(key) = self.audio_keys.get(*i) {
@@ -885,9 +886,11 @@ impl Core {
         if self.watch.linger && self.watch.job.is_none() && self.lingering_idle() {
             self.rebuild_audio(&[], true);
         }
-        // Windows: streams on the system default are opened on the device that was the
-        // default then, so a new default is followed here (see `default_endpoint`).
-        let on_default = cfg!(windows) && self.audio_keys.iter().any(|k| k.is_empty());
+        // Windows and macOS: streams on the system default are opened on the device
+        // that was the default then, so a new default is followed here (see
+        // `default_endpoint`).
+        let on_default = cfg!(any(windows, target_os = "macos"))
+            && self.audio_keys.iter().any(|k| k.is_empty());
         if self.watch.missing.is_empty() && self.watch.default_retry.is_none() && !on_default {
             self.watch.pending = None;
             // Still watching while a kept stand-in waits for its carts.
@@ -921,7 +924,9 @@ impl Core {
             let list = !self.watch.missing.is_empty();
             let (tx, rx) = mpsc::channel();
             let repaint = self.repaint.clone();
-            std::thread::spawn(move || {
+            // A thread that cannot start skips this check (the next is 2 s on); a panic
+            // here would end Bubble.
+            let started = std::thread::Builder::new().name("bubble-default-check".into()).spawn(move || {
                 let names = list.then(|| {
                     list_output_devices()
                         .map(|l| l.into_iter().map(|d| d.name).collect())
@@ -930,7 +935,19 @@ impl Core {
                 let _ = tx.send((names, default_output_id()));
                 repaint();
             });
-            self.watch.pending = Some(rx);
+            // Logged once per run of failures, not every 2 s.
+            static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            match started {
+                Ok(_) => {
+                    self.watch.pending = Some(rx);
+                    FAILING.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => {
+                    if !FAILING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::log::info(&format!("could not start the default output check: {e}"));
+                    }
+                }
+            }
         }
         // Switch back as soon as nothing would be cut off (owner's option A, B-037).
         if self.watch.back && self.watch.job.is_none() && self.reconnect_cuts_nothing() {
@@ -960,7 +977,9 @@ impl Core {
             self.rebuild_audio(&[], true);
             return;
         }
-        if !cfg!(windows) {
+        // Windows and macOS: a stream stays on the device it was opened on (on a Mac,
+        // checked 2026-12-20), so a new default is followed here.
+        if !cfg!(any(windows, target_os = "macos")) {
             return;
         }
         let moved: Vec<usize> = self
@@ -1123,7 +1142,7 @@ impl Core {
     }
 
     fn reconnect_cuts_nothing(&self) -> bool {
-        if self.prefs.effective_outputs().iter().any(|o| o.device.is_empty()) {
+        if self.prefs.playing_outputs().iter().any(|o| o.device.is_empty()) {
             return true;
         }
         let Some(i) = self.audio_keys.iter().position(|k| k.is_empty()) else {
@@ -1138,15 +1157,49 @@ impl Core {
     }
 
     /// Whether carts on `output` ("A", "B", …) are playing on the fallback.
-    /// Also true for a letter not set up on this machine (it plays on Output A).
+    /// Also true for a letter not set up on this machine, and for an output on the
+    /// test device (both play on Output A).
     pub fn is_rerouted(&self, output: &str) -> bool {
-        bubble_project::output_index(output)
-            .is_some_and(|i| !self.output_set_up(i) || self.watch.rerouted.contains(&i))
+        bubble_project::output_index(output).is_some_and(|i| {
+            !self.output_set_up(i)
+                || self.watch.rerouted.contains(&i)
+                || self.on_test_device(i)
+        })
     }
 
-    /// Whether output `index` (0 = A) is set up on this machine.
+    /// Whether output `index` (0 = A) is on the test device (it plays on Output A).
+    pub fn on_test_device(&self, index: usize) -> bool {
+        index > 0
+            && self
+                .prefs
+                .effective_outputs()
+                .get(index)
+                .is_some_and(|o| o.is_test_device())
+    }
+
+    /// Says once in the log which outputs are on the test device.
+    pub(crate) fn log_test_device(&self) {
+        let on: Vec<usize> = (1..self.prefs.effective_outputs().len())
+            .filter(|i| self.on_test_device(*i))
+            .collect();
+        if !on.is_empty() {
+            crate::log::info(&format!(
+                "{} on the test device: {} tiles play on Output A",
+                outputs_text(&on),
+                if on.len() > 1 { "their" } else { "its" }
+            ));
+        }
+    }
+
+    /// Whether output `index` (0 = A) is set up on this machine: in the list, and not
+    /// a deleted output's place kept for the letters after it.
     pub fn output_set_up(&self, index: usize) -> bool {
-        index < self.prefs.outputs.len().max(1)
+        index == 0
+            || self
+                .prefs
+                .outputs
+                .get(index)
+                .is_some_and(|o| !o.is_not_set_up())
     }
 
     /// Status-bar text while a device is missing: by output letter ("Output A not
@@ -1158,7 +1211,7 @@ impl Core {
             return None;
         }
         // When a device returns, only the outputs on it are named as back.
-        let outputs = self.prefs.effective_outputs();
+        let outputs = self.prefs.playing_outputs();
         let shown: Vec<usize> = self
             .watch
             .rerouted
@@ -1178,7 +1231,7 @@ impl Core {
         };
         Some(if self.watch.back {
             format!(
-                "{outs} {} back; reconnecting when {} carts have finished",
+                "{outs} {} back; reconnecting when {} tiles have finished",
                 if shown.len() > 1 { "are" } else { "is" },
                 if shown.len() > 1 { "their" } else { "its" }
             )
@@ -1193,8 +1246,8 @@ impl Core {
             return None;
         }
         Some(match self.watch.fallback {
-            Some(_) => "Not available: its carts play on the default output until it returns.",
-            None => "Not available: its carts are silent until it returns.",
+            Some(_) => "Not available: its tiles play on the default output until it returns.",
+            None => "Not available: its tiles are silent until it returns.",
         }
         .into())
     }
@@ -1215,7 +1268,7 @@ pub fn outputs_text(outputs: &[usize]) -> String {
 
 fn shown_device(name: &str) -> &str {
     if name.is_empty() {
-        "System default"
+        if cfg!(target_os = "macos") { "System Default" } else { "System default" }
     } else {
         name
     }

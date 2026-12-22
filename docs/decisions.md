@@ -231,7 +231,7 @@ The settings grew one at a time, in menus and two windows. They are now in two p
 - **Settings (this computer, `Prefs`):** appearance, page bar size, what a click on a cart does (mouse mode), the folder for new sessions; output level, the safety limiter, the outputs, sample rate and buffer size; MIDI ports. Output level, limiter and mouse mode moved here from the session: they belong to the room's speakers and the operator's hands, not to the show. A session saved before keeps them in its file (`settings.extra`); the first one opened on a machine that has not set them yet sets them, so nothing changes for whoever was using them. A SpotOn package's gain offset is reported on import instead of set.
 - **Session Settings (`ProjectSettings`, groups, pages):** name, Audio Files, the default fade-out and On Retrigger for new carts, ending warning, the duplicate-hotkey rule and hotkey scope, tile appearance, groups, and each page's name and grid. Page Settings is gone: the tab menu and Session ▸ Grid Size set a page's grid.
 - **Cart numbers count on across pages** (page 2 of a 4 × 6 session starts at 25), always; the unused per-page/continuous setting is gone. Reassign's button range uses the same numbers.
-- **Menus hold commands, not settings.** Settings… (Bubble menu on a Mac, File elsewhere), Session Settings… (⌘, / Ctrl+,), Audio ▸ Output Level ▸ (kept for quick use in a show), Outputs… (Settings ▸ Audio). Pages are together in the Session menu (Add, Copy, Paste, Grid Size, Delete Page…, which asks).
+- **Menus hold commands, not settings.** Settings… (Bubble menu on a Mac, File elsewhere), Session Settings… (⌘, / Ctrl+,), Audio ▸ Output Level ▸ (kept for quick use in a show), Outputs… (Settings ▸ Audio). Pages are together in the Edit menu (Add, Copy, Paste, Grid Size, Delete Page…, which asks). D-74 later: no Session menu (Restore from Backup is in File); the Audio menu has the stops, Output Level and Audio Settings…; Tile starts with Move Tiles to Output… and Move Tiles to Group…; View follows Settings' order (Appearance, Page Bar Size, Page Bar Position).
 - **Applying audio waits for Apply.** Changing outputs, sample rate or buffer size restarts audio and stops what plays, so in Settings they are a draft with Apply and Revert; everything else takes effect at once. Before, a click in the Sample Rate or Buffer Size menu restarted audio straight away.
 
 ## D-43 Sections: Intro, Main and Outro — Accepted (app)
@@ -349,7 +349,7 @@ All fades (in, out on stop, out at a cart's end, Stop All, Page and Group) use t
 
 ## D-69 Every fade is the S-curve — Accepted (engine, 2026-12-02)
 
-Every fade uses a raised cosine on the level, (1 − cos(π·t)) / 2: slow to leave full level, steep in the middle, a soft tail into silence. This is the reference player's own shape for its sample-accurate "Log" fades (found by disassembly, and the curve its manual pictures). The curve linear in dB (D-68) dropped to half level in the first tenth of a fade, so fades sounded early and clipped the ends of songs. BubbleWorks applies the level to every sample (no 20 ms steps). No setting; the 2 ms safety ramp stays linear.
+Every fade uses a raised cosine on the level, (1 − cos(π·t)) / 2: slow to leave full level, steep in the middle, a soft tail into silence. This is the reference player's own shape for its sample-accurate "Log" fades (the curve its manual pictures). The curve linear in dB (D-68) dropped to half level in the first tenth of a fade, so fades sounded early and clipped the ends of songs. BubbleWorks applies the level to every sample (no 20 ms steps). No setting; the 2 ms safety ramp stays linear.
 
 
 ## D-70 Built-in typefaces only — Accepted (interface, 2026-12-02)
@@ -363,3 +363,96 @@ A line-up tone reads the same level whatever the output. A mono file on a stereo
 ## D-72 A limiter per output; Apply stops only changed outputs — Accepted (engine, 2026-12-03)
 
 The safety limiter works per BubbleWorks output, not per device: a loud 5.1 output on channels 3–8 no longer turns down the stereo output on channels 1–2 of the same device. Pressing Apply in Settings > Audio hard-stops whatever plays on an output whose device or channels change, or that is removed (owner's rule), and from then on its carts play as now set up; carts on unchanged outputs keep playing, and a note before Apply says which outputs will stop. A change of sample rate or buffer size still reopens every device and stops everything. An output keeps its letter and its carts when its device or channels change.
+
+## D-73 Tiles, not carts — Accepted (interface, 2026-12-17)
+
+Everything the user sees says "tile" where it said "cart": menus, window titles (Tile setup on Windows, Tile Setup on macOS), dialogs, notes, accessible names, the Playout Log and the user guide. Code names, the session file's keys and the preference keys keep "cart", so every session and preferences file opens unchanged.
+
+## D-74 One Settings window — Accepted (interface, 2026-12-17)
+
+Settings and Session Settings become one window, Settings, with one flat list of pages: Appearance, Playback, Audio (outputs, engine, status), Controllers (mouse buttons, MIDI devices), Pages, Groups, Session (order and sizes revised after the owner's test on the Go 3, 2026-12-17). Each value is still kept where it was (this computer's preferences, or the session), but the window does not say which. The Session Settings menu item goes. The window opens at 920 × 620 with its title bar every time, with a 160 px page list and 40 px rows; it can be resized, and its size is never kept (the design's 840 does not fit a Surface Go 3 at 150 %). It is modal: it cannot go behind the main window and the user closes it. Hot keys, MIDI notes and Step to next triggers still play while it is open, as from every window (D-56; the owner, 2026-12-18, after trying a version that blocked them). Changes to outputs and the sample rate still wait for Apply, with Revert, as D-72; everything else takes effect at once. The audio buffer size is no longer a setting: the device's own default is always used, and a size saved before is ignored.
+
+Revised 2026-12-18 from the owner's mock-ups: the Audio page lists outputs one row each (letter, label or a dim "Output B", then format and device, e.g. "Stereo (Ch 1+2) · Speakers"), and one at a time opens with its chevron to Label, Device and Output (the format: mono, then stereo, then 5.1, only what the device has; "5.1 (needs 6 channels)" greyed on a smaller one), with Test and its channels to come (D-75). A dashed bar with a + below the list adds an output and opens it; Pages and Groups add the same way, with a number before each row and 10 px below each page title. There is no Refresh: neither WASAPI nor CoreAudio tells cpal when devices change, so Settings lists the audio devices again every 3 s while it is open (on a helper thread). Controllers keeps its Refresh for MIDI, since reopening MIDI closes every port for a moment.
+
+## D-75 Output test and voice ident — Accepted (engine, 2026-12-17)
+
+Superseded in its wording by D-80.
+
+Each output has a Test button. Test hard-stops anything playing on that output and loops a test signal until Stop or until Settings closes; one output is tested at a time. Tone (the default) is a steady 1 kHz at −18 dBFS on mono, GLITS on stereo and BLITS on 5.1, generated by the engine. Ident is a recorded voice: on each channel in turn, its name then its number ("Mono, Channel 1"; "Left Channel, Right Channel, Channel 1, Channel 2"; the six 5.1 names, then "Channel 1" to "Channel 6"), each clip only on its own channel. Tone and Ident switch at once, and each channel can be muted while the loop runs; every Test starts as Tone with all channels on, and nothing is kept. The test plays through the output attenuation and limiter exactly as a tile does. It is written in the log, not in the Playout Log. A row with a change waiting for Apply cannot be tested. Built (2026-12-18): the signals' timings and levels were measured from the EBU reference files (GLITS: a 4 s cycle, left broken 3.75–4.0 s, right 0.25–0.5 and 0.75–1.0 s; BLITS: 13.4 s), and every buffer holds whole cycles so the loop never glitches. The voice clips are cut from the owner's Voice Ident recording, one gain for all so the loudest peaks at −10 dBFS. Each channel is its own looping voice on that one channel, muted by its gain (Legs), so the channels stay in step. Stop all ends a test; Stop page does not. While a test runs, a tile that would play on that output (or channels it shares) is refused, with "output being tested" in the Playout Log (the owner, 2026-12-18).
+
+## D-76 MIDI devices are switched one by one — Accepted (interface, 2026-12-17)
+
+There is no master MIDI switch: each MIDI device found has its own switch under Settings > Controllers, which says so when there are none, and a device seen for the first time is on. A computer that had MIDI switched off has each device it finds switched off; one that had chosen ports has the others switched off. A device switched on but unplugged stays listed, dimmed, as not connected. A device's note icon blinks green when a message arrives.
+
+## D-77 Step to next — Accepted (app, 2026-12-17)
+
+A session can play its tiles in order from one trigger. Settings > Playback > Step to next: Enable, Scope (Active page, or a Tile range From–To by tile number, which may cross pages), Play and Reset (a key and a MIDI note each, learned; none by default; Learn refuses one a tile uses and names the tile), and Loop. All of it is kept in the session. The tile to play next carries the playing border in white. Play plays it exactly as any play trigger would (its retrigger rule and On play apply) and moves the border to the next tile at once, by tile number, skipping empty and muted tiles, tiles whose file is missing or refused, and tiles another tile's Play next will start; control tiles play. At the end of the scope, Loop returns to the first tile; without Loop the border stays on the last tile, and Play keeps playing it. Reset moves the border to the start of the scope and stops nothing. With Active page, each page starts at its first tile and keeps its place while pages change. Outside Edit mode the arrow keys move the border (in Edit mode they move the edit cursor), only within the page, except that a range crossing pages carries on to the next page; when the next tile to play is on another page of the range, the window shows that page. Mouse and touch never move the border. A range whose From is after its To, or that holds no tile that can play, shows its numbers in red and is not used.
+
+Built (2026-12-18). The border's place is not saved: a session opens with it on the first tile. Play and Reset hold one key and one MIDI note each; learning a new one replaces the old of its kind, and Learn also refuses the other trigger's key or note. Step to next's own triggers are matched before the tiles' triggers, so they never double up. Choosing Tile range for the first time sets From–To to every tile of every page. The white border shows in Show mode only (owner, 2026-12-18); Edit mode shows its selection instead, and the two follow each other: going into Edit mode selects the marked tile, and coming back the selected tile becomes the next to play when Step to next can play it. Play and Reset are set in Settings as a tile's triggers are in Tile setup: a hotkey box and a MIDI box, each cleared with its own ✕, and Learn, which turns to Cancel while it waits. A Learn still waiting when Settings closes is cancelled, so the next key in the show plays. On Windows the keyboard hook takes Play's and Reset's keys as it takes a tile's. An arrow key that is itself a trigger plays rather than moving the border. The four arrows move the border (owner, 2026-12-19): Left and Right one tile back or on in number order, Up and Down to the tile above or below in the same column, passing cells that cannot play and, in a range crossing pages, carrying on to the next or previous page; with none that way the border stays. Play and Reset do nothing in Edit mode (owner, 2026-12-19).
+
+## D-78 Groups have their own Move tiles — Accepted (interface, 2026-12-17)
+
+Superseded in part by D-82 (a deleted output's tiles stay on its letter, not set up, and deleting an output no longer asks).
+
+Settings > Groups has a Move tiles dialog of its own that moves every tile of one group to another group; Hardware's Move tiles moves tiles between outputs. Deleting a group that has tiles asks first, and its tiles then belong to no group. Deleting an output that has tiles asks first, saying they will play on Output A.
+
+## D-79 Tile text colour by APCA contrast — Accepted (interface, 2026-12-19)
+
+A tile's label and details are black or white, whichever has the greater APCA lightness contrast (the WCAG 3 draft) with the tile's colour. Reason: the WCAG 2 ratio chose black on strong reds and mid teals and greens, which the owner found hard to read on the Go 3 (B-103); APCA gives those white and keeps black on yellow, orange and light colours. The Speed Bar follows the same rule.
+
+## D-80 The output test row is "Ident": Tone, Voice, Enable — Accepted (2026-12-19)
+
+The owner's naming: the row D-75 called Test is labelled Ident; its signals are Tone and Voice
+(was Ident); its start button reads Enable (was Test) and is drawn red, since it stops the
+output's tiles; while it runs the button reads Stop in the neutral style (the colours swapped
+from before). Behaviour is unchanged. Why: "Test" clashed with the test device of placeholder
+outputs (B-085), and the red belongs on the action that interrupts a show.
+
+## D-81 An output's Output field is Format, then Channels — Accepted (2026-12-19)
+
+The owner's design, replacing the single Output menu (and its greyed "5.1 (needs 6
+channels)" item): Format offers only what the device has channels for (mono from 1,
+stereo from 2, 5.1 from 6), Channels only that format's runs, those other outputs use
+greyed. A new output has no device until one is chosen; choosing one starts on stereo
+where it fits, else mono, on the first free channels. Ranges read "Ch 1+2", "Ch 1-6"
+(a plain hyphen). Why: width is the first thing decided, and a short second list is
+easier to read than every run of every width in one menu.
+
+## D-82 Letters not set up are rows that set them up — Accepted (2026-12-19)
+
+The owner's design for letters the session's tiles use that this computer has no output for
+(B-085). Settings > Audio shows each one, and any letter before it, as an output row reading
+"Not set up" with a warning triangle; its tiles play on Output A, as before. Opening one (or
+Add output, which takes the first) makes it a new output with no device yet, and any letter
+before it too, so there is never an A and C without a B; Apply waits for a device for each.
+The test device stays: it is how a session is built for a machine with more outputs, its
+outputs being real letters tiles can be put on here (Ident is not offered on it: it would
+play on Output A). A tile can stay on a letter not set up, but Quick Edit, Tile Setup and Move
+tiles never offer one. No "Set up all" button.
+
+Deleting an output leaves its letter not set up: the letters after it never change, and its
+tiles stay on it, playing on Output A, until moved with Move tiles (owner, 2026-12-19). This
+replaces the October behaviour, never put to the owner, where the outputs after a deleted one
+moved up a letter with their tiles. A deleted output at the end simply goes. No delete moves
+a tile. Deleting an output asks nothing: like every edit there it waits for Apply or Revert
+at the foot of the window. Move tiles never moves tiles to a letter not set up, whether in use
+or only in Settings' unapplied changes; it moves them away from one.
+
+## D-83 The Mac offers the same tile typefaces — Accepted (2026-12-20)
+
+Amends D-70 for macOS, where the tile typeface list was the fonts installed on a Mac
+(Helvetica, Avenir Next and others). On a Mac the list is now the system font (San
+Francisco, shown as "System", the default) and the faces built into BubbleWorks, the same
+as on Windows, so a session draws its tiles alike on both. A session that names another
+font keeps it and shows it in the list.
+
+## D-84 The Mac keeps the shared layouts and renderer — Accepted (2026-12-20)
+
+BubbleWorks on a Mac uses the same windows and renderer as on Windows, so the two do not
+drift apart. Tile Setup and Quick Edit keep their layout on a Mac (no Mac-only Pan or Speed
+sheets or Mac-style pop-ups there). The Mac differences stay small and in place: Title Case
+text, the window frame and menu bar, Settings drawn as Mac settings with its controls at
+the right of each row, and native alerts. The renderer stays femtovg on OpenGL on both
+(D-48): on a MacBook Air (Apple silicon) femtovg on OpenGL, femtovg on Metal and Skia all
+drew a full page of playing tiles in 7–8 ms, well within a frame (measured 2026-12-20). If
+macOS drops OpenGL, femtovg on Metal is the fallback.

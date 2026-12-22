@@ -46,8 +46,18 @@ enum Step {
     /// Edit mode on or off (not toggled).
     EditMode(bool),
     OpenSettings,
-    /// Settings opened at a section (0 General, 1 Audio, 2 MIDI).
+    /// Settings opened at a page (0 Appearance, 1 Playback, 2 Audio, 3 Controllers, …).
     OpenSettingsAt(i32),
+    /// Settings: open the output at this row (-1: none).
+    OpenOutput(i32),
+    /// Step to next on, in a tile range From–To (0: Active page), moved on `n` tiles.
+    Advance(u32, u32, i32),
+    /// Edit mode on or off as the menu does it (Step to next's mark and the selection
+    /// follow each other).
+    EditByMenu,
+    /// Settings: press a button of this computer's part (`action`) or the session's
+    /// (`s-action`, when true).
+    SettingsAction(&'static str, bool),
     CloseSettings,
     OpenSession,
     CloseSession,
@@ -111,24 +121,94 @@ fn script() -> Vec<Step> {
             Wait(300),
         ];
     }
-    // BUBBLE_AUDIT_SCRIPT=settings: Settings on Audio, dark then light, then MIDI:
-    // settings-audio-dark.png, settings-audio-light.png, settings-midi-light.png.
+    // BUBBLE_AUDIT_SCRIPT=settings: every Settings page dark (settings-<n>-<page>-dark.png),
+    // then Audio and Controllers light, against the design pack.
     if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("settings") {
-        return vec![
-            Wait(2500),
-            Appearance(2),
-            OpenSettingsAt(1),
-            Wait(1200),
-            Shot("settings-audio-dark"),
-            Appearance(1),
+        const PAGES: [&str; 7] =
+            ["appearance", "playback", "audio", "controllers", "pages", "groups", "session"];
+        let mut steps = vec![Wait(2500), Appearance(2)];
+        for (i, page) in PAGES.iter().enumerate() {
+            steps.extend([OpenSettingsAt(i as i32), Wait(1000)]);
+            steps.push(Shot(Box::leak(format!("settings-{i}-{page}-dark").into_boxed_str())));
+        }
+        steps.extend([OpenSettingsAt(2), OpenOutput(0), Wait(600), Shot("settings-2b-audio-open-dark")]);
+        steps.extend([
+            SettingsAction("test-start", false),
             Wait(600),
-            Shot("settings-audio-light"),
-            OpenSettingsAt(2),
-            Wait(600),
-            Shot("settings-midi-light"),
-            CloseSettings,
+            Shot("settings-2d-audio-testing-dark"),
+            SettingsAction("test-mute", false),
             Wait(300),
-        ];
+            Shot("settings-2e-audio-muted-dark"),
+            SettingsAction("test-stop", false),
+        ]);
+        // C is used by a tile, so B and C show as not set up; Add output sets up B.
+        steps.extend([OpenSettingsAt(2), Wait(600), Shot("settings-2f-audio-not-set-up-dark")]);
+        steps.extend([
+            SettingsAction("add-output", false),
+            OpenOutput(1),
+            Wait(600),
+            Shot("settings-2c-audio-added-dark"),
+            SettingsAction("revert", false),
+            OpenOutput(-1),
+        ]);
+        steps.extend([
+            OpenSettingsAt(5),
+            SettingsAction("add-group", true),
+            SettingsAction("add-group", true),
+            Wait(600),
+            Shot("settings-5b-groups-two-dark"),
+            SettingsAction("gmove-open", true),
+            Wait(600),
+            Shot("settings-5c-group-move-dark"),
+            SettingsAction("gmove-cancel", true),
+        ]);
+        steps.extend([
+            Advance(3, 30, 2),
+            OpenSettingsAt(1),
+            Wait(800),
+            Shot("settings-1b-playback-step-dark"),
+            CloseSettings,
+            Wait(800),
+            Shot("main-step-dark"),
+            EditByMenu,
+            Wait(600),
+            Shot("main-step-edit-dark"),
+            EditByMenu,
+            Wait(600),
+            Shot("main-step-back-dark"),
+        ]);
+        steps.extend([Appearance(1), OpenSettingsAt(2), Wait(800), Shot("settings-2-audio-light")]);
+        steps.extend([OpenSettingsAt(3), Wait(600), Shot("settings-3-controllers-light")]);
+        steps.extend([CloseSettings, Wait(300)]);
+        return steps;
+    }
+    // BUBBLE_AUDIT_SCRIPT=windows: one kind of window opened and closed again and again
+    // (B-114: on the Go 3 no window could be made after about 1.5 h of the soak), to
+    // count how many opens it takes. BUBBLE_AUDIT_WINDOW = setup (default), settings,
+    // log or speed; BUBBLE_AUDIT_ROUNDS (default 150); BUBBLE_AUDIT_OPEN_MS, how long
+    // each stays open (default 1500; longer lets a window's watchdog act, e.g. with
+    // BUBBLE_TEST_FAIL_GL_AFTER).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("windows") {
+        let rounds: usize = std::env::var("BUBBLE_AUDIT_ROUNDS")
+            .ok()
+            .and_then(|r| r.parse().ok())
+            .unwrap_or(150);
+        let (open, close) = match std::env::var("BUBBLE_AUDIT_WINDOW").as_deref() {
+            Ok("settings") => (OpenSettings, CloseSettings),
+            Ok("log") => (OpenLog, CloseLog),
+            Ok("speed") => (OpenSpeedBar, CloseSpeedBar),
+            _ => (OpenSetup, CloseSetup),
+        };
+        let open_ms: u64 = std::env::var("BUBBLE_AUDIT_OPEN_MS")
+            .ok()
+            .and_then(|r| r.parse().ok())
+            .unwrap_or(1500);
+        let mut steps = vec![Wait(3000)];
+        for _ in 0..rounds {
+            steps.extend([open.clone(), Wait(open_ms), close.clone(), Wait(500)]);
+        }
+        steps.push(Wait(2000));
+        return steps;
     }
     // BUBBLE_AUDIT_SCRIPT=setupmem: Cart Setup opened and closed five times, with time
     // between, so a memory sampler outside can see whether each open gives back what it
@@ -594,6 +674,9 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
             a.audit_action("page");
             i.push(Intent::SetPage(p));
         }),
+        Step::EditByMenu => act(&app, |a, _| {
+            a.command(Cmd::ToggleEditMode, &mut Vec::new());
+        }),
         Step::EditMode(on) => act(&app, move |a, _| {
             a.audit_action("edit");
             a.edit_mode = on;
@@ -682,17 +765,41 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
         Step::CloseSetup => act(&app, |a, i| a.close_setup(false, i)),
         Step::OpenSettings => act(&app, |a, _| a.open_settings(None)),
         Step::OpenSettingsAt(i) => act(&app, move |a, _| a.open_settings(Some(i))),
-        Step::CloseSettings => act(&app, |a, _| {
-            if let Some(s) = a.settings.take() {
-                let _ = s.win.hide();
+        Step::Advance(from, to, moves) => act(&app, move |a, _| {
+            let mut c = a.lock();
+            c.edit_settings(|s| {
+                let st = &mut s.step_to_next;
+                st.enabled = true;
+                if from > 0 {
+                    st.scope = bubble_project::StepScope::Range;
+                    st.from = from;
+                    st.to = to;
+                }
+            });
+            c.step_move(moves);
+        }),
+        Step::OpenOutput(i) => act(&app, move |a, _| {
+            if let Some(s) = &a.settings {
+                s.win.set_open_output(i);
             }
         }),
-        Step::OpenSession => act(&app, |a, _| a.open_session_settings(None)),
-        Step::CloseSession => act(&app, |a, _| {
-            if let Some(s) = a.session_settings.take() {
-                let _ = s.win.hide();
+        Step::SettingsAction(what, session) => act(&app, move |a, _| {
+            if let Some(s) = &a.settings {
+                let w = s.win.clone_strong();
+                if session {
+                    w.invoke_s_action(what.into(), 0);
+                } else {
+                    w.invoke_action(what.into(), 0);
+                }
             }
         }),
+        Step::CloseSettings | Step::CloseSession => act(&app, |a, _| {
+            if let Some(s) = &a.settings {
+                let _ = s.win.hide();
+            }
+            a.close_tool(false);
+        }),
+        Step::OpenSession => act(&app, |a, _| a.open_settings(Some(1))),
         Step::OpenLog => act(&app, |a, _| a.open_playout_log()),
         Step::CloseLog => act(&app, |a, _| {
             if let Some(l) = a.playout_log.take() {
@@ -769,7 +876,7 @@ fn shot(app: &Rc<RefCell<App>>, name: &'static str) {
         n if n.starts_with("cart-setup-r5-") => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
         "cart-setup" | "cart-setup-trim" | "cart-setup-sections" | "cart-setup-playing" | "cart-setup-zoom2"
         | "cart-setup-zoom5" | "cart-setup-meter" => a.setup.as_ref().is_some_and(|s| save(s.win.window())),
-        "settings" | "settings-audio-dark" | "settings-audio-light" | "settings-midi-light" => {
+        n if n == "settings" || n.starts_with("settings-") => {
             a.settings.as_ref().is_some_and(|s| save(s.win.window()))
         }
         "session-settings" => a.session_settings.as_ref().is_some_and(|s| save(s.win.window())),

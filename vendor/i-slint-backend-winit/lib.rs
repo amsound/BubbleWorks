@@ -56,6 +56,50 @@ pub static DRAW_HOOK: std::sync::OnceLock<fn(&i_slint_core::api::Window, std::ti
 /// Windows build has no console); the app points it at its log.
 pub static LOG_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
+/// Bubble: how many window adapters and OpenGL contexts are alive now, for the app's
+/// health lines: a closed window whose graphics are not given back shows as a count that
+/// keeps climbing.
+pub mod live {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static ADAPTERS: AtomicUsize = AtomicUsize::new(0);
+    pub static GL_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
+    pub static GL_CONTEXTS_MADE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts itself in while it exists.
+    pub(crate) struct Counted(&'static AtomicUsize);
+
+    impl Counted {
+        pub(crate) fn new(n: &'static AtomicUsize) -> Self {
+            n.fetch_add(1, Ordering::Relaxed);
+            Counted(n)
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// (window adapters alive, OpenGL contexts alive, OpenGL contexts ever made).
+    pub fn counts() -> (usize, usize, usize) {
+        (
+            ADAPTERS.load(Ordering::Relaxed),
+            GL_CONTEXTS.load(Ordering::Relaxed),
+            GL_CONTEXTS_MADE.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Bubble: lets go of the OpenGL context and configuration kept for every window (B-114),
+/// once the event loop has ended: they then go with the last window, as before, and not in
+/// Windows' process teardown (thread-local destructors under the loader lock).
+pub fn let_go_of_kept_graphics() {
+    #[cfg(all(enable_femtovg_renderer, supports_opengl, target_os = "windows"))]
+    renderer::femtovg::forget_kept_context();
+}
+
 /// Bubble: the femtovg renderer's `BUBBLE_DRAW_PROFILE` output (`draw_profile::LOG_HOOK` is
 /// where the app sets its log function; measurement only).
 #[cfg(enable_femtovg_renderer)]

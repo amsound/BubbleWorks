@@ -128,7 +128,9 @@ fn trigger_name(src: TriggerSource) -> &'static str {
         TriggerSource::Key => "Hotkey",
         TriggerSource::Midi => "MIDI",
         TriggerSource::PlayNext => "Play Next",
-        TriggerSource::Ui => "Menu or Cart Setup",
+        TriggerSource::Ui => {
+            if cfg!(target_os = "macos") { "Menu or Tile Setup" } else { "Menu or Tile setup" }
+        }
     }
 }
 
@@ -226,7 +228,7 @@ fn cart_info(id: Uuid, snap: &Snapshot) -> CartInfo {
 /// The rows as CSV: every column the window shows, in its order (the cart as its
 /// number and label).
 fn csv_of(lines: &[[String; 7]]) -> String {
-    let mut out = String::from("Cart,Label,Started,Duration,Source,Result,Filename\n");
+    let mut out = String::from("Tile,Label,Started,Duration,Source,Result,Filename\n");
     for l in lines {
         out += &l.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(",");
         out.push('\n');
@@ -596,7 +598,7 @@ mod tests {
         .map(String::from);
         assert_eq!(
             csv_of(&[line]),
-            "Cart,Label,Started,Duration,Source,Result,Filename\n\
+            "Tile,Label,Started,Duration,Source,Result,Filename\n\
              6,Interview Bed,08:22:57,00:00,Click or touch,Refused: file missing,\
              \"interview_bed, v3.wav\"\n"
         );

@@ -147,7 +147,7 @@ impl SpeedBar {
             Some(_) => 1,
         };
         let (state_text, caption) = match state {
-            0 => ("Stopped", "Cart preset".to_string()),
+            0 => ("Stopped", "Tile preset".to_string()),
             2 => ("Slowing", "Slowing to 0".to_string()),
             3 => ("Halted", "Halted".to_string()),
             4 => ("Returning", "Returning to 100%".to_string()),

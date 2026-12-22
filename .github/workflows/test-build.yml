@@ -1,6 +1,6 @@
 # Test builds: every push to main, every pull request to main (or "Run workflow" on any
-# branch) builds BubbleWorks for Windows (x64), runs the tests on Windows, and, for pushes
-# to main, puts the zip on one pre-release called "Test build", replaced each time (pull
+# branch) builds BubbleWorks for Windows (x64) and macOS (universal), runs the tests on both, and, for pushes
+# to main, puts the zips on one pre-release called "Test build", replaced each time (pull
 # requests only build and test). Released versions (v0.1.0 and later) are left alone and
 # stay marked Latest.
 #
@@ -78,9 +78,41 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      # BubbleWorks.app (Apple silicon and Intel), signed ad hoc: no Apple Developer ID.
+      - name: Build and bundle
+        run: scripts/macos-bundle.sh universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.zip
+          retention-days: 14
+
+  macos-tests:
+    name: Tests on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-tests
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   publish:
     name: Publish "Test build"
-    needs: [windows, windows-tests]
+    needs: [windows, windows-tests, macos, macos-tests]
     # Only main's builds replace the shared pre-release; other branches keep theirs on
     # the run page (Artifacts).
     if: github.ref == 'refs/heads/main'
@@ -108,4 +140,6 @@ jobs:
             --title "Test build ($short)" \
             --notes "Built automatically from main at $short ($(date -u '+%Y-%m-%d %H:%M UTC')). For testing only: unsigned, and replaced by the next build.
 
-          Windows: unzip, then run BubbleWorks.exe. SmartScreen asks first: More info, then Run anyway."
+          Windows: unzip, then run BubbleWorks.exe. SmartScreen asks first: More info, then Run anyway.
+
+          macOS: unzip, then open BubbleWorks.app. It is not notarised, so macOS refuses it the first time: open System Settings > Privacy & Security and choose Open Anyway, then open it again."

@@ -57,6 +57,10 @@ export global Theme {
     // Dark: no fill, the bar shows through the outline.
     out property <color> tab-off: dark ? transparent : #cdd4de;
     out property <color> tab-off-border: dark ? #626a79 : #5f6b80;
+    // An inactive tab, or the + beside them, under the pointer: a faint lift.
+    out property <color> tab-hover: dark ? #ffffff14 : #c1c9d5;
+    // Held down (as the bar's buttons show a press): a stronger step.
+    out property <color> tab-press: dark ? #ffffff2b : #aab4c3;
     out property <color> tab-off-text: dark ? #c3c9d4 : #141a24;
     // Something plays on another page (board "Page bar final", 2026-11-27): green,
     // 8.6:1 or better on dark, 3.6:1 or better on light.
@@ -72,7 +76,11 @@ export global Theme {
     out property <color> edit-on: #f0a030;
     out property <color> edit-held: #d9820f;
     out property <color> edit-on-text: #1a1200;
+    // Edit (on) and All's outlines: a deeper shade of their own fill, not the tabs' grey,
+    // which clashed with the amber and the red (owner, 2026-12-19).
+    out property <color> edit-on-line: #b86a06;
     out property <color> all-stop: #b3202a;
+    out property <color> all-stop-line: #7a131b;
     out property <color> bar-divider: dark ? #3a3f48 : #8c97aa;
     out property <color> empty-tile: dark ? #363a40 : #d5dae0;
     out property <color> empty-mark: dark ? #6a7078 : #8a929c;

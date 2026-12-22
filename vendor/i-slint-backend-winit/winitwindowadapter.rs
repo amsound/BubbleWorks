@@ -377,6 +377,8 @@ pub(crate) enum WindowVisibility {
 /// GraphicsWindow is an implementation of the [WindowAdapter][`crate::eventloop::WindowAdapter`] trait. This is
 /// typically instantiated by entry factory functions of the different graphics back ends.
 pub struct WinitWindowAdapter {
+    // Bubble: counted while alive (`crate::live`).
+    _live: crate::live::Counted,
     pub shared_backend_data: Rc<SharedBackendData>,
     window: corelib::api::Window,
     pub(crate) self_weak: Weak<Self>,
@@ -479,6 +481,7 @@ impl WinitWindowAdapter {
         #[cfg(all(muda, target_os = "macos"))] muda_enable_default_menu_bar: bool,
     ) -> Rc<Self> {
         let self_rc = Rc::new_cyclic(|self_weak| Self {
+            _live: crate::live::Counted::new(&crate::live::ADAPTERS),
             shared_backend_data: shared_backend_data.clone(),
             window: corelib::api::Window::new(self_weak.clone() as _),
             self_weak: self_weak.clone(),
@@ -977,6 +980,11 @@ impl WinitWindowAdapter {
             self.schedule_after_failure(std::time::Duration::from_secs(2));
             return;
         }
+        // Bubble: the rebuilt window starts from a fresh OpenGL context, not the one kept
+        // for every window (B-114), in case that context is the trouble. Only once its
+        // graphics were let go: a failed attempt, retried, forgets nothing.
+        #[cfg(all(enable_femtovg_renderer, supports_opengl, target_os = "windows"))]
+        crate::renderer::femtovg::forget_kept_context();
         self.pending_redraw.set(false);
         self.winit_window_or_none.borrow().set_visible(true);
         if let WinitWindowOrNone::None(attrs) = &*self.winit_window_or_none.borrow() {

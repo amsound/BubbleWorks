@@ -78,6 +78,39 @@ pub fn release() {
     }
 }
 
+/// A file macOS handed over while Bubble was still starting (before it chose what to
+/// open), and whether that choice has been made.
+static AT_LAUNCH: Mutex<(bool, Option<PathBuf>)> = Mutex::new((false, None));
+
+/// macOS: a file double-clicked in the Finder starts Bubble with no file in its
+/// arguments and hands the file over a moment later. While start-up has not yet chosen
+/// what to open, the file is kept for it (opened instead of the last session, as a file
+/// given at launch is on Windows); returns false once it has, and the caller sends the
+/// file as a request instead.
+pub fn open_at_launch(file: &Path) -> bool {
+    let mut a = AT_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    if a.0 {
+        return false;
+    }
+    a.1 = Some(file.to_path_buf());
+    true
+}
+
+/// Start-up's choice: takes the file handed over so far (if any); later ones are
+/// requests.
+pub fn take_launch_file() -> Option<PathBuf> {
+    let mut a = AT_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    a.0 = true;
+    a.1.take()
+}
+
+/// Asks this copy itself to open `file`, as a later launch would (macOS hands a file
+/// double-clicked in the Finder or dropped on the Dock icon to the running app, not to a
+/// new process). Returns whether the request was left.
+pub fn request_open(file: &Path) -> bool {
+    send_request(Some(file))
+}
+
 fn send_request(file: Option<&Path>) -> bool {
     let Some(dir) = requests_dir() else {
         return false;

@@ -78,6 +78,7 @@ fn main() {
     }
 
     no_power_throttling();
+    above_normal_priority();
     let ui_font = fonts::prepare();
     let renderer = renderer();
     // wgpu on Windows: Direct3D 12, not Vulkan, which it would otherwise prefer (Intel's
@@ -165,8 +166,62 @@ fn no_power_throttling() {
     });
 }
 
-#[cfg(not(windows))]
+/// macOS: App Nap slows the timers and threads of an app it thinks nobody is watching
+/// (hidden, or behind other windows) when it is not playing, which is just when the next
+/// trigger must not wait. Bubble tells the system its work is user-initiated and
+/// latency-critical for as long as it runs, and so is never napped. Idle sleep of the
+/// whole system is still allowed, as on Windows.
+#[cfg(target_os = "macos")]
+fn no_power_throttling() {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    // NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical.
+    const OPTIONS: u64 = (0x00FF_FFFF & !(1 << 20)) | 0xFF_0000_0000;
+    let Some(class) = AnyClass::get(c"NSProcessInfo") else {
+        return log::info("could not opt out of App Nap (no NSProcessInfo)");
+    };
+    let reason = NSString::from_str("BubbleWorks plays live audio on cue");
+    // SAFETY: documented NSProcessInfo calls with their declared argument types; the
+    // activity token is kept (leaked) so the activity lasts as long as the process.
+    let token: Option<Retained<AnyObject>> = unsafe {
+        let info: *mut AnyObject = objc2::msg_send![class, processInfo];
+        objc2::msg_send![info, beginActivityWithOptions: OPTIONS, reason: &*reason]
+    };
+    match token {
+        Some(t) => {
+            std::mem::forget(t);
+            log::info("App Nap off for Bubble");
+        }
+        None => log::info("could not opt out of App Nap"),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn no_power_throttling() {}
+
+/// Windows: the process runs above normal priority, so a busy browser, a virus scan or an
+/// update on the same PC waits for Bubble's interface and disk reader rather than the
+/// other way round. Not High: that would let Bubble's drawing hold up the rest of the
+/// system. The audio itself already runs in real time (MMCSS) whatever the class.
+#[cfg(windows)]
+fn above_normal_priority() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: the current process's pseudo-handle.
+    let ok = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+    log::info(if ok != 0 {
+        "process priority above normal"
+    } else {
+        "could not set the process priority above normal"
+    });
+}
+
+/// macOS gives the app in front a higher priority itself; the threads that matter raise
+/// their own (the audio callbacks, the disk reader).
+#[cfg(not(windows))]
+fn above_normal_priority() {}
 
 /// femtovg (OpenGL) unless `BUBBLE_RENDERER=software`. On a Windows Surface femtovg
 /// performed best; the software renderer needs no GPU at all.

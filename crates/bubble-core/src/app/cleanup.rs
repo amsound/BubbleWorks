@@ -344,12 +344,12 @@ fn recycle_checked(input: &Input, asked: &[PathBuf], owner: isize) -> Result<Str
     let moved = files.len() - left;
     if left > 0 {
         return Err(format!(
-            "{moved} of {} unused audio files were moved to the Recycle Bin; {left} could \
+            "{moved} of {} unused audio files were moved to the {BIN}; {left} could \
              not be moved and were left where they are.",
             files.len()
         ));
     }
-    Ok(format!("unused audio files: moved {moved} to the Recycle Bin from {}", audio.display()))
+    Ok(format!("unused audio files: moved {moved} to the {BIN} from {}", audio.display()))
 }
 
 /// Moves files to the Recycle Bin, never deleting them outright. Only on a fixed
@@ -431,7 +431,38 @@ fn recycle(folder: &Path, files: &[PathBuf], owner: isize) -> Result<(), String>
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// What the place deleted files go is called (the owner's choice on a Mac: Bin, as
+/// macOS names it in British English).
+const BIN: &str = if cfg!(target_os = "macos") { "Bin" } else { "Recycle Bin" };
+
+/// Moves files to the Bin (the system's Trash), never deleting them outright, as the
+/// Finder does: each can be put back from there. A volume with no Bin (some network
+/// shares) refuses, and the file stays where it is (the caller reports what is left).
+#[cfg(target_os = "macos")]
+fn recycle(folder: &Path, files: &[PathBuf], _owner: isize) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let fm = NSFileManager::defaultManager();
+    let mut first_error = None;
+    for f in files {
+        let Some(path) = std::path::absolute(f).ok().and_then(|a| a.to_str().map(String::from))
+        else {
+            continue;
+        };
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
+        if let Err(e) = fm.trashItemAtURL_resultingItemURL_error(&url, None) {
+            first_error.get_or_insert_with(|| e.localizedDescription().to_string());
+        }
+    }
+    if let Some(e) = first_error {
+        log_info(&format!(
+            "unused audio files: the Bin refused some in {}: {e}",
+            folder.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn recycle(_folder: &Path, _files: &[PathBuf], _owner: isize) -> Result<(), String> {
     Err("Moving files to the Bin is not available on this computer yet.".into())
 }
@@ -550,7 +581,7 @@ mod tests {
         assert!(audio.join("Back.wav").exists());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn unused_files_go_to_the_recycle_bin_and_used_ones_stay() {
         let dir = tempfile::tempdir().unwrap();

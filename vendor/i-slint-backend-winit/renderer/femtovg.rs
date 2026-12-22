@@ -24,6 +24,12 @@ mod glcontext;
 #[cfg(all(supports_opengl, target_os = "windows"))]
 mod glprobe;
 
+/// Bubble: the next window makes a fresh OpenGL context instead of the kept one (B-114).
+#[cfg(all(supports_opengl, target_os = "windows"))]
+pub(crate) fn forget_kept_context() {
+    glcontext::forget_kept_context();
+}
+
 #[cfg(supports_opengl)]
 pub struct GlutinFemtoVGRenderer {
     renderer: FemtoVGRenderer<opengl::OpenGLBackend>,

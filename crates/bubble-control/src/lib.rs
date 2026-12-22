@@ -11,7 +11,8 @@ pub use assets::{AssetCache, AssetState};
 pub use bubble_engine::VoiceSection;
 pub use controller::{
     AttrSet, CartClip, CartRuntime, CartState, ControlError, Controller, Conversion, LOG_CAPACITY,
-    Learn, LogEntry, LogKind, Machine, MouseButton, PageClip, PreparedFile, PreparedMoves,
-    PreparedRelink, ReassignScope, Route, SaveAsDone, SaveAsPlan, asset_files_of, display_label,
+    Learn, LogEntry, LogKind, Machine, MouseButton, OutputTest, PageClip, PreparedFile, PreparedMoves,
+    PreparedRelink, ReassignScope, Route, SaveAsDone, SaveAsPlan, StepTrigger, asset_files_of,
+    display_label,
 };
 pub use input::{InputEvent, MidiEvent, TriggerSource, describe};

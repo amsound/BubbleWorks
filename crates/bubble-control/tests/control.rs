@@ -7,28 +7,19 @@ use bubble_control::*;
 use bubble_engine::{EndReason, Engine, EngineConfig, Mixer};
 use bubble_project::{
     Action, BindingSource, MidiChannel, MidiMessage, OutroStart, Retrigger, Section, Sections,
-    StopScope, Trim,
+    StepScope, StopScope, Trim,
 };
 use uuid::Uuid;
 
+// One generator for the engine's and these tests (a test file, not a fixture).
+#[path = "../../bubble-engine/tests/common/signals.rs"]
+mod signals;
+
 const SR: u32 = 48_000;
 
-/// Whether `TestFiles/` (reference test signals, not distributed with the source) is
-/// absent; tests that need it skip.
-fn missing_test_files() -> bool {
-    let missing = !PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../TestFiles")
-        .is_dir();
-    if missing {
-        eprintln!("skipped: TestFiles/ not present");
-    }
-    missing
-}
-
+/// A generated test signal (B-109): see `signals.rs` for the names.
 fn test_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../TestFiles")
-        .join(name)
+    signals::signal(name)
 }
 
 fn setup() -> (Controller, Mixer) {
@@ -81,9 +72,6 @@ fn note_on(n: u8) -> InputEvent {
 
 #[test]
 fn assign_play_and_stop_by_mouse() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -118,10 +106,265 @@ fn assign_play_and_stop_by_mouse() {
 }
 
 #[test]
+fn an_output_test_that_cannot_start_leaves_playing_tiles_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    tone_wav(&wav, 1.0);
+    let (mut c, mut m) = setup();
+    let cart = c.assign_file(0, 0, 0, &wav).unwrap();
+    wait_ready(&mut c);
+    c.trigger(cart, TriggerSource::Ui, None);
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, cart), CartState::Playing);
+    // Buffers that no longer fit the output (its channels changed since they were made).
+    assert!(!c.start_output_test_with(0, bubble_engine::TestSignal::Tone, vec![vec![0.0; 480]]));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, cart), CartState::Playing, "a test that never started cut the tile");
+    assert!(c.output_test().is_none());
+}
+
+#[test]
+fn an_output_test_plays_at_line_up_and_locks_out_tiles_until_it_stops() {
+    // Its own file, made here, so it runs wherever the tests do.
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    tone_wav(&wav, 1.0);
+    let (mut c, mut m) = setup();
+    let cart = c.assign_file(0, 0, 0, &wav).unwrap();
+    wait_ready(&mut c);
+    assert!(c.start_output_test(0, bubble_engine::TestSignal::Tone));
+    run(&mut c, &mut m, 960);
+    let out = run(&mut c, &mut m, 4800);
+    let peak = out.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+    // GLITS at −18 dBFS through the default −10 dB output attenuation.
+    assert!((20.0 * peak.log10() + 28.0).abs() < 0.3, "{} dB", 20.0 * peak.log10());
+    // A tile on the tested output is refused.
+    c.trigger(cart, TriggerSource::Ui, None);
+    run(&mut c, &mut m, 960);
+    assert_ne!(state(&c, cart), CartState::Playing);
+    // Muting the left leaves only the right.
+    c.mute_test_channel(0, true);
+    run(&mut c, &mut m, 4800);
+    let out = run(&mut c, &mut m, 960);
+    assert!(out.chunks(2).all(|f| f[0].abs() < 1e-4), "left muted");
+    // Stopped, the tile plays again.
+    c.stop_output_test();
+    run(&mut c, &mut m, 960);
+    assert!(c.output_test().is_none());
+    c.trigger(cart, TriggerSource::Ui, None);
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, cart), CartState::Playing);
+}
+
+
+/// A session with tiles 1–4 on page 1 (3 muted, 4 started by 2's Play next) and 1–2
+/// on page 2 (numbers 7–8 on a 2 × 3 page 1), each playing a generated tone.
+fn step_session() -> (Controller, Mixer, Vec<Uuid>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("t.wav");
+    tone_wav(&wav, 1.0);
+    let (mut c, m) = setup();
+    c.resize_page(0, 2, 3).unwrap();
+    let mut ids: Vec<Uuid> = (0..4).map(|i| c.assign_file(0, 0, i, &wav).unwrap()).collect();
+    let p2 = c.add_page("Two", 2, 3).unwrap();
+    ids.push(c.assign_file(p2, 0, 0, &wav).unwrap());
+    ids.push(c.assign_file(p2, 0, 1, &wav).unwrap());
+    c.edit_cart(ids[2], |x| x.muted = true);
+    let fourth = ids[3].to_string();
+    c.edit_cart(ids[1], |x| x.play_next = Some(fourth));
+    wait_ready(&mut c);
+    (c, m, ids, dir)
+}
+
+#[test]
+fn step_to_next_plays_in_number_order_skipping_muted_and_chained_tiles() {
+    let (mut c, mut m, ids, _dir) = step_session();
+    assert_eq!(c.step_mark(), None, "off by default");
+    c.edit_settings(|s| s.step_to_next.enabled = true);
+    // Active page: 1, then 2 (3 is muted, 4 is 2's Play next), then 2 stays (no Loop).
+    assert_eq!(c.step_mark(), Some(ids[0]));
+    assert!(c.step_play(TriggerSource::Key));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, ids[0]), CartState::Playing);
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    c.step_play(TriggerSource::Key);
+    assert_eq!(c.step_mark(), Some(ids[1]), "the last stays without Loop");
+    c.edit_settings(|s| s.step_to_next.looping = true);
+    c.step_play(TriggerSource::Key);
+    assert_eq!(c.step_mark(), Some(ids[0]), "Loop goes back to the first");
+    // Reset moves the border only.
+    c.step_play(TriggerSource::Key);
+    c.step_reset();
+    assert_eq!(c.step_mark(), Some(ids[0]));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, ids[0]), CartState::Playing, "Reset stops nothing");
+    // Each page keeps its own place.
+    c.step_play(TriggerSource::Key);
+    c.set_current_page(1);
+    assert_eq!(c.step_mark(), Some(ids[4]));
+    c.set_current_page(0);
+    assert_eq!(c.step_mark(), Some(ids[1]));
+}
+
+#[test]
+fn a_step_range_crosses_pages_and_shows_the_page_that_plays() {
+    let (mut c, mut m, ids, _dir) = step_session();
+    c.edit_settings(|s| {
+        let st = &mut s.step_to_next;
+        st.enabled = true;
+        st.scope = StepScope::Range;
+        st.from = 2;
+        st.to = 8;
+    });
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    c.step_play(TriggerSource::Key);
+    assert_eq!(c.step_mark(), Some(ids[4]), "on to page 2's first");
+    c.step_play(TriggerSource::Key);
+    run(&mut c, &mut m, 960);
+    assert_eq!(c.current_page(), 1, "the page of the tile that played is shown");
+    // The arrows move the border, across pages in a range, never past its ends.
+    c.step_move(-1);
+    assert_eq!(c.step_mark(), Some(ids[4]));
+    c.step_move(-1);
+    assert_eq!((c.step_mark(), c.current_page()), (Some(ids[1]), 0));
+    c.step_move(-1);
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    // From after To: not used.
+    c.edit_settings(|s| s.step_to_next.from = 9);
+    assert!(!c.step_valid());
+    assert_eq!(c.step_mark(), None);
+    assert!(!c.step_play(TriggerSource::Key));
+}
+
+#[test]
+fn up_and_down_move_the_step_border_a_row_past_tiles_it_cannot_play() {
+    let (mut c, _m, ids, dir) = step_session();
+    let wav = dir.path().join("t.wav");
+    // Tile 5 (page 1, second row, middle) and tile 10 (page 2, second row, first).
+    let five = c.assign_file(0, 1, 1, &wav).unwrap();
+    let ten = c.assign_file(1, 1, 0, &wav).unwrap();
+    wait_ready(&mut c);
+    c.edit_settings(|s| s.step_to_next.enabled = true);
+    // Active page: Down from 2 is 5, then nothing further down; Up is back to 2.
+    c.step_move(1);
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    assert!(c.step_move_row(true));
+    assert_eq!(c.step_mark(), Some(five));
+    c.step_move_row(true);
+    assert_eq!(c.step_mark(), Some(five), "none below: stays");
+    c.step_move_row(false);
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    // Down from 1 on the active page: 4 is chained, so it stays on 1.
+    c.step_reset();
+    c.step_move_row(true);
+    assert_eq!(c.step_mark(), Some(ids[0]));
+    // A range across pages: Down from 1 passes 4 and goes on to page 2's 7, then 10.
+    c.edit_settings(|s| {
+        let st = &mut s.step_to_next;
+        st.scope = StepScope::Range;
+        st.from = 1;
+        st.to = 12;
+    });
+    c.step_move_row(true);
+    assert_eq!((c.step_mark(), c.current_page()), (Some(ids[4]), 1));
+    c.step_move_row(true);
+    assert_eq!(c.step_mark(), Some(ten));
+    c.step_move_row(false);
+    c.step_move_row(false);
+    assert_eq!((c.step_mark(), c.current_page()), (Some(ids[0]), 0));
+    // Off: the arrows do nothing.
+    c.edit_settings(|s| s.step_to_next.enabled = false);
+    assert!(!c.step_move_row(true));
+}
+
+#[test]
+fn step_to_nexts_play_and_reset_do_nothing_in_edit_mode() {
+    let (mut c, mut m, ids, _dir) = step_session();
+    c.edit_settings(|s| {
+        s.step_to_next.enabled = true;
+        s.step_to_next.play = vec![BindingSource::Key {
+            key: "F5".into(),
+            modifiers: vec![],
+        }];
+    });
+    c.set_show_mode(false);
+    c.handle_input(&key("F5", true, false));
+    c.handle_input(&key("F5", false, false));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, ids[0]), CartState::Ready, "Edit mode: nothing plays");
+    assert_eq!(c.step_mark(), Some(ids[0]), "and the border stays");
+    c.set_show_mode(true);
+    c.handle_input(&key("F5", true, false));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, ids[0]), CartState::Playing, "Show mode plays");
+    assert_eq!(c.step_mark(), Some(ids[1]));
+}
+
+#[test]
+fn step_triggers_are_learned_and_refuse_a_tiles_key() {
+    let (mut c, mut m, ids, _dir) = step_session();
+    c.edit_settings(|s| s.step_to_next.enabled = true);
+    c.set_binding(
+        ids[0],
+        BindingSource::Key {
+            key: "KeyA".into(),
+            modifiers: vec![],
+        },
+        Action::Play,
+    );
+    c.learn_step(Some(StepTrigger::Play));
+    c.handle_input(&key("KeyA", true, false));
+    assert_eq!(c.take_step_refused().as_deref(), Some("In use by tile 1"));
+    assert!(c.project().settings.step_to_next.play.is_empty());
+    c.learn_step(Some(StepTrigger::Play));
+    c.handle_input(&key("Space", true, false));
+    assert_eq!(c.step_learning(), None);
+    assert_eq!(c.project().settings.step_to_next.play.len(), 1);
+    // Space now plays the marked tile and moves on.
+    c.handle_input(&key("Space", false, false));
+    c.handle_input(&key("Space", true, false));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, ids[0]), CartState::Playing);
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    // Clear takes the key only; a MIDI note would stay.
+    c.clear_step_trigger(StepTrigger::Play, false);
+    assert_eq!(c.project().settings.step_to_next.play.len(), 1);
+    c.clear_step_trigger(StepTrigger::Play, true);
+    assert!(c.project().settings.step_to_next.play.is_empty());
+}
+
+#[test]
+fn edit_modes_selection_becomes_the_next_tile_to_play() {
+    let (mut c, _m, ids, _dir) = step_session();
+    c.edit_settings(|s| s.step_to_next.enabled = true);
+    assert!(c.step_set(ids[1]));
+    assert_eq!(c.step_mark(), Some(ids[1]));
+    // A muted tile (or one another tile's Play next starts) can't be the mark.
+    assert!(!c.step_set(ids[2]));
+    assert!(!c.step_set(ids[3]));
+    assert_eq!(c.step_mark(), Some(ids[1]));
+}
+
+#[test]
+fn a_tiles_learn_comes_first_and_refuses_step_to_nexts_key() {
+    let (mut c, mut m, ids, _dir) = step_session();
+    c.edit_settings(|s| {
+        s.step_to_next.enabled = true;
+        s.step_to_next.play = vec![BindingSource::Key {
+            key: "Space".into(),
+            modifiers: vec![],
+        }];
+    });
+    c.start_learn(ids[4], Action::Play);
+    assert!(c.handle_input(&key("Space", true, false)));
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, ids[0]), CartState::Ready, "Learn took the key: nothing played");
+    assert!(c.learning().is_none());
+    assert!(c.project().bindings.is_empty(), "not learned");
+}
+
+#[test]
 fn gain_edit_applies_live_and_persists() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_0.wav"))
@@ -144,9 +387,6 @@ fn gain_edit_applies_live_and_persists() {
 
 #[test]
 fn key_learn_trigger_ignores_repeat_and_escape_is_an_ordinary_key() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -184,11 +424,12 @@ fn key_learn_trigger_ignores_repeat_and_escape_is_an_ordinary_key() {
     assert!(!c.handle_input(&key("Escape", true, false)));
     run(&mut c, &mut m, 960);
     assert_eq!(state(&c, cart), CartState::Playing);
-    // Escape is learned like any other key (it does not cancel learning)...
+    // Escape is learned like any other key (it does not cancel learning), in place of
+    // F1: a tile has one key...
     c.start_learn(cart, Action::Stop);
     assert!(c.handle_input(&key("Escape", true, false)));
     assert!(c.learning().is_none());
-    assert_eq!(c.bindings_for(cart).len(), 2);
+    assert_eq!(c.bindings_for(cart).len(), 1);
     // ...and then triggers its cart.
     assert!(c.handle_input(&key("Escape", true, false)));
     run(&mut c, &mut m, 9600);
@@ -202,9 +443,6 @@ fn a_new_project_has_no_bindings() {
 
 #[test]
 fn midi_ganged_and_overlapped_bindings() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let a = c
         .assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav"))
@@ -273,9 +511,6 @@ fn midi_parse_and_velocity_zero_note_off() {
 
 #[test]
 fn exclusive_group_and_stop_all_on_play() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let a = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -313,9 +548,6 @@ fn exclusive_group_and_stop_all_on_play() {
 
 #[test]
 fn missing_file_is_rejected_then_relinked() {
-    if missing_test_files() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("Show");
     let audio = dir.path().join("Audio");
@@ -336,9 +568,16 @@ fn missing_file_is_rejected_then_relinked() {
         "stored relative"
     );
     c.save().unwrap();
+    // Loaded and closed first: Windows renames no folder with a file open in it.
+    wait_ready(&mut c);
 
     // Move the audio folder (outside the project's search paths): both carts go missing.
-    std::fs::rename(&audio, dir.path().join("Sounds")).unwrap();
+    let t = Instant::now();
+    while let Err(e) = std::fs::rename(&audio, dir.path().join("Sounds")) {
+        assert!(t.elapsed() < Duration::from_secs(10), "audio folder not moved: {e}");
+        c.tick();
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let mut p = c.project().clone();
     p.assets.iter_mut().for_each(|a| a.absolute_hint = None);
     c.replace_project(p, Some(path.clone()));
@@ -363,9 +602,6 @@ fn missing_file_is_rejected_then_relinked() {
 
 #[test]
 fn trims_scale_with_source_rate_and_play_next_chains() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     // 44.1 kHz source in a 48 kHz engine.
     let a = c
@@ -406,9 +642,6 @@ fn trims_scale_with_source_rate_and_play_next_chains() {
 
 #[test]
 fn save_reopen_round_trip_keeps_carts_and_bindings() {
-    if missing_test_files() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Round.bubble");
     let (mut c, _m) = setup();
@@ -444,9 +677,6 @@ fn save_reopen_round_trip_keeps_carts_and_bindings() {
 
 #[test]
 fn grid_edits_are_validated() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, _m) = setup();
     c.assign_file(0, 3, 5, &test_file("ding_16_48_AB.wav"))
         .unwrap();
@@ -461,9 +691,6 @@ fn grid_edits_are_validated() {
 
 #[test]
 fn undo_redo_and_edit_coalescing() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, _m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav"))
@@ -496,9 +723,6 @@ fn undo_redo_and_edit_coalescing() {
 
 #[test]
 fn copy_paste_cart_and_paste_attributes() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let a = c
         .assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav"))
@@ -573,9 +797,6 @@ fn new_project_has_eight_groups_and_the_machine_minus_10_db() {
 
 #[test]
 fn hotkey_on_looping_cart_toggles_and_stays_stopped() {
-    if missing_test_files() {
-        return;
-    }
     // Reported bug: repeated hotkey presses on a looping cart left it playing.
     let (mut c, mut m) = setup();
     let cart = c
@@ -617,9 +838,6 @@ fn hotkey_on_looping_cart_toggles_and_stays_stopped() {
 
 #[test]
 fn tile_time_reflects_trim_and_speed() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -663,9 +881,6 @@ fn tile_time_reflects_trim_and_speed() {
 
 #[test]
 fn groups_can_be_renamed_added_and_removed() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, _m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -690,9 +905,6 @@ fn groups_can_be_renamed_added_and_removed() {
 
 #[test]
 fn x0_halt_ends_the_cart_and_the_next_play_starts_from_in() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -750,9 +962,6 @@ fn x0_halt_ends_the_cart_and_the_next_play_starts_from_in() {
 
 #[test]
 fn a_play_on_an_output_that_does_not_come_back_is_ended_in_the_log() {
-    if missing_test_files() {
-        return;
-    }
     let (ha, mut ma) = Engine::new(EngineConfig::new(SR, 2));
     let (hb, mut mb) = Engine::new(EngineConfig::new(SR, 2));
     let route = |engine| Route {
@@ -800,9 +1009,6 @@ fn a_play_on_an_output_that_does_not_come_back_is_ended_in_the_log() {
 
 #[test]
 fn outputs_route_carts_to_devices_and_groups_span_devices() {
-    if missing_test_files() {
-        return;
-    }
     let (ha, mut ma) = Engine::new(EngineConfig::new(SR, 2));
     let (hb, mut mb) = Engine::new(EngineConfig::new(SR, 4));
     let mut c = Controller::new(Controller::new_project("Test"), None);
@@ -877,9 +1083,6 @@ fn outputs_route_carts_to_devices_and_groups_span_devices() {
 
 #[test]
 fn stop_group_control_button_stops_its_group_only() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let a = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -925,9 +1128,6 @@ fn stop_group_control_button_stops_its_group_only() {
 
 #[test]
 fn pages_move_and_paste_replaces_layout() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, _m) = setup();
     c.assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
         .unwrap();
@@ -946,9 +1146,6 @@ fn pages_move_and_paste_replaces_layout() {
 
 #[test]
 fn preview_plays_unsaved_trim() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let id = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -971,9 +1168,6 @@ fn preview_plays_unsaved_trim() {
 
 #[test]
 fn reassign_outputs_by_scope() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, _m) = setup();
     let f = test_file("1kHz_16_48_AB_M18.wav");
     let a = c.assign_file(0, 0, 0, &f).unwrap();
@@ -1003,10 +1197,29 @@ fn reassign_outputs_by_scope() {
 }
 
 #[test]
-fn asset_cache_refuses_audio_beyond_its_budget() {
-    if missing_test_files() {
-        return;
+fn move_group_moves_every_tile_of_one_group() {
+    let (mut c, _m) = setup();
+    let f = test_file("1kHz_16_48_AB_M18.wav");
+    let a = c.assign_file(0, 0, 0, &f).unwrap();
+    let b = c.assign_file(0, 0, 1, &f).unwrap();
+    let p2 = c.add_page("Two", 2, 2).unwrap();
+    let d = c.assign_file(p2, 0, 0, &f).unwrap();
+    let g1 = c.add_group();
+    let g2 = c.add_group();
+    for id in [a, d] {
+        c.edit_cart(id, |x| x.group = Some(g1));
     }
+    assert_eq!(c.move_group(g1, g1), 0, "to itself: nothing");
+    assert_eq!(c.move_group(g1, g2), 2, "on every page");
+    assert_eq!(c.project().cart(a).unwrap().group, Some(g2));
+    assert_eq!(c.project().cart(d).unwrap().group, Some(g2));
+    assert_eq!(c.project().cart(b).unwrap().group, None, "others untouched");
+    assert!(c.undo());
+    assert_eq!(c.project().cart(d).unwrap().group, Some(g1));
+}
+
+#[test]
+fn asset_cache_refuses_audio_beyond_its_budget() {
     let (mut c, _m) = setup();
     c.assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav"))
         .unwrap();
@@ -1041,9 +1254,6 @@ fn asset_cache_refuses_audio_beyond_its_budget() {
 
 #[test]
 fn converting_to_wav_keeps_the_trimmed_duration() {
-    if missing_test_files() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let (mut c, mut m) = setup();
     let a = c
@@ -1220,9 +1430,6 @@ fn long_files_stream_with_a_head_at_each_in_point() {
 
 #[test]
 fn hotkey_follows_on_retrigger_restart() {
-    if missing_test_files() {
-        return;
-    }
     // A learned key on a cart left at Restart: a second press restarts it.
     let (mut c, mut m) = setup();
     let cart = c
@@ -1579,6 +1786,60 @@ fn a_learned_hotkey_and_midi_note_can_be_cleared() {
 }
 
 #[test]
+fn tile_setups_cancel_puts_back_learned_and_cleared_triggers() {
+    // B-108: Learn and the clear buttons change the session at once; Cancel restores.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _m, cart) = sections_cart(dir.path(), false);
+    let names = |c: &Controller| {
+        let mut v: Vec<String> = c.bindings_for(cart).iter().map(|b| describe(&b.source)).collect();
+        v.sort();
+        v
+    };
+    let saved: Vec<bubble_project::Binding> = c.bindings_for(cart).into_iter().cloned().collect();
+    let before = names(&c);
+    assert!(!before.is_empty(), "the cart starts with a key");
+    // A new key, the note cleared, a note learned: all taken back.
+    c.start_learn(cart, Action::Play);
+    c.handle_input(&key("KeyG", true, false));
+    c.start_learn(cart, Action::Play);
+    c.handle_input(&note_on(61));
+    assert_ne!(names(&c), before);
+    c.restore_bindings(cart, &saved);
+    assert_eq!(names(&c), before, "back as it was");
+    // Cleared everything, then restored.
+    c.clear_bindings(cart, None, false);
+    assert!(c.bindings_for(cart).is_empty());
+    c.restore_bindings(cart, &saved);
+    assert_eq!(names(&c), before);
+    // Nothing changed: no undo step.
+    let undo = c.undo_len();
+    c.restore_bindings(cart, &saved);
+    assert_eq!(c.undo_len(), undo);
+    // And the restore is itself undoable.
+    c.clear_bindings(cart, None, false);
+    c.restore_bindings(cart, &saved);
+    assert!(c.undo());
+    assert!(c.bindings_for(cart).is_empty());
+    c.restore_bindings(cart, &saved);
+    // An Outro learned then cancelled leaves nothing behind to take its key.
+    c.start_learn(cart, Action::Outro);
+    c.handle_input(&key("F7", true, false));
+    c.restore_bindings(cart, &saved);
+    assert!(
+        !c.project().bindings.iter().any(|b| describe(&b.source) == describe(&BindingSource::Key {
+            key: "F7".into(),
+            modifiers: vec![],
+        })),
+        "no Outro binding left with no tile"
+    );
+    // A cart no longer in the session is left alone.
+    let other = Uuid::new_v4();
+    let n = c.project().bindings.len();
+    c.restore_bindings(other, &saved);
+    assert_eq!(c.project().bindings.len(), n);
+}
+
+#[test]
 fn a_trigger_shared_by_several_carts_is_cleared_for_one_only() {
     // As an import makes it: one F1 binding for two carts.
     let dir = tempfile::tempdir().unwrap();
@@ -1636,9 +1897,6 @@ fn midi_notes_are_named_as_spoton_names_them() {
 
 #[test]
 fn the_right_button_stops_only_in_left_plays_right_stops() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, mut m) = setup();
     let cart = c
         .assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav"))
@@ -2469,9 +2727,6 @@ fn a_cut_cart_does_not_take_back_a_key_given_to_another_cart_meanwhile() {
 
 #[test]
 fn rearming_twice_in_a_row_still_prepares_every_file() {
-    if missing_test_files() {
-        return;
-    }
     let (mut c, _m) = setup();
     let a = c.assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav")).unwrap();
     let b = c.assign_file(0, 0, 1, &test_file("ding_16_48_AB.wav")).unwrap();

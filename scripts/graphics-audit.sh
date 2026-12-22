@@ -8,6 +8,7 @@
 #
 #   BUBBLE_AUDIT_RENDERERS  renderers to try (default: "software femtovg wgpu")
 #   BUBBLE_AUDIT_MAC=1      also run it on this Mac (default renderers: femtovg skia wgpu)
+#   BUBBLE_AUDIT_SCRIPT=settings  run one of the audit's scripts instead of the default
 #   BUBBLE_AUDIT_SCALE=1.25 force Slint's scale factor (SLINT_SCALE_FACTOR), to check a
 #                           scale without changing the PC's display settings
 #
@@ -26,6 +27,10 @@ DIR='C:\BubbleTest'
 TIMEOUT=240
 SCALE_SET=""
 if [ -n "${BUBBLE_AUDIT_SCALE:-}" ]; then SCALE_SET="set SLINT_SCALE_FACTOR=${BUBBLE_AUDIT_SCALE}&& "; fi
+# BUBBLE_AUDIT_SCRIPT=<name> runs that script of the audit (see app/audit_run.rs).
+if [ -n "${BUBBLE_AUDIT_SCRIPT:-}" ]; then SCALE_SET="${SCALE_SET}set BUBBLE_AUDIT_SCRIPT=${BUBBLE_AUDIT_SCRIPT}&& "; fi
+# BUBBLE_TEST_MIDI_PORTS="Pad,Keys" pretends MIDI devices (Settings > Controllers).
+if [ -n "${BUBBLE_TEST_MIDI_PORTS:-}" ]; then SCALE_SET="${SCALE_SET}set BUBBLE_TEST_MIDI_PORTS=${BUBBLE_TEST_MIDI_PORTS}&& "; fi
 
 target_of() { case "$1" in arm64) echo aarch64-pc-windows-msvc ;; *) echo x86_64-pc-windows-msvc ;; esac; }
 

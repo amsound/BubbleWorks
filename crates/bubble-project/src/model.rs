@@ -235,8 +235,44 @@ pub struct ProjectSettings {
     pub convert_to_wav: bool,
     /// How cart tiles are drawn.
     pub display: Display,
+    /// Playing the tiles in order from one trigger (D-77). Left out of the file while
+    /// it is all defaults; an older Bubble keeps it untouched (in `extra`).
+    #[serde(skip_serializing_if = "is_default")]
+    pub step_to_next: StepToNext,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// Step to next (D-77): Play plays the tile the white border marks and moves the
+/// border on; Reset moves it back to the start.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepToNext {
+    pub enabled: bool,
+    pub scope: StepScope,
+    /// The range's first and last tile numbers (Range only; 1-based, may cross pages).
+    pub from: u32,
+    pub to: u32,
+    /// Back to the first tile after the last; otherwise the last plays again.
+    pub looping: bool,
+    /// Play's and Reset's key and MIDI note (none until learned).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub play: Vec<BindingSource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reset: Vec<BindingSource>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// Which tiles Step to next plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepScope {
+    /// The page shown, from its first tile; each page keeps its place.
+    #[default]
+    ActivePage,
+    /// Tiles From–To by number.
+    Range,
 }
 
 /// Default output level (per machine, `Prefs`): −10 dB leaves headroom so individual
@@ -300,6 +336,7 @@ impl Default for ProjectSettings {
             binding_scope: Scope::Global,
             convert_to_wav: false,
             display: Display::default(),
+            step_to_next: StepToNext::default(),
             extra: Extra::new(),
         }
     }

@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bubble_control::{CartState as Cs, InputEvent, MouseButton};
@@ -100,6 +100,8 @@ enum Dialog {
     NewSession,
     Relink,
     DeletePage,
+    /// Settings > Groups: delete a group that has tiles?
+    DeleteGroup,
     /// Session Settings' Clean up…: move the unused audio files to the Recycle Bin?
     CleanUp,
     /// Clear Log… in the Playout Log.
@@ -161,6 +163,8 @@ pub struct App {
     close_qe_after_setup: bool,
     /// Counts Cart Setup windows opened, so a watchdog gives up only its own.
     setup_seq: u64,
+    /// As `setup_seq`, for Settings' watchdog.
+    settings_seq: u64,
     /// The Cart Setup window, and its close button asking about unkept edits.
     setup: Option<cartsetup::Setup>,
     setup_close_ask: bool,
@@ -211,6 +215,12 @@ pub struct App {
     start_idle: Option<Instant>,
     /// Delete Page… asked for this page; the dialog confirms.
     delete_page: Option<usize>,
+    /// Settings' group waiting for the user's yes (its id: never a row number, since
+    /// rows can move while the question is up). Deleting an output asks nothing: it
+    /// waits for Apply or Revert like any other edit there (owner, 2026-12-19).
+    delete_group: Option<Uuid>,
+    /// When Settings last asked for the audio devices.
+    devices_looked: Instant,
     /// Clean up… asked to move these unused audio files; the dialog confirms.
     clean_up: Option<Vec<(std::path::PathBuf, u64)>>,
     place: bubble_core::view::PlaceTracker,
@@ -317,6 +327,9 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
         "start-up: window made in {:.2} s",
         t.elapsed().as_secs_f32()
     ));
+    // The app delegate exists now and the app has not finished launching: in time for
+    // a file macOS hands over at launch.
+    window::install_app_hooks();
     ui.set_window_icon(window::icon());
     // `BUBBLE_LOOK=windows` draws the Windows look on a Mac (a test aid, for snapshots).
     let mac_look =
@@ -351,7 +364,6 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
         .set_appearance(appearance_index(core.prefs.appearance));
     ui.set_bar_height(bar_height(core.prefs.bar_size));
     ui.set_bar_size(core.prefs.bar_size.min(2) as i32);
-    ui.set_plus_dashes(dashed_square(tab_height(core.prefs.bar_size)).into());
     ui.set_bar_top(core.prefs.bar_top);
 
     let app = Rc::new(RefCell::new(App::new(core, &ui)));
@@ -453,6 +465,7 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
         let once = Rc::new(Cell::new(false));
         let b = begin.clone();
         let o = once.clone();
+        let trail = Trail::new(&ui);
         let notified = ui.window().set_rendering_notifier(move |state, _| {
             match state {
                 slint::RenderingState::BeforeRendering => {
@@ -462,6 +475,8 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
                 slint::RenderingState::AfterRendering => {
                     crate::stall::drawing(false);
                     page_change_drawn();
+                    frame_drawn();
+                    trail.frame();
                     if !o.replace(true) {
                         b();
                     }
@@ -481,6 +496,8 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
     if let Ok(mut a) = app.try_borrow_mut() {
         a.on_exit();
     }
+    // The shared OpenGL context goes with the last window, not at process teardown.
+    i_slint_backend_winit::let_go_of_kept_graphics();
     WAKE.with(|w| *w.borrow_mut() = None);
     result
 }
@@ -519,6 +536,109 @@ pub(crate) static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 /// Whether the renderer reports frames (the software one and Skia may not).
 static REPORTS_FRAMES: AtomicBool = AtomicBool::new(true);
+
+/// Main-window frames drawn so far.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// How long after the last frame of a burst the trailing frame is drawn.
+const TRAIL_AFTER: Duration = Duration::from_millis(150);
+
+thread_local! {
+    /// When the loading dialog went away: the first frame after it is logged.
+    static LOAD_GONE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The loading dialog has gone: the next frame is logged (B-106).
+fn watch_load_gone() {
+    LOAD_GONE.with(|g| g.set(Some(Instant::now())));
+}
+
+/// Once a window stops drawing, it is drawn once more. On the Surfaces (Intel OpenGL)
+/// the last frame drawn sometimes did not reach the screen until something else was
+/// drawn: the loading dialog stayed part-way through its count although its frame
+/// without it was drawn 10 ms after loading ended (B-106), a theme change showed only
+/// when made again, and after sleep parts of the window stayed undrawn. A trailing
+/// frame sends the same picture again behind it. One extra frame after each change,
+/// nothing while nothing changes. One per window (`Trail::frame` from its rendering
+/// notifier, or `Trail::attach` for a window with none of its own).
+pub(crate) struct Trail {
+    /// The last frame drawn other than a trailing one.
+    last: Cell<Option<Instant>>,
+    /// A trailing frame is waiting.
+    waiting: Cell<bool>,
+    /// When the trailing frame was asked for: only a frame drawn soon after is it (one
+    /// asked for while minimised is never drawn, and must not swallow a later frame).
+    trailing: Cell<Option<Instant>>,
+    redraw: Box<dyn Fn()>,
+}
+
+impl Trail {
+    pub(crate) fn new<C: ComponentHandle + 'static>(win: &C) -> Rc<Trail> {
+        let w = win.as_weak();
+        Rc::new(Trail {
+            last: Cell::new(None),
+            waiting: Cell::new(false),
+            trailing: Cell::new(None),
+            redraw: Box::new(move || {
+                if let Some(win) = w.upgrade() {
+                    win.window().request_redraw();
+                }
+            }),
+        })
+    }
+
+    /// For a window with no rendering notifier of its own.
+    pub(crate) fn attach<C: ComponentHandle + 'static>(win: &C) {
+        let t = Trail::new(win);
+        let _ = win.window().set_rendering_notifier(move |state, _| {
+            if matches!(state, slint::RenderingState::AfterRendering) {
+                t.frame();
+            }
+        });
+    }
+
+    /// A frame was drawn (AfterRendering).
+    pub(crate) fn frame(self: &Rc<Self>) {
+        if self.trailing.take().is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            // The graphics audit shows they happen (not the soak: one after every action).
+            if crate::audit::folder().is_some() && !crate::audit::soak() {
+                log_info("trailing frame drawn");
+            }
+            return;
+        }
+        self.last.set(Some(Instant::now()));
+        if self.waiting.replace(true) {
+            return;
+        }
+        Self::wait(Rc::downgrade(self), TRAIL_AFTER);
+    }
+
+    fn wait(me: std::rc::Weak<Self>, d: Duration) {
+        slint::Timer::single_shot(d, move || {
+            let Some(t) = me.upgrade() else { return };
+            let since = t.last.get().map_or(TRAIL_AFTER, |l| l.elapsed());
+            if since < TRAIL_AFTER {
+                // Still drawing: wait for it to stop.
+                Self::wait(me, TRAIL_AFTER - since);
+                return;
+            }
+            t.waiting.set(false);
+            t.trailing.set(Some(Instant::now()));
+            (t.redraw)();
+        });
+    }
+}
+
+/// A main-window frame is drawn: the first after the loading dialog went is logged.
+fn frame_drawn() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    if let Some(t) = LOAD_GONE.with(|g| g.take()) {
+        log_info(&format!(
+            "loading dialog gone: next frame drawn after {} ms",
+            t.elapsed().as_millis()
+        ));
+    }
+}
 
 fn log_info(s: &str) {
     bubble_core::log::info(s);
@@ -573,85 +693,6 @@ fn tab_height(size: u8) -> f32 {
 
 fn bar_height(size: u8) -> f32 {
     tab_height(size) + 12.0
-}
-
-/// The + button's 1 px dashed outline, as path commands for a square of `side` points
-/// with 8 px corners (Slint draws no dashed lines): about 3 px dashes, 3 px apart.
-fn dashed_square(side: f32) -> String {
-    let (r, a, b) = (8.0f32, 0.5f32, side - 0.5);
-    // The outline as many short steps, clockwise from the top-left corner's end.
-    let mut pts: Vec<(f32, f32)> = Vec::new();
-    let arc = |pts: &mut Vec<(f32, f32)>, cx: f32, cy: f32, from: f32| {
-        for k in 0..=12 {
-            let t = (from + 90.0 * k as f32 / 12.0).to_radians();
-            pts.push((cx + (r - 0.5) * t.cos(), cy + (r - 0.5) * t.sin()));
-        }
-    };
-    pts.push((a + r - 0.5, a));
-    pts.push((b - r + 0.5, a));
-    arc(&mut pts, b - r + 0.5, a + r - 0.5, 270.0);
-    pts.push((b, b - r + 0.5));
-    arc(&mut pts, b - r + 0.5, b - r + 0.5, 0.0);
-    pts.push((a + r - 0.5, b));
-    arc(&mut pts, a + r - 0.5, b - r + 0.5, 90.0);
-    pts.push((a, a + r - 0.5));
-    arc(&mut pts, a + r - 0.5, a + r - 0.5, 180.0);
-    // Start from the middle of the top-left corner (the outline is closed: its first
-    // point is its last), so the pattern can be centred on the corners.
-    let mid = pts.len() - 7;
-    let pts: Vec<(f32, f32)> = pts[mid..].iter().chain(&pts[1..=mid]).copied().collect();
-    // About 3 px dashes, 3 px apart, stretched a little so that each quarter of the
-    // outline (corner middle to corner middle) holds a whole number of them, beginning
-    // with half a dash: every corner then has a dash centred on it, each corner is a
-    // mirror image of itself, all four look the same, and there is no seam (B-020).
-    let length: f32 = pts
-        .windows(2)
-        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
-        .sum();
-    let quarter = length / 4.0;
-    let period = quarter / (quarter / 6.0).round().max(1.0);
-    let (dash, gap) = (period / 2.0, period / 2.0);
-    let mut out = String::new();
-    let (mut along, mut on) = (dash / 2.0, true);
-    out += &format!("M{:.2} {:.2}", pts[0].0, pts[0].1);
-    for w in pts.windows(2) {
-        let (p, q) = (w[0], w[1]);
-        let len = ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)).sqrt();
-        let mut done = 0.0f32;
-        while done < len {
-            let left = (if on { dash } else { gap }) - along;
-            let step = left.min(len - done);
-            done += step;
-            along += step;
-            let t = done / len.max(1e-6);
-            let (x, y) = (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t);
-            if on {
-                out += &format!("L{x:.2} {y:.2}");
-            }
-            if along >= (if on { dash } else { gap }) - 1e-4 {
-                along = 0.0;
-                on = !on;
-                if on {
-                    out += &format!("M{x:.2} {y:.2}");
-                }
-            }
-        }
-    }
-    // The last gap ends where the outline began, which opened an empty dash there.
-    if let Some(i) = out.rfind('M')
-        && !out[i..].contains('L')
-    {
-        out.truncate(i);
-    }
-    // The outline starts and ends in the middle of the top-left corner's dash: its two
-    // halves are joined into one stroke (the first half's steps after the last's).
-    if let Some(second) = out[1..].find('M').map(|i| i + 1) {
-        let first = out[..second].to_string();
-        if let Some(l) = first.find('L') {
-            out = format!("{}{}", &out[second..], &first[l..]);
-        }
-    }
-    out
 }
 
 /// Runs `f` with the app, then applies what it asked for and refreshes. If the app
@@ -944,7 +985,7 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
         let Ok(mut a) = app.try_borrow_mut() else {
             return slint::CloseRequestResponse::KeepWindowShown;
         };
-        if a.setup.as_ref().is_some_and(|s| s.changed()) {
+        if a.setup_edited() {
             a.setup_close_ask = true;
             a.tick();
             slint::CloseRequestResponse::KeepWindowShown
@@ -1011,7 +1052,12 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
                 let down = matches!(t.phase, TouchPhase::Started | TouchPhase::Moved);
                 let (id, x, y) = (t.id, t.location.x, t.location.y);
                 let pinching = with(&app, move |a| {
-                    a.setup.as_mut().is_some_and(|s| s.touch(id, x, y, down))
+                    let p = a.setup.as_mut().is_some_and(|s| s.touch(id, x, y, down));
+                    // A pinch over the held playhead lets it go (sent at once).
+                    if let Some(q) = a.setup.as_mut().map(|s| s.take_queued()).filter(|q| !q.is_empty()) {
+                        a.apply_intents(q);
+                    }
+                    p
                 })
                 .unwrap_or(false);
                 if pinching {
@@ -1392,12 +1438,8 @@ fn wire_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell<App>>) 
         s.win.set_level(bubble_project::DEFAULT_MASTER_GAIN_DB);
     });
     on_tool!(win, me, settings, on_toggle, |s, a, i, what, row| {
-        match s.toggle(what.as_str(), row.max(0) as usize, &a.core) {
-            Some(cmd) => a.command(cmd, i),
-            None if what.as_str() == "all-ports" => {
-                settings::Settings::ports_one_by_one(&mut a.core)
-            }
-            None => {}
+        if let Some(cmd) = s.toggle(what.as_str(), row.max(0) as usize, &a.core) {
+            a.command(cmd, i);
         }
     });
     on_tool!(win, me, settings, on_alias_edited, |s, a, _i, row, t| {
@@ -1412,24 +1454,13 @@ fn wire_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell<App>>) 
     });
 }
 
-fn wire_session_settings(win: &crate::SessionSettingsWindow, me: &std::rc::Weak<RefCell<App>>) {
-    wire_tool_window(win.window(), me, true);
-    let me2 = me.clone();
-    win.on_key(move |_| {
-        if let Some(app) = me2.upgrade() {
-            act(&app, |a, _| {
-                if let Some(s) = &a.session_settings {
-                    let _ = s.win.hide();
-                }
-                a.close_tool(true);
-            });
-        }
-    });
+/// The session's part of Settings: its own callbacks on the same window (`s-…`).
+fn wire_session_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell<App>>) {
     on_tool!(
         win,
         me,
         session_settings,
-        on_choice_menu,
+        on_s_choice_menu,
         |s, a, _i, field, row, x, y| {
             let snap = a.core.snapshot();
             s.choices(field.as_str(), row.max(0) as usize, &snap);
@@ -1438,7 +1469,7 @@ fn wire_session_settings(win: &crate::SessionSettingsWindow, me: &std::rc::Weak<
             settings::open_menu(&s.win, x, y, |w| w.invoke_open_popup());
         }
     );
-    on_tool!(win, me, session_settings, on_popup_chosen, |s, a, i, id| {
+    on_tool!(win, me, session_settings, on_s_popup_chosen, |s, a, i, id| {
         let snap = a.core.snapshot();
         s.chosen(id, &snap, i);
     });
@@ -1468,10 +1499,20 @@ fn wire_session_settings(win: &crate::SessionSettingsWindow, me: &std::rc::Weak<
         win,
         me,
         session_settings,
-        on_action,
+        on_s_action,
         |s, a, i, what, row| {
             let snap = a.core.snapshot();
-            if what.as_str() == "delete-page" {
+            if what.as_str() == "remove-group" {
+                // Asks first when the group has tiles (D-78).
+                let has = snap.project.groups.get(row.max(0) as usize).filter(|g| {
+                    snap.project.carts().any(|(_, c)| c.cart.group == Some(g.id))
+                });
+                if let Some(g) = has {
+                    a.delete_group = Some(g.id);
+                } else {
+                    s.action(what.as_str(), row.max(0) as usize, &snap, i);
+                }
+            } else if what.as_str() == "delete-page" {
                 // Asks first, as the tab's Delete Page… does.
                 if snap.project.pages.len() > 1 {
                     a.delete_page = Some(row.max(0) as usize);
@@ -1544,7 +1585,7 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
         }
     });
     on!(ui, app, on_toggle_mode, |a, _i| {
-        a.edit_mode = !a.edit_mode;
+        a.toggle_edit_mode();
         // EDIT seemed slower to a mouse than to a finger on the Surface: measure it.
         if let Some((at, by)) = LAST_PRESS.get() {
             log_info(&format!(
@@ -1985,6 +2026,7 @@ impl App {
             picker_setup: false,
             close_qe_after_setup: false,
             setup_seq: 0,
+            settings_seq: 0,
             setup: None,
             setup_close_ask: false,
             setup_guard: None,
@@ -2011,6 +2053,8 @@ impl App {
             start_answered: false,
             start_idle: None,
             delete_page: None,
+            delete_group: None,
+            devices_looked: Instant::now(),
             clean_up: None,
             place: Default::default(),
             mods: ModifiersState::empty(),
@@ -2207,6 +2251,14 @@ impl App {
         let audio_wake = self.core.watch_audio();
         self.core.poll_midi();
         self.core.poll_devices();
+        // Neither WASAPI nor CoreAudio tells cpal when a device comes or goes, so
+        // Settings' Audio page looks again every few seconds (on a helper thread).
+        if self.settings.as_ref().is_some_and(|s| s.win.get_section() == 2)
+            && self.devices_looked.elapsed() > Duration::from_secs(3)
+        {
+            self.devices_looked = Instant::now();
+            self.core.scan_devices();
+        }
         self.core.poll_open();
         // Files looked at on a helper thread (a slow folder): applied when back.
         self.core.poll_prepared();
@@ -2382,16 +2434,20 @@ impl App {
     fn publish_key_gate(&self, ui: &MainWindow, snap: &Snapshot) {
         let g = &self.key_gate;
         let typing = ui.global::<TextCommand>().get_typing();
-        let learning = self.lock().learning().is_some();
+        let learning = {
+            let mut c = self.lock();
+            // Step to next's keys play in Show mode only; kept in step here for every
+            // way Edit mode changes (the toggle sets it at once too).
+            c.set_show_mode(!self.edit_mode);
+            c.learning().is_some() || c.step_learning().is_some()
+        };
         let live = self.started
             && !self.core.session_loading()
             && !typing
             && !learning
             && self.quick_edit.is_none()
             && self.renaming.is_none()
-            && self.dialog.is_none()
-            && !self.confirm_close
-            && !self.confirm_quit
+            && self.no_dialog_up()
             && self.setup.is_none();
         g.live.store(live, Ordering::Relaxed);
         // The other windows: as above, but typing is asked of each window itself, and
@@ -2399,11 +2455,17 @@ impl App {
         g.tools_live.store(self.tools_live(learning), Ordering::Relaxed);
         self.publish_tools();
         g.edit_mode.store(self.edit_mode, Ordering::Relaxed);
+        // Step to next's Play and Reset keys are taken by the hook too, so they never
+        // wait for this thread (D-77).
+        let st = &snap.project.settings.step_to_next;
+        let step = st.enabled.then(|| st.play.iter().chain(&st.reset)).into_iter().flatten();
         g.set_bound(
             snap.project
                 .bindings
                 .iter()
-                .filter_map(|b| match &b.source {
+                .map(|b| &b.source)
+                .chain(step)
+                .filter_map(|s| match s {
                     bubble_project::BindingSource::Key { key, .. } => Some(key.clone()),
                     _ => None,
                 })
@@ -2433,10 +2495,7 @@ impl App {
             && !self.core.session_loading()
             && !learning
             && self.renaming.is_none()
-            && self.dialog.is_none()
-            && !self.setup_close_ask
-            && !self.confirm_close
-            && !self.confirm_quit
+            && self.no_dialog_up()
     }
 
     /// Logs a bound key the main window kept from the hot keys, and why (see
@@ -2452,6 +2511,31 @@ impl App {
             self.refusals_logged += 1;
             log_info(&format!("hot keys: {name} refused in the main window: {why}"));
         }
+    }
+
+    /// Edit mode on or off (the EDIT button, the menu, the shortcut). Step to next's
+    /// mark and Edit mode's selection follow each other (D-77): into Edit mode the
+    /// marked tile is selected when it is on the page shown; back to Show mode the
+    /// selected tile is the next to play, when Step to next can play it.
+    fn toggle_edit_mode(&mut self) {
+        if self.edit_mode {
+            if let Some(id) = self.selected {
+                self.lock().step_set(id);
+            }
+        } else {
+            let mark = {
+                let c = self.lock();
+                c.step_mark().filter(|id| {
+                    c.project().cart_position(*id).is_some_and(|(p, _, _)| p == c.current_page())
+                })
+            };
+            if let Some(id) = mark {
+                self.selected = Some(id);
+                self.cursor_empty = None;
+            }
+        }
+        self.edit_mode = !self.edit_mode;
+        self.lock().set_show_mode(!self.edit_mode);
     }
 
     /// Whether `name` is bound to a key trigger in the session (the hook's own list).
@@ -2537,10 +2621,6 @@ impl App {
             list.push((window::hwnd(s.win.window()), hotkeys::CART_SETUP | flag(typing)));
         }
         if let Some(s) = &self.settings {
-            let typing = s.win.global::<TextCommand>().get_typing();
-            list.push((window::hwnd(s.win.window()), flag(typing)));
-        }
-        if let Some(s) = &self.session_settings {
             let typing = s.win.global::<TextCommand>().get_typing();
             list.push((window::hwnd(s.win.window()), flag(typing)));
         }
@@ -2647,7 +2727,6 @@ impl App {
         ui.set_bar_height(bar_height(self.prefs.bar_size));
         if ui.get_bar_size() != self.prefs.bar_size.min(2) as i32 {
             ui.set_bar_size(self.prefs.bar_size.min(2) as i32);
-            ui.set_plus_dashes(dashed_square(tab_height(self.prefs.bar_size)).into());
         }
         ui.set_bar_top(self.prefs.bar_top);
         ui.set_tile_progress(i32::from(self.prefs.tile_progress.min(2)));
@@ -2667,11 +2746,16 @@ impl App {
         // Cart Setup needs OK or Cancel before anything else in the main window. Again
         // each time: a closed message box turns its owner back on.
         self.setup_guard = self.setup_guard.filter(|t| Instant::now() < *t);
-        let blocked = self.setup.is_some() || self.setup_guard.is_some();
+        // Settings likewise (D-74): it cannot go behind the main window.
+        let blocked = self.setup.is_some() || self.setup_guard.is_some() || self.settings.is_some();
         if ui.get_blocked() != blocked {
             ui.set_blocked(blocked);
+            // Never left with the main window off once Settings is gone, however it went.
+            if self.settings.is_none() && self.setup.is_none() {
+                window::set_enabled(ui.window(), true);
+            }
         }
-        if self.setup.is_some() && !self.alerts.is_open() {
+        if (self.setup.is_some() || self.settings.is_some()) && !self.alerts.is_open() {
             window::set_enabled(ui.window(), false);
         }
         let edited = self.setup.as_ref().map(|s| s.id).or(self.quick_edit);
@@ -2683,11 +2767,24 @@ impl App {
         }
         if let Some(s) = &mut self.settings {
             settings::share_theme!(ui, s.win);
-            s.show(&self.core);
+            s.show(&self.core, snap);
         }
+        // Step to next as the controller has it: usable, Learn waiting, Learn refused.
+        let step = self.session_settings.is_some().then(|| {
+            let mut c = self.lock();
+            (c.step_valid(), c.step_learning(), c.take_step_refused())
+        });
         if let Some(s) = &mut self.session_settings {
             settings::share_theme!(ui, s.win);
-            s.set_outputs(self.core.prefs.effective_outputs());
+            if let Some((valid, learning, refused)) = step {
+                s.show_step(&snap.project.settings.step_to_next, valid, learning, refused);
+            }
+            // Move tiles never offers a letter not set up, in use or in Settings' draft.
+            let mut outputs = self.core.prefs.effective_outputs();
+            if let Some(st) = &self.settings {
+                st.mark_unset(&mut outputs);
+            }
+            s.set_outputs(outputs);
             s.set_converting(
                 self.core
                     .job
@@ -2740,8 +2837,8 @@ impl App {
     /// A test aid: with `BUBBLE_SNAPSHOT=file.bmp`, once start-up is over a window is
     /// saved as a picture there and Bubble quits (a check of the layout without a
     /// screen). `BUBBLE_SNAPSHOT_SCENE=quickedit` or `cartsetup` first opens that for
-    /// the first cart on the page (`quickedit-last`: for the last); `settings:N` or `session:N` opens Settings or
-    /// Session Settings at section N.
+    /// the first cart on the page (`quickedit-last`: for the last); `settings:N` or `session:N` opens Settings
+    /// at page N.
     fn snapshot_and_quit(&mut self) {
         let Some(path) = std::env::var_os("BUBBLE_SNAPSHOT") else {
             return;
@@ -2899,12 +2996,12 @@ impl App {
                 if let Some(n) = section("settings:") {
                     a.open_settings(Some(n));
                 } else if let Some(n) = section("session:") {
-                    a.open_session_settings(Some(n));
+                    a.open_settings(Some(n));
                     let parts: Vec<&str> = scene.split(':').collect();
                     if let [_, _, what, row] = parts[..]
                         && let Some(s) = &a.session_settings
                     {
-                        s.win.invoke_action(what.into(), row.parse().unwrap_or(0));
+                        s.win.invoke_s_action(what.into(), row.parse().unwrap_or(0));
                     }
                 }
                 a.tick();
@@ -3090,6 +3187,9 @@ impl App {
                 ui.set_starting(blank);
             }
             if ui.get_load() != load {
+                if ui.get_load().modal && !load.modal {
+                    watch_load_gone();
+                }
                 ui.set_load(load.clone());
             }
         }
@@ -3315,7 +3415,7 @@ impl App {
             ),
             (
                 Popup::PasteCart(p, r, c),
-                name("Paste Cart", "Paste cart"),
+                name("Paste Tile", "Paste tile"),
                 self.clipboard.is_some(),
             ),
             (Popup::Separator, String::new(), false),
@@ -3490,7 +3590,11 @@ impl App {
             .map(|(i, text)| PopupRow {
                 id: i as i32,
                 text,
-                enabled: true,
+                // A letter not set up here is never chosen (owner, 2026-12-19); the
+                // tile's own stays shown, ticked.
+                enabled: i as i32 == current
+                    || field != "output"
+                    || self.core.output_set_up(i),
                 checked: i as i32 == current,
             })
             .collect();
@@ -3578,7 +3682,7 @@ impl App {
             Popup::Separator => {}
             Popup::Grid(page, r, c, _) => intents.push(Intent::ResizePage(page, r, c)),
             Popup::PageSettings => {
-                self.open_session_settings(Some(3));
+                self.open_settings(Some(4));
             }
             Popup::Choice(field, i) => {
                 self.qe_choice(field, i as i32, intents);
@@ -3708,7 +3812,7 @@ impl App {
         // not passed to triggers there.
         if self.edit_mode
             && self.quick_edit.is_none()
-            && self.dialog.is_none()
+            && self.no_dialog_up()
             && !command
             && !typing
         {
@@ -3733,6 +3837,29 @@ impl App {
                 {
                     self.open_quick_edit(id, idx as i32);
                 }
+                return;
+            }
+        }
+        // Outside Edit mode, with Step to next in use, the arrows move its border (D-77):
+        // Left and Right back or on a tile, Up and Down a row.
+        // An arrow that is a tile's or Step to next's own trigger plays instead, as the
+        // Windows hook would have it; releases always go on.
+        if !self.edit_mode
+            && self.quick_edit.is_none()
+            && self.no_dialog_up()
+            && !command
+            && pressed
+            && !learning
+            && !keys::code_name(code).is_some_and(|n| self.key_bound(&n))
+        {
+            let moved = match code {
+                KeyCode::ArrowLeft => self.lock().step_move(-1),
+                KeyCode::ArrowRight => self.lock().step_move(1),
+                KeyCode::ArrowUp => self.lock().step_move_row(false),
+                KeyCode::ArrowDown => self.lock().step_move_row(true),
+                _ => false,
+            };
+            if moved {
                 return;
             }
         }
@@ -3795,7 +3922,7 @@ impl App {
                 .filter(|s| window::is_key(s.win.window()))
             {
                 // As its close button: edits not kept are asked about.
-                if s.changed() {
+                if s.changed() || self.setup_bindings_changed() {
                     self.setup_close_ask = true;
                 } else {
                     self.close_setup(false, intents);
@@ -4020,7 +4147,7 @@ impl App {
                     }
                 }
             }
-            Cmd::ToggleEditMode => self.edit_mode = !self.edit_mode,
+            Cmd::ToggleEditMode => self.toggle_edit_mode(),
             Cmd::AddPage => intents.push(Intent::AddPage),
             // Delete Page… asks first.
             Cmd::RemovePage => self.delete_page = Some(snap.page),
@@ -4085,16 +4212,27 @@ impl App {
             }
             // Windows not in this interface yet (their menu items are disabled).
             Cmd::Settings => self.open_settings(None),
-            Cmd::Outputs => self.open_settings(Some(1)),
-            Cmd::ProjectSettings => self.open_session_settings(None),
-            Cmd::PageSettings => self.open_session_settings(Some(3)),
+            Cmd::Outputs => self.open_settings(Some(2)),
+            Cmd::ProjectSettings => self.open_settings(Some(1)),
+            Cmd::PageSettings => self.open_settings(Some(4)),
             Cmd::SpeedBar => {
                 if let Some(id) = sel {
                     self.open_speed_bar(id);
                 }
             }
             Cmd::ShowLog => self.open_playout_log(),
-            Cmd::ReassignOutputs => self.open_session_settings(Some(4)),
+            Cmd::ReassignOutputs => {
+                self.open_settings(Some(2));
+                if let Some(s) = &self.session_settings {
+                    s.win.invoke_s_action("move-open".into(), 0);
+                }
+            }
+            Cmd::MoveGroupTiles => {
+                self.open_settings(Some(5));
+                if let Some(s) = &self.session_settings {
+                    s.win.invoke_s_action("gmove-open".into(), 0);
+                }
+            }
             // Handled by `apply_common`.
             _ => {}
         }
@@ -4149,7 +4287,7 @@ impl App {
             return;
         };
         if let Some(s) = &self.setup {
-            if s.id == id || s.changed() {
+            if s.id == id || self.setup_edited() {
                 let _ = s.win.show();
                 return;
             }
@@ -4177,8 +4315,8 @@ impl App {
         let Some(win) = created else {
             log_info("Cart Setup could not be created; main window re-enabled");
             self.core.hold_error(
-                "Cart Setup could not be opened",
-                "Cart Setup could not be opened. The main window is available as usual.".into(),
+                "Tile setup could not be opened",
+                "Tile setup could not be opened. The main window is available as usual.".into(),
             );
             return;
         };
@@ -4192,8 +4330,8 @@ impl App {
         if win.show().is_err() {
             log_info("Cart Setup could not be shown; main window re-enabled");
             self.core.hold_error(
-                "Cart Setup could not be opened",
-                "Cart Setup could not be opened. The main window is available as usual.".into(),
+                "Tile setup could not be opened",
+                "Tile setup could not be opened. The main window is available as usual.".into(),
             );
             return;
         }
@@ -4214,9 +4352,11 @@ impl App {
         // counts as drawn.
         let frames = REPORTS_FRAMES.load(Ordering::Relaxed);
         if test_fail != "hang" {
+            let trail = Trail::new(&win);
             let _ = win.window().set_rendering_notifier(move |state, _| {
                 if matches!(state, slint::RenderingState::AfterRendering) {
                     seen.set(true);
+                    trail.frame();
                 }
                 if matches!(state, slint::RenderingState::AfterRendering) && stage == 2 {
                     let (me, weak) = (me.clone(), weak.clone());
@@ -4292,6 +4432,7 @@ impl App {
         });
         let mut setup = cartsetup::Setup::new(win, cart);
         setup.undo_mark = undo_mark;
+        setup.bindings = self.lock().bindings_for(id).into_iter().cloned().collect();
         self.setup = Some(setup);
         main_off.armed = false;
     }
@@ -4317,8 +4458,8 @@ impl App {
         }
         self.publish_tools();
         self.core.hold_error(
-            "Cart Setup did not open",
-            "Cart Setup did not open in time. The main window is available as usual.".into(),
+            "Tile setup did not open",
+            "Tile setup did not open in time. The main window is available as usual.".into(),
         );
     }
 
@@ -4364,6 +4505,22 @@ impl App {
 
     /// Closes Cart Setup: `keep` replaces the cart with the draft (one undo step),
     /// otherwise the draft is dropped and an audition stops.
+    /// Tile setup has edits Cancel would drop: its draft, or a key or note learned or
+    /// cleared there.
+    fn setup_edited(&self) -> bool {
+        self.setup.as_ref().is_some_and(|s| s.changed()) || self.setup_bindings_changed()
+    }
+
+    fn setup_bindings_changed(&self) -> bool {
+        let Some(s) = &self.setup else { return false };
+        let key = |b: &bubble_project::Binding| (b.id, b.source.clone(), b.action);
+        let mut now: Vec<_> = self.lock().bindings_for(s.id).into_iter().map(key).collect();
+        let mut was: Vec<_> = s.bindings.iter().map(key).collect();
+        now.sort_by_key(|k| k.0);
+        was.sort_by_key(|k| k.0);
+        now != was
+    }
+
     fn close_setup(&mut self, keep: bool, intents: &mut Vec<Intent>) {
         // OK with a play delay that cannot be used: Cart Setup stays, showing why.
         if keep && self.setup.as_ref().is_some_and(|s| s.delay_error.is_some()) {
@@ -4388,6 +4545,7 @@ impl App {
         if !keep && s.replaced {
             // The old file back; what played was the new one.
             if playing {
+                log_info("Tile setup stopped the cart: closed with its file replaced");
                 intents.push(Intent::KillCart(s.id));
             }
             let mut c = self.lock();
@@ -4395,12 +4553,18 @@ impl App {
                 c.undo();
             }
         } else if paused {
+            log_info("Tile setup stopped the cart: closed while it was held paused");
             intents.push(Intent::KillCart(s.id));
         } else if !keep {
             s.restore_live(&snap, intents);
         }
         if snap.learning.is_some_and(|l| l.cart == s.id) {
             intents.push(Intent::CancelLearn);
+        }
+        // Learn and ✕ went straight to the session: Cancel takes them back (B-108).
+        // Not when a session coming in closed it: these belong to the old one.
+        if !keep && !self.core.session_loading() {
+            intents.push(Intent::RestoreBindings(s.id, s.bindings.clone()));
         }
         if self.picker_setup {
             self.picker.close();
@@ -4440,8 +4604,17 @@ impl App {
 
     // ---- Settings and Session Settings ----
 
-    /// Opens Settings (this computer), at a section if given, or brings it to the front.
+    /// Opens Settings at a page if given (0 Appearance, 1 Playback, 2 Audio, 3 Controllers, 4 Pages,
+    /// 5 Groups, 6 Session), or brings it to the
+    /// front. One window for this computer's settings and the session's (D-74): it
+    /// opens at 920 × 620 with its title bar, smaller on a smaller screen, and keeps the
+    /// main window off until it closes.
     fn open_settings(&mut self, section: Option<i32>) {
+        // Quick edit closes behind Settings: what Settings changes (outputs, groups)
+        // would not show in it until reopened (owner, 2026-12-19).
+        if self.quick_edit.is_some() {
+            self.close_quick_edit();
+        }
         if let Some(s) = &self.settings {
             if let Some(i) = section {
                 s.win.set_section(i);
@@ -4452,6 +4625,7 @@ impl App {
         let (Ok(win), Some(ui)) = (crate::SettingsWindow::new(), self.ui.upgrade()) else {
             return;
         };
+        Trail::attach(&win);
         settings::share_theme!(ui, win);
         win.set_window_icon(window::icon());
         if let Some(i) = section {
@@ -4459,24 +4633,94 @@ impl App {
         }
         window::remember_menu();
         wire_settings(&win, &self.me);
+        wire_session_settings(&win, &self.me);
         self.core.scan_devices();
+        let snap = self.core.snapshot();
+        let mut ss = settings::SessionSettings::new(win.clone_strong());
+        ss.set_outputs(self.core.prefs.effective_outputs());
+        ss.show(&snap);
         let mut s = settings::Settings::new(win, &self.core);
-        s.show(&self.core);
-        // As tall as the General page (which fits the others, Audio with one output
-        // included); a taller page scrolls. Centred on the screen every time; nothing
-        // about its size or place is kept (owner, 2026-11-28).
-        // Measured at its own width, so wrapped notes count their lines.
-        s.win.window().set_size(slint::LogicalSize::new(640.0, 500.0));
-        let was = s.win.get_section();
-        s.win.set_section(0);
-        let general = s.win.get_wanted();
-        s.win.set_section(was);
-        let h = window::settings_height(ui.window(), general, 500.0);
-        s.win.window().set_size(slint::LogicalSize::new(640.0, h));
-        window::centre_on_screen(s.win.window(), ui.window(), 640.0, h);
-        let _ = s.win.show();
+        s.show(&self.core, &snap);
+        // 920 × 620 with the title bar (owner, 2026-12-17), never kept; a long page
+        // scrolls. Centred on the screen every time.
+        const TITLE: f32 = 32.0;
+        const W: f32 = 920.0;
+        let h = window::settings_height(ui.window(), 620.0 - TITLE, 620.0 - TITLE);
+        s.win.window().set_size(slint::LogicalSize::new(W, h));
+        window::centre_on_screen(s.win.window(), ui.window(), W, h);
+        if let Err(e) = s.win.show() {
+            // As Tile setup: no window, so the main window stays on.
+            log_info(&format!("Settings could not be shown: {e}"));
+            self.core.hold_error(
+                "Settings did not open",
+                "Settings could not be opened. The main window is available as usual.".into(),
+            );
+            return;
+        }
         window::finish_fixed_tool(&s.win, &ui);
+        // The main window stays off while Settings is open (as for Cart Setup); hot
+        // keys and MIDI still play, as from every window (D-56).
+        window::set_enabled(ui.window(), false);
+        // Watchdog, as Tile setup's: a window Windows could not make leaves `show` none the
+        // wiser (B-114: no window could be made after 1.5 h of the soak), and the main
+        // window would stay off with no Settings to close. Given up if its window still
+        // does not exist at 3 s and again 1 s later.
+        self.settings_seq += 1;
+        let seq = self.settings_seq;
+        let (weak, me) = (s.win.as_weak(), self.me.clone());
+        let stuck =
+            move || weak.upgrade().is_some_and(|w| w.window().with_winit_window(|_| ()).is_none());
+        slint::Timer::single_shot(Duration::from_secs(3), move || {
+            if !stuck() {
+                return;
+            }
+            slint::Timer::single_shot(Duration::from_secs(1), move || {
+                if stuck() && let Some(app) = me.upgrade() {
+                    let _ = with(&app, move |a| a.give_up_settings(seq));
+                }
+            });
+        });
         self.settings = Some(s);
+        self.session_settings = Some(ss);
+    }
+
+    /// No alert is up. One that is due but could not be shown (its prompt waits to be
+    /// tried again) counts as none, the quit and close questions included: keys must
+    /// not go dead with nothing on screen.
+    fn no_dialog_up(&self) -> bool {
+        self.alerts.waiting()
+            || (self.dialog.is_none()
+                && !self.confirm_close
+                && !self.confirm_quit
+                && !self.setup_close_ask)
+    }
+
+    /// Settings did not open in time: drops it and turns the main window back on, with a
+    /// note for the next quiet moment. Changes not applied go with it.
+    fn give_up_settings(&mut self, seq: u64) {
+        if self.settings_seq != seq || self.settings.is_none() {
+            return;
+        }
+        log_info("Settings didn't open in 4 s; main window re-enabled");
+        if let Some(s) = self.settings.take() {
+            let _ = s.win.hide();
+        }
+        self.session_settings = None;
+        // As a normal close: no test, Learn or typing outlives Settings.
+        self.lock().stop_output_test();
+        self.lock().learn_step(None);
+        self.not_typing();
+        if let Some(ui) = self.ui.upgrade() {
+            window::set_enabled(ui.window(), true);
+            window::focus(ui.window());
+            ui.set_blocked(false);
+            window::sync_pointer(&ui);
+        }
+        self.publish_tools();
+        self.core.hold_error(
+            "Settings did not open",
+            "Settings did not open in time. The main window is available as usual.".into(),
+        );
     }
 
     /// Opens the Playout Log, or brings it to the front.
@@ -4505,6 +4749,7 @@ impl App {
         let (Ok(win), Some(ui)) = (crate::PlayoutLogWindow::new(), self.ui.upgrade()) else {
             return;
         };
+        Trail::attach(&win);
         settings::share_theme!(ui, win);
         win.set_window_icon(window::icon());
         window::remember_menu();
@@ -4546,6 +4791,7 @@ impl App {
         let (Ok(win), Some(ui)) = (crate::SpeedBarWindow::new(), self.ui.upgrade()) else {
             return;
         };
+        Trail::attach(&win);
         if self.speed_bars.len() >= speedbar::MAX_OPEN {
             let old = self.speed_bars.remove(0);
             let _ = old.win.hide();
@@ -4570,49 +4816,26 @@ impl App {
         self.speed_bars.push(b);
     }
 
-    /// Opens Session Settings, at a section if given, or brings it to the front.
-    fn open_session_settings(&mut self, section: Option<i32>) {
-        if let Some(s) = &self.session_settings {
-            if let Some(i) = section {
-                s.win.set_section(i);
-            }
-            let _ = s.win.show();
-            return;
-        }
-        let (Ok(win), Some(ui)) = (crate::SessionSettingsWindow::new(), self.ui.upgrade()) else {
-            return;
-        };
-        settings::share_theme!(ui, win);
-        win.set_window_icon(window::icon());
-        if let Some(i) = section {
-            win.set_section(i);
-        }
-        window::remember_menu();
-        wire_session_settings(&win, &self.me);
-        let mut s = settings::SessionSettings::new(win);
-        s.set_outputs(self.core.prefs.effective_outputs());
-        s.show(&self.core.snapshot());
-        // As Settings: as tall as its first page, the rest scroll, centred each time.
-        s.win.window().set_size(slint::LogicalSize::new(660.0, 624.0));
-        let was = s.win.get_section();
-        s.win.set_section(0);
-        let general = s.win.get_wanted();
-        s.win.set_section(was);
-        let h = window::settings_height(ui.window(), general, 624.0);
-        s.win.window().set_size(slint::LogicalSize::new(660.0, h));
-        window::centre_on_screen(s.win.window(), ui.window(), 660.0, h);
-        let _ = s.win.show();
-        window::finish_fixed_tool(&s.win, &ui);
-        self.session_settings = Some(s);
-    }
-
-    /// The close button of Settings (`session` false) or Session Settings. Outputs not
-    /// applied are dropped.
-    fn close_tool(&mut self, session: bool) {
-        if session {
-            self.session_settings = None;
-        } else if self.settings.take().is_some() {
+    /// Settings is closing (its close button, Ctrl+W). Outputs not applied are
+    /// dropped; the main window and the triggers come back.
+    fn close_tool(&mut self, _session: bool) {
+        self.session_settings = None;
+        if self.settings.take().is_some() {
             self.core.save_prefs();
+            // A test runs only while Settings is open (D-75).
+            if self.lock().output_test().is_some() {
+                bubble_core::log::info("Output test stopped: Settings closed");
+            }
+            self.lock().stop_output_test();
+        }
+        // A Learn for Step to next's Play or Reset ends with Settings, so the next key
+        // in the show plays as usual.
+        self.lock().learn_step(None);
+        if let Some(ui) = self.ui.upgrade() {
+            // Back to the main window first: Windows would otherwise bring forward
+            // whatever was behind Bubble.
+            window::set_enabled(ui.window(), true);
+            window::focus(ui.window());
         }
         self.not_typing();
     }
@@ -4849,6 +5072,8 @@ impl App {
             Some(Dialog::NewSession)
         } else if self.delete_page.is_some() {
             Some(Dialog::DeletePage)
+        } else if self.delete_group.is_some() {
+            Some(Dialog::DeleteGroup)
         } else if self.clean_up.is_some() {
             Some(Dialog::CleanUp)
         } else if self.clear_log {
@@ -4938,6 +5163,11 @@ impl App {
         }
         let d = self.current_dialog(quiet);
         self.dialog = d;
+        // The alert that could not be shown is no longer due (answered another way, or
+        // another dialog's turn): keys follow the dialog again.
+        if self.alerts.waiting() && d != self.alert_for {
+            self.alerts.forget_failure();
+        }
         let busy = self.alerts.is_open() || self.save_open || self.core.files.is_open();
         // New Session, Save As, Import: the system Save panel.
         if d == Some(Dialog::NewSession) {
@@ -5023,8 +5253,8 @@ impl App {
                     title: format!("{quit} BubbleWorks?"),
                     info: match playing {
                         0 => String::new(),
-                        1 => "1 cart is playing and will stop.".into(),
-                        n => format!("{n} carts are playing and will stop."),
+                        1 => "1 tile is playing and will stop.".into(),
+                        n => format!("{n} tiles are playing and will stop."),
                     },
                     buttons: buttons(&[quit.into(), "Cancel".into()]),
                     // Nothing will be lost: Bubble's logo, not a warning sign. Carts
@@ -5057,8 +5287,8 @@ impl App {
                     .count();
                 let playing = match playing {
                     0 => String::new(),
-                    1 => "1 cart is playing and will stop.".into(),
-                    n => format!("{n} carts are playing and will stop."),
+                    1 => "1 tile is playing and will stop.".into(),
+                    n => format!("{n} tiles are playing and will stop."),
                 };
                 Alert {
                     title,
@@ -5117,7 +5347,7 @@ impl App {
                     .unwrap_or_default();
                 Alert {
                     title: format!("Import \u{201c}{n}\u{201d}?"),
-                    info: "Add its carts to the open session, or start a new session from it."
+                    info: "Add its tiles to the open session, or start a new session from it."
                         .into(),
                     buttons: buttons(&[
                         name("Add to This Session", "Add to this session"),
@@ -5150,7 +5380,7 @@ impl App {
             }
             Dialog::Start => Alert {
                 title: "Start with a session".into(),
-                info: "BubbleWorks keeps its carts and audio in a session. Create a new one, or \
+                info: "BubbleWorks keeps its tiles and audio in a session. Create a new one, or \
                        open one you already have."
                     .into(),
                 buttons: vec![
@@ -5170,7 +5400,7 @@ impl App {
                     .unwrap_or_default();
                 Alert {
                     title: format!("Keep the changes to \u{201c}{n}\u{201d}?"),
-                    info: "You changed this cart\u{2019}s setup and have not pressed OK.".into(),
+                    info: "You changed this tile\u{2019}s setup and have not pressed OK.".into(),
                     buttons: vec!["Keep".into(), "Cancel".into(), "Discard".into()],
                     destructive: Some(2),
                     ..Default::default()
@@ -5233,7 +5463,26 @@ impl App {
                     .unwrap_or_default();
                 Alert {
                     title: format!("Delete the page \u{201c}{n}\u{201d}?"),
-                    info: "Its carts are deleted with it. You can undo this.".into(),
+                    info: "Its tiles are deleted with it. You can undo this.".into(),
+                    buttons: buttons(&["Delete".into(), "Cancel".into()]),
+                    destructive: Some(0),
+                    ..Default::default()
+                }
+            }
+            Dialog::DeleteGroup => {
+                let row = self
+                    .delete_group
+                    .and_then(|id| snap.project.groups.iter().position(|g| g.id == id))
+                    .unwrap_or(0);
+                let (g, n) = snap.project.groups.get(row).map_or((String::new(), 0), |g| {
+                    let n = snap.project.carts().filter(|(_, c)| c.cart.group == Some(g.id)).count();
+                    let g = if g.name.is_empty() { format!("Group {}", row + 1) } else { g.name.clone() };
+                    (g, n)
+                });
+                let tiles = if n == 1 { "Its tile".to_string() } else { format!("Its {n} tiles") };
+                Alert {
+                    title: format!("Delete the group \u{201c}{g}\u{201d}?"),
+                    info: format!("{tiles} will then belong to no group. You can undo this."),
                     buttons: buttons(&["Delete".into(), "Cancel".into()]),
                     destructive: Some(0),
                     ..Default::default()
@@ -5554,6 +5803,19 @@ impl App {
                         .map_or(0, |s| window::hwnd(s.win.window()));
                     self.core
                         .recycle_unused(files.into_iter().map(|(p, _)| p).collect(), owner);
+                }
+            }
+            (Dialog::DeleteGroup, i) => {
+                if let Some(id) = self.delete_group.take()
+                    && i == 0
+                    && self.settings.is_some()
+                {
+                    let snap = self.core.snapshot();
+                    let mut groups = snap.project.groups.clone();
+                    if let Some(row) = groups.iter().position(|g| g.id == id) {
+                        groups.remove(row);
+                        intents.push(Intent::SetGroups(groups));
+                    }
                 }
             }
             (Dialog::DeletePage, i) => {
@@ -5928,26 +6190,38 @@ fn open_acknowledgements() {
     }
 }
 
-#[cfg(test)]
-mod dashed_square_tests {
-    use super::dashed_square;
-
-    /// Each quarter of the outline holds the same whole number of dashes, so the corners
-    /// match and the pattern closes without a seam.
-    #[test]
-    fn dashes_divide_into_four_equal_quarters() {
-        for side in [44.0, 56.0, 68.0] {
-            let path = dashed_square(side);
-            let dashes = path.matches('M').count();
-            assert_eq!(dashes % 4, 0, "{side}: {dashes} dashes");
-            if let Ok(dir) = std::env::var("BUBBLE_DASH_SVG") {
-                let svg = format!(
-                    "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{w}' viewBox='0 0 {side} {side}'><rect width='100%' height='100%' fill='white'/><path d='{path}' stroke='black' stroke-width='1' fill='none'/></svg>",
-                    w = side * 8.0
-                );
-                std::fs::write(format!("{dir}/dash-{side}.svg"), svg).unwrap();
-            }
+/// The unused audio files row: "12 files, 340 MB", "Counting…" or "None", and whether
+/// Clean up… has anything to do.
+fn unused_text(state: Option<&UnusedState>) -> (String, bool) {
+    match state {
+        None | Some(UnusedState::Counting) => ("Counting\u{2026}".into(), false),
+        Some(UnusedState::Counted(u)) if u.files.is_empty() => ("None".into(), false),
+        Some(UnusedState::Counted(u)) => {
+            let n = u.files.len();
+            let what = if n == 1 { "file" } else { "files" };
+            (format!("{n} {what}, {}", size_text(u.bytes)), true)
         }
+        Some(UnusedState::Failed(e)) => (
+            format!("Could not check: {}", e.lines().next().unwrap_or_default()),
+            false,
+        ),
+    }
+}
+
+/// A file size as people read it: "820 KB", "4.2 MB", "340 MB", "1.3 GB".
+fn size_text(bytes: u64) -> String {
+    let b = bytes as f64;
+    let (v, unit) = if b >= 1e9 {
+        (b / 1e9, "GB")
+    } else if b >= 1e6 {
+        (b / 1e6, "MB")
+    } else {
+        (b / 1e3, "KB")
+    };
+    if v < 10.0 && unit != "KB" {
+        format!("{v:.1} {unit}")
+    } else {
+        format!("{:.0} {unit}", v.max(if bytes > 0 { 1.0 } else { 0.0 }))
     }
 }
 
@@ -5993,41 +6267,5 @@ mod wake_tests {
         let t = time_to_change(&rt(50.05, 100.0), 500, 3.0).1;
         assert!(t <= 0.2 + 1e-3, "{t}");
         assert!(t > 0.0);
-    }
-}
-
-
-/// The unused audio files row: "12 files, 340 MB", "Counting…" or "None", and whether
-/// Clean up… has anything to do.
-fn unused_text(state: Option<&UnusedState>) -> (String, bool) {
-    match state {
-        None | Some(UnusedState::Counting) => ("Counting\u{2026}".into(), false),
-        Some(UnusedState::Counted(u)) if u.files.is_empty() => ("None".into(), false),
-        Some(UnusedState::Counted(u)) => {
-            let n = u.files.len();
-            let what = if n == 1 { "file" } else { "files" };
-            (format!("{n} {what}, {}", size_text(u.bytes)), true)
-        }
-        Some(UnusedState::Failed(e)) => (
-            format!("Could not check: {}", e.lines().next().unwrap_or_default()),
-            false,
-        ),
-    }
-}
-
-/// A file size as people read it: "820 KB", "4.2 MB", "340 MB", "1.3 GB".
-fn size_text(bytes: u64) -> String {
-    let b = bytes as f64;
-    let (v, unit) = if b >= 1e9 {
-        (b / 1e9, "GB")
-    } else if b >= 1e6 {
-        (b / 1e6, "MB")
-    } else {
-        (b / 1e3, "KB")
-    };
-    if v < 10.0 && unit != "KB" {
-        format!("{v:.1} {unit}")
-    } else {
-        format!("{:.0} {unit}", v.max(if bytes > 0 { 1.0 } else { 0.0 }))
     }
 }

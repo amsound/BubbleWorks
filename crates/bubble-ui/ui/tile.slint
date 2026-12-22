@@ -77,6 +77,8 @@ export struct Tile {
     state: CartState,
     selected: bool,
     learning: bool,
+    // The tile Step to next plays next: the playing ring in white (D-77).
+    step-next: bool,
     // A control button (STOP GROUP, STOP PAGE, STOP ALL).
     control: bool,
     // Shown after a moment's hover (why the output is rerouted).
@@ -628,8 +630,11 @@ export component TileView inherits Rectangle {
     }
 
     // ---- state: the ring inside the edge, and the progress bar inside the ring ----
-    if root.playing: StateRing {
-        colour: root.state-color;
+    // Step to next's mark is the same ring in white, and stays white while it plays.
+    // Show mode only: Edit mode has its selection instead (the two follow each other).
+    property <bool> step-mark: tile.step-next && !root.edit-mode;
+    if root.playing || root.step-mark: StateRing {
+        colour: root.step-mark ? #ffffff : root.state-color;
         keyline: root.keyline;
         k: root.k;
         band: root.band;

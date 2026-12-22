@@ -38,6 +38,26 @@ pub struct Alerts {
     tx: Sender<usize>,
     rx: Receiver<usize>,
     open: bool,
+    /// An alert that could not be shown is tried again from then, not every frame.
+    not_before: Option<std::time::Instant>,
+    /// The last alert could not be shown and waits to be tried again.
+    failing: bool,
+}
+
+/// The answer when an alert could not be shown at all: no button was chosen, so its
+/// prompt stays and is shown again later. Answering a button instead could make a
+/// choice nobody made (Discard on the recovery alert deletes the autosave).
+const NOT_SHOWN: usize = usize::MAX;
+
+/// Set while alerts cannot be shown, so the log says so once, not every 2 s.
+static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Logs why an alert could not be shown, the first time in a row.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn log_not_shown(why: &str) {
+    if !FAILING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        bubble_core::log::info(&format!("an alert could not be shown ({why}); trying again every 2 s"));
+    }
 }
 
 impl Alerts {
@@ -47,11 +67,14 @@ impl Alerts {
             tx,
             rx,
             open: false,
+            not_before: None,
+            failing: false,
         }
     }
 
+    /// Open, or waiting a moment to try again after one could not be shown.
     pub fn is_open(&self) -> bool {
-        self.open
+        self.open || self.not_before.is_some_and(|t| std::time::Instant::now() < t)
     }
 
     /// Shows `alert` over `window`; `wake` is called when it is answered.
@@ -74,7 +97,30 @@ impl Alerts {
     pub fn poll(&mut self) -> Option<usize> {
         let i = self.rx.try_recv().ok()?;
         self.open = false;
+        if i == NOT_SHOWN {
+            self.not_before = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            self.failing = true;
+            return None;
+        }
+        self.failing = false;
+        if FAILING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            bubble_core::log::info("alerts can be shown again");
+        }
         Some(i)
+    }
+
+    /// The alert that could not be shown is no longer due: the next one is tried at
+    /// once (no 2 s wait with keys shut and nothing on screen). The log flag stays, so
+    /// a further failure is not logged again.
+    pub fn forget_failure(&mut self) {
+        self.failing = false;
+        self.not_before = None;
+    }
+
+    /// An alert is due but could not be shown, and nothing is on screen: hot keys and
+    /// the keyboard go on as if no alert were up, rather than going dead unseen.
+    pub fn waiting(&self) -> bool {
+        self.failing && !self.open
     }
 }
 
@@ -95,7 +141,7 @@ mod platform {
     pub fn show(alert: Alert, _window: &slint::Window, done: Done) {
         dispatch2::DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
-                return done(alert.buttons.len().saturating_sub(1));
+                return done(super::NOT_SHOWN);
             };
             let a = NSAlert::new(mtm);
             a.setMessageText(&NSString::from_str(&alert.title));
@@ -151,10 +197,24 @@ mod platform {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => 0,
         };
-        std::thread::Builder::new()
+        // Shared with the thread: if it can't start, the alert is not answered (its
+        // prompt is shown again a little later).
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+        let theirs = done.clone();
+        let started = std::thread::Builder::new()
             .name("bubble-alert".into())
-            .spawn(move || done(run(&alert, hwnd as HWND)))
-            .expect("spawn alert thread");
+            .spawn(move || {
+                let answer = run(&alert, hwnd as HWND);
+                if let Some(d) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    d(answer);
+                }
+            });
+        if let Err(e) = started {
+            super::log_not_shown(&format!("its thread could not start: {e}"));
+            if let Some(d) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                d(super::NOT_SHOWN);
+            }
+        }
     }
 
     /// TaskDialog lives in Common Controls 6, which the .exe's manifest asks for. Without
@@ -276,6 +336,12 @@ mod platform {
             MB_ICONWARNING
         };
         let r = unsafe { MessageBoxW(parent, text.as_ptr(), caption.as_ptr(), kind | icon) };
+        // 0: the box could not be shown (out of memory or handles). No button was
+        // chosen; answering one could make a choice nobody made.
+        if r == 0 {
+            super::log_not_shown("the message box failed");
+            return super::NOT_SHOWN;
+        }
         ids.iter()
             .position(|&id| id == r)
             .or(cancel)

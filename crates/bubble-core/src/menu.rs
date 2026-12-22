@@ -12,7 +12,7 @@ use bubble_control::AttrSet;
 use crate::app::{Core, Snapshot};
 use crate::prefs::Appearance;
 
-/// Output level presets offered in the Session menu (dB).
+/// Output level presets offered in the Audio menu (dB).
 pub const OUTPUT_LEVELS: [i32; 7] = [0, -3, -6, -10, -12, -15, -20];
 
 /// What Edit ▸ Paste Attributes copies.
@@ -94,15 +94,16 @@ pub enum Cmd {
     StopAll,
     StopPage,
     StopAllNow,
-    /// Audio ▸ Outputs… window (the Settings window's Audio section, where there is one).
+    /// Audio ▸ Audio Settings…: the Settings window at its Audio page.
     Outputs,
     /// This machine's settings (Bubble ▸ Settings… on a Mac, File ▸ Settings… elsewhere).
     Settings,
     /// Edit ▸ Grid Size: the current page's rows and columns.
     GridSize(u16, u16),
+    /// Tile ▸ Move Tiles to Output…: Settings' Audio page with Move tiles open.
     ReassignOutputs,
-    MidiEnabled,
-    MidiAllPorts,
+    /// Tile ▸ Move Tiles to Group…: Settings' Groups page with Move tiles open.
+    MoveGroupTiles,
     MidiPort(String),
     RescanMidi,
     MouseToggle,
@@ -126,7 +127,7 @@ pub enum Cmd {
     OutputLevel(i32),
     ProjectSettings,
     RevealSession,
-    /// Session ▸ Restore from Backup ▸ that version (see [`Core::backup_versions`]).
+    /// File ▸ Restore from Backup ▸ that version (see [`Core::backup_versions`]).
     RestoreBackup(usize),
     /// Settings: whether double-clicking a .bubble file opens Bubble.
     OpenBubbleFiles,
@@ -235,7 +236,7 @@ pub struct MenuState {
 }
 
 /// A label in this platform's style: as written (Title Case) on a Mac, sentence case
-/// elsewhere ("Stop all now", "Reassign cart outputs…"). Acronyms (MIDI, CSV), single
+/// elsewhere ("Stop all now", "Move tiles between outputs…"). Acronyms (MIDI, CSV), single
 /// letters (Output A) and names (Bubble) keep their capitals.
 pub fn t(label: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -281,6 +282,18 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         .enumerate()
         .map(|(i, p)| Item::action(p.display().to_string(), Cmd::OpenRecent(i)))
         .collect();
+    let today = jiff::Zoned::now().date();
+    let mut backups: Vec<Item> = core
+        .backup_versions
+        .iter()
+        .enumerate()
+        .map(|(i, (_, time))| {
+            Item::action(crate::backups::label(*time, today), Cmd::RestoreBackup(i))
+        })
+        .collect();
+    if backups.is_empty() {
+        backups.push(Item::action(t("No backups yet"), Cmd::RestoreBackup(0)).enabled(false));
+    }
     let mut file = vec![
         Item::action(t("New Session…"), Cmd::New).accel("CmdOrCtrl+N"),
         Item::action(t("Open…"), Cmd::Open).accel("CmdOrCtrl+O"),
@@ -288,6 +301,8 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
     if !recent.is_empty() {
         file.push(Item::sub(t("Open Recent"), recent));
     }
+    // The session's settings are in Settings (D-74); its backups live here.
+    file.push(Item::sub(t("Restore from Backup"), backups));
     file.extend([
         Item::Separator,
         Item::action(t("Close Session"), Cmd::CloseSession)
@@ -332,13 +347,13 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             .accel("CmdOrCtrl+Shift+Z")
             .enabled(snap.can_redo),
         Item::Separator,
-        Item::action(t("Cut Cart"), Cmd::Cut)
+        Item::action(t("Cut Tile"), Cmd::Cut)
             .accel("CmdOrCtrl+X")
             .enabled(has_sel),
-        Item::action(t("Copy Cart"), Cmd::Copy)
+        Item::action(t("Copy Tile"), Cmd::Copy)
             .accel("CmdOrCtrl+C")
             .enabled(has_sel),
-        Item::action(t("Paste Cart"), Cmd::Paste)
+        Item::action(t("Paste Tile"), Cmd::Paste)
             .accel("CmdOrCtrl+V")
             .enabled(core.clipboard.is_some() && st.paste_target.is_some()),
         {
@@ -363,10 +378,10 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
                 ],
             )
         },
-        Item::action(t("Duplicate Cart"), Cmd::DuplicateCart)
+        Item::action(t("Duplicate Tile"), Cmd::DuplicateCart)
             .accel("CmdOrCtrl+D")
             .enabled(has_sel),
-        Item::action(t("Clear Cart"), Cmd::ClearCart).enabled(has_sel),
+        Item::action(t("Clear Tile"), Cmd::ClearCart).enabled(has_sel),
     ];
     let machine = core.prefs.machine();
     let level = machine.output_level_db;
@@ -396,8 +411,13 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
     ]);
 
     let cart = vec![
+        // Moving many tiles at once: Settings' two Move tiles dialogs.
+        Item::action(t("Move Tiles to Output…"), Cmd::ReassignOutputs),
+        Item::action(t("Move Tiles to Group…"), Cmd::MoveGroupTiles)
+            .enabled(snap.project.groups.len() > 1),
+        Item::Separator,
         // Edit mode only: Show mode locks editing.
-        Item::action(t("Cart Setup…"), Cmd::AudioSetup)
+        Item::action(t("Tile Setup…"), Cmd::AudioSetup)
             .accel("CmdOrCtrl+I")
             .enabled(has_sel && st.edit_mode),
         Item::action(t("Speed Bar…"), Cmd::SpeedBar)
@@ -444,25 +464,7 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         Item::Separator,
         Item::sub(format!("{} ({level:.0} dB)", t("Output Level")), levels),
         Item::Separator,
-        Item::action(t("Outputs…"), Cmd::Outputs),
-        Item::action(t("Reassign Cart Outputs…"), Cmd::ReassignOutputs),
-    ];
-    let today = jiff::Zoned::now().date();
-    let mut backups: Vec<Item> = core
-        .backup_versions
-        .iter()
-        .enumerate()
-        .map(|(i, (_, time))| {
-            Item::action(crate::backups::label(*time, today), Cmd::RestoreBackup(i))
-        })
-        .collect();
-    if backups.is_empty() {
-        backups.push(Item::action(t("No backups yet"), Cmd::RestoreBackup(0)).enabled(false));
-    }
-    let session = vec![
-        // No shortcut: ⌘, is the Mac's Settings (this computer's), and Windows has none.
-        Item::action(t("Session Settings…"), Cmd::ProjectSettings),
-        Item::sub(t("Restore from Backup"), backups),
+        Item::action(t("Audio Settings…"), Cmd::Outputs),
     ];
     // The current page, in the page tab menu's order (Add first), edited in Edit mode
     // only (Copy works in Show mode too); Edit Mode last.
@@ -488,9 +490,19 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             .accel("CmdOrCtrl+E")
             .check(st.edit_mode),
     ]);
+    // In Settings' order: Appearance, Page Bar Size, Page Bar Position.
     let view = vec![
         Item::sub(
-            "Page Bar Size",
+            "Appearance",
+            APPEARANCES
+                .into_iter()
+                .map(|(n, a)| {
+                    Item::action(t(n), Cmd::Appearance(a)).check(core.prefs.appearance == a)
+                })
+                .collect(),
+        ),
+        Item::sub(
+            t("Page Bar Size"),
             BAR_SIZES
                 .into_iter()
                 .enumerate()
@@ -500,11 +512,11 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
                 .collect(),
         ),
         Item::sub(
-            "Appearance",
-            APPEARANCES
+            t("Page Bar Position"),
+            [("Bottom", false), ("Top", true)]
                 .into_iter()
-                .map(|(n, a)| {
-                    Item::action(t(n), Cmd::Appearance(a)).check(core.prefs.appearance == a)
+                .map(|(n, top)| {
+                    Item::action(n, Cmd::BarTop(top)).check(core.prefs.bar_top == top)
                 })
                 .collect(),
         ),
@@ -535,8 +547,7 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         tops: vec![
             top("File", file),
             top("Edit", edit),
-            top("Session", session),
-            top("Cart", cart),
+            top("Tile", cart),
             top("Audio", audio),
             top("View", view),
             top("Help", help),
@@ -578,21 +589,6 @@ pub fn grid_label(rows: u16, cols: u16) -> String {
     )
 }
 
-/// Buffer sizes offered (frames; `None` = the device's own).
-pub const BUFFER_SIZES: [Option<u32>; 7] = [
-    None,
-    Some(64),
-    Some(128),
-    Some(256),
-    Some(480),
-    Some(512),
-    Some(1024),
-];
-
-pub fn buffer_label(b: Option<u32>) -> String {
-    b.map_or("Device Default".to_string(), |b| format!("{b} frames"))
-}
-
 /// Sample rates offered for every output device.
 pub const SAMPLE_RATES: [u32; 2] = [44_100, 48_000];
 
@@ -617,22 +613,7 @@ pub fn apply_common(
     use bubble_project::{MouseMode as M, Scope as S};
     let mut settings = snap.project.settings.clone();
     match cmd {
-        Cmd::MidiEnabled => {
-            core.prefs.midi_disabled = !core.prefs.midi_disabled;
-            core.reopen_midi();
-        }
-        Cmd::MidiAllPorts => {
-            core.prefs.midi_inputs.clear();
-            core.reopen_midi();
-        }
-        Cmd::MidiPort(name) => {
-            if let Some(i) = core.prefs.midi_inputs.iter().position(|n| n == name) {
-                core.prefs.midi_inputs.remove(i);
-            } else {
-                core.prefs.midi_inputs.push(name.clone());
-            }
-            core.reopen_midi();
-        }
+        Cmd::MidiPort(name) => core.switch_midi(name),
         Cmd::RescanMidi => {
             // Listed again on the helper thread.
             core.reopen_midi();

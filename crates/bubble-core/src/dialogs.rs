@@ -156,15 +156,29 @@ impl FileDialogs {
         let tx = self.tx.clone();
         let busy = self.busy.clone();
         let repaint = self.repaint.clone();
-        thread::Builder::new()
+        // Kept here: if the thread can't start, the dialog counts as cancelled.
+        let (failed_tx, failed_busy, failed_purpose) = (self.tx.clone(), self.busy.clone(), purpose.clone());
+        let started = thread::Builder::new()
             .name("bubble-file-dialog".into())
             .spawn(move || {
-                let paths = block_on(fut);
+                // The dialog's own code can panic here (on Windows, rfd starts a thread of
+                // its own and panics if it can't): the dialog then counts as cancelled,
+                // so file dialogs and alerts are not blocked for the rest of the run.
+                let paths =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(fut)))
+                        .unwrap_or_else(|_| {
+                            crate::log::info("the file dialog failed; counted as cancelled");
+                            Vec::new()
+                        });
                 *busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 let _ = tx.send((purpose, paths));
                 repaint();
-            })
-            .expect("spawn dialog thread");
+            });
+        if let Err(e) = started {
+            crate::log::info(&format!("could not start the file dialog: {e}"));
+            *failed_busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let _ = failed_tx.send((failed_purpose, Vec::new()));
+        }
     }
 
     /// Finished dialogs, with the paths chosen (none when cancelled).

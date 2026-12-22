@@ -235,11 +235,13 @@ fn os_figures() -> Os {
 /// The health line: Windows' figures for this process, and the counts.
 fn health_line(elapsed: Duration, c: Counts, dropouts: u64) -> String {
     let os = os_figures();
+    // Windows and graphics contexts alive now: a closed window's not given back climbs.
+    let live = i_slint_backend_winit::live::counts();
     let mb = |b: u64| (b + (1 << 19)) >> 20;
     format!(
         "soak health: {} elapsed, ws {} MB, private {} MB, handles {}, gdi {}, user {}, threads {}; \
          actions {}, starts {}, saves {}, setup opens {}, undo {}, errors {}, stalls {}, dropouts {}, \
-         ends {}, hotkeys {}",
+         ends {}, hotkeys {}; windows {}, gl surfaces {}, gl contexts made {}",
         hms(elapsed),
         mb(os.working_set),
         mb(os.private),
@@ -257,6 +259,9 @@ fn health_line(elapsed: Duration, c: Counts, dropouts: u64) -> String {
         dropouts,
         c.ends,
         c.keys,
+        live.0,
+        live.1,
+        live.2,
     )
 }
 
@@ -849,13 +854,13 @@ fn do_act(
             true
         }
         Act::SettingsOpen => {
-            let section = s.rng.below(3) as i32;
+            let section = s.rng.below(7) as i32;
             a.open_settings(Some(section));
             s.close_at[3] = Some(Instant::now() + s.rng.secs(5, 15));
             true
         }
         Act::SessionOpen => {
-            a.open_session_settings(None);
+            a.open_settings(Some([1, 4, 5, 6][s.rng.below(4)]));
             s.close_at[4] = Some(Instant::now() + s.rng.secs(5, 15));
             true
         }
@@ -1031,10 +1036,10 @@ fn close_window(a: &mut App, i: &mut Vec<Intent>, s: &mut Soak, w: Win, snap: &S
             a.close_tool(false);
         }
         Win::Session => {
-            if let Some(st) = a.session_settings.take() {
+            if let Some(st) = &a.settings {
                 let _ = st.win.hide();
             }
-            a.not_typing();
+            a.close_tool(true);
         }
     }
 }

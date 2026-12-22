@@ -69,7 +69,7 @@ pub fn channel_choices(
     out
 }
 
-/// "Ch 1–2", as [`OutputPref::channel_text`] says it.
+/// "Ch 1+2", as [`OutputPref::channel_text`] says it.
 pub fn channel_text(first: u16, width: u16) -> String {
     OutputPref {
         device: String::new(),
@@ -103,15 +103,13 @@ pub fn next_free(list: &[OutputPref], devices: &[(String, u16)]) -> Option<Outpu
 /// Old letter → new letter for every output whose letter changes. `origins` gives,
 /// for each new output in order, the place it had among the `old_len` old outputs
 /// (None: added). An output keeps its carts whatever its device or channels become;
-/// carts on a removed output go to Output A.
+/// carts on a removed output stay on its letter, not set up (owner, 2026-12-19: no
+/// delete moves a tile).
 pub fn letter_changes(old_len: usize, origins: &[Option<usize>]) -> HashMap<String, String> {
     (0..old_len)
         .filter_map(|i| {
             let from = bubble_project::output_letter(i);
-            let to = origins.iter().position(|o| *o == Some(i)).map_or_else(
-                || bubble_project::output_letter(0),
-                bubble_project::output_letter,
-            );
+            let to = bubble_project::output_letter(origins.iter().position(|o| *o == Some(i))?);
             (from != to).then(|| (from.to_string(), to.to_string()))
         })
         .collect()
@@ -145,6 +143,8 @@ impl Core {
         if rate != self.prefs.rate() || buffer != self.prefs.buffer_frames {
             return ApplyEffect::StopsAll;
         }
+        // As audio plays them: an output on the test device is where Output A is.
+        let list = &crate::prefs::playing_outputs(list)[..];
         let place = |o: &OutputPref| (o.device.clone(), o.first_channel, o.channels);
         let need = |name: &str| {
             list.iter()
@@ -165,7 +165,7 @@ impl Core {
         let stand_in_taken = self.stand_in_taken(list, &[]);
         let stops: Vec<usize> = self
             .prefs
-            .effective_outputs()
+            .playing_outputs()
             .iter()
             .enumerate()
             .filter(|(i, o)| {
@@ -188,10 +188,10 @@ impl Core {
 
     /// Makes `list` this machine's outputs and restarts audio. `origins` says where
     /// each output of `list` was in the outputs in use (None: added). Letters are
-    /// places in the list, so removing an output changes the letters after it: carts
-    /// follow their output to its new letter, and carts on a removed output go to
-    /// Output A (one undo step). Changing an output's device or channels keeps its
-    /// letter and its carts.
+    /// places in the list. Settings never moves an output to another place (a deleted
+    /// one leaves its letter not set up, D-82), so carts keep their letters; an output
+    /// that did move would take its carts with it (one undo step). Changing an
+    /// output's device or channels keeps its letter and its carts.
     ///
     /// Only devices whose outputs changed are reopened: carts playing on the others
     /// carry on. `restart_all` (the sample rate or buffer changed) reopens every one.
@@ -224,12 +224,18 @@ impl Core {
             let n = self.lock().remap_outputs(&map);
             crate::log::info(&format!("outputs changed: {map:?}; {n} cart(s) updated"));
         }
+        // Places kept at the end hold no letters after them: not saved.
+        let mut list = list;
+        while list.len() > 1 && list.last().is_some_and(|o| o.is_not_set_up()) {
+            list.pop();
+        }
         self.prefs.outputs = list;
         self.prefs.outputs_custom_order = custom_order;
         self.save_prefs();
         if restart_all {
             self.open_audio();
         } else {
+            self.log_test_device();
             self.rebuild_audio(&[], true);
         }
     }
@@ -268,12 +274,31 @@ mod tests {
     }
 
     #[test]
-    fn carts_follow_outputs_and_removed_ones_go_to_a() {
-        // Was A, B, C; now C, A (B removed).
+    fn the_test_device_is_one_pool_of_its_own() {
+        // B-085: outputs on the test device take its 16 channels between them, and
+        // nothing from a real device's.
+        let t = OutputPref::TEST_DEVICE;
+        let list = vec![out("D", 0, 2), out(t, 0, 2), out(t, 2, 2)];
+        let c = channel_choices(&list, 2, t, OutputPref::TEST_DEVICE_CHANNELS);
+        assert_eq!(&c[..3], &[(0, 2, false), (2, 2, true), (4, 2, true)]);
+        assert_eq!(c.iter().filter(|x| x.1 == 2).count(), 8);
+        assert!(channel_choices(&list, 0, "D", 4)[..2] == [(0, 2, true), (2, 2, true)]);
+        // A new output takes a real device first, the test device only when none has
+        // room.
+        let devs = vec![("D".to_string(), 2), (t.to_string(), 16)];
+        assert_eq!(next_free(&list[..1], &devs[..1]), None);
+        assert_eq!(next_free(&list, &devs), Some(out(t, 4, 2)));
+    }
+
+    #[test]
+    fn carts_follow_outputs_and_removed_ones_stay() {
+        // Was A, B, C; now C, A (B removed): B's carts stay on B, not set up.
         let m = letter_changes(3, &[Some(2), Some(0)]);
         assert_eq!(m["A"], "B");
-        assert_eq!(m["B"], "A");
         assert_eq!(m["C"], "A");
+        assert!(!m.contains_key("B"));
+        // The last of three removed: nothing moves.
+        assert!(letter_changes(3, &[Some(0), Some(1)]).is_empty());
     }
 
     #[test]
@@ -281,9 +306,9 @@ mod tests {
         // B and C moved to other devices or channels in place: no letter changes, so
         // no cart moves (they used to go to Output A).
         assert!(letter_changes(4, &[Some(0), Some(1), Some(2), Some(3)]).is_empty());
-        // B removed and a new output added at the end: C → B, D → C, B → A.
+        // B removed and a new output added at the end: C → B, D → C; B's stay.
         let m = letter_changes(4, &[Some(0), Some(2), Some(3), None]);
-        assert_eq!(m.len(), 3);
-        assert_eq!((m["B"].as_str(), m["C"].as_str(), m["D"].as_str()), ("A", "B", "C"));
+        assert_eq!(m.len(), 2);
+        assert_eq!((m["C"].as_str(), m["D"].as_str()), ("B", "C"));
     }
 }

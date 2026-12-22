@@ -102,7 +102,7 @@ impl Report {
             "# Import report: {}\n\n\
              | | |\n|---|---|\n\
              | Format version | {} |\n| Trailer check | {} |\n| SHA-256 | `{}` |\n\
-             | Slots in session | {} |\n| Carts imported | {} |\n\
+             | Slots in session | {} |\n| Tiles imported | {} |\n\
              | Assets resolved / missing | {} / {} |\n| Settings not carried over | {} |\n\n",
             self.source.file,
             self.source.format_version,
@@ -142,7 +142,7 @@ impl Report {
             }
             out.push('\n');
         }
-        out.push_str("## Carts\n\n| Button | Page | Row, col | Label | Status | File |\n|---|---|---|---|---|---|\n");
+        out.push_str("## Tiles\n\n| Button | Page | Row, col | Label | Status | File |\n|---|---|---|---|---|---|\n");
         for c in &self.carts {
             let file = c.asset.as_ref().map_or(String::new(), |a| {
                 a.resolved
@@ -169,7 +169,7 @@ impl Report {
             .filter(|c| !c.warnings.is_empty() || !c.unsupported.is_empty())
             .collect();
         if !noted.is_empty() {
-            out.push_str("\n## Cart notes\n\n");
+            out.push_str("\n## Tile notes\n\n");
             for c in noted {
                 out.push_str(&format!("### Button {}\n\n", c.ref_button));
                 for w in &c.warnings {

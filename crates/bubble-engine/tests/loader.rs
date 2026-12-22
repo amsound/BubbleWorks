@@ -1,25 +1,15 @@
-//! Loader tests against the reference package's test signals (TestFiles/).
+//! Loader tests against generated test signals (`common/signals.rs`, B-109).
+
+#[path = "common/signals.rs"]
+mod signals;
 
 use std::path::PathBuf;
 
 use bubble_engine::loader::{decode_file, load_for_engine, resample};
 
-/// Whether `TestFiles/` (reference test signals, not distributed with the source) is
-/// absent; tests that need it skip.
-fn missing_test_files() -> bool {
-    let missing = !PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../TestFiles")
-        .is_dir();
-    if missing {
-        eprintln!("skipped: TestFiles/ not present");
-    }
-    missing
-}
-
+/// A generated test signal (B-109): see `signals.rs` for the names.
 fn test_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../TestFiles")
-        .join(name)
+    signals::signal(name)
 }
 
 fn dbfs(x: f32) -> f32 {
@@ -28,9 +18,6 @@ fn dbfs(x: f32) -> f32 {
 
 #[test]
 fn decodes_wav_with_expected_level_and_format() {
-    if missing_test_files() {
-        return;
-    }
     // 1 kHz tone, 16-bit, 48 kHz, both channels, −18 dBFS.
     let a = decode_file(&test_file("1kHz_16_48_AB_M18.wav")).unwrap();
     assert_eq!(a.sample_rate, 48_000);
@@ -41,9 +28,6 @@ fn decodes_wav_with_expected_level_and_format() {
 
 #[test]
 fn decodes_mono_and_multichannel() {
-    if missing_test_files() {
-        return;
-    }
     // "_A_" files are stereo with signal on channel A only; the DTMF files are true mono.
     let a_only = decode_file(&test_file("1kHz_16_44_A_0.wav")).unwrap();
     assert_eq!((a_only.channels, a_only.sample_rate), (2, 44_100));
@@ -62,9 +46,6 @@ fn decodes_mono_and_multichannel() {
 
 #[test]
 fn resamples_to_engine_rate_preserving_duration_and_level() {
-    if missing_test_files() {
-        return;
-    }
     let src = decode_file(&test_file("1kHz_16_44_AB_0.wav")).unwrap();
     let secs = src.frames() as f64 / src.sample_rate as f64;
     let out = resample(src, 48_000).unwrap();
@@ -79,39 +60,46 @@ fn resamples_to_engine_rate_preserving_duration_and_level() {
 
 #[test]
 fn every_test_wav_loads_for_engine() {
-    if missing_test_files() {
-        return;
-    }
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../TestFiles");
+    // Mono, stereo and 5.1 at the common rates, 16-bit, and 24-bit and float at two.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let mut n = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let p = entry.unwrap().path();
-        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-            let buf =
-                load_for_engine(&p, 48_000).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            assert!(buf.frames() > 0, "{}", p.display());
-            assert_eq!(buf.sample_rate(), 48_000);
-            n += 1;
+    let mut formats = Vec::new();
+    for ch in [1u16, 2, 6] {
+        for rate in [8_000u32, 11_025, 22_050, 44_100, 48_000, 96_000] {
+            formats.push((ch, rate, 16u16, false));
+        }
+        for rate in [44_100u32, 48_000] {
+            formats.push((ch, rate, 24, false));
+            formats.push((ch, rate, 32, true));
         }
     }
-    assert!(n > 50, "expected the reference corpus, found {n} files");
+    for (ch, rate, bits, float) in formats {
+        let p = dir.join(format!("{ch}ch_{rate}_{bits}{}.wav", if float { "f" } else { "" }));
+        signals::write_wav(&p, rate, ch, bits, float, 0.25, |i, c| {
+            0.5 * (std::f64::consts::TAU * 440.0 * (c + 1) as f64 * i as f64 / rate as f64).sin()
+        });
+        let buf = load_for_engine(&p, 48_000).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        assert!(buf.frames() > 0, "{}", p.display());
+        assert_eq!(buf.sample_rate(), 48_000);
+        n += 1;
+    }
+    assert_eq!(n, 30);
 }
 
 #[test]
 fn missing_and_non_audio_files_error_cleanly() {
-    if missing_test_files() {
-        return;
-    }
-    assert!(decode_file(&test_file("does-not-exist.wav")).is_err());
-    // The .pk peak file is not audio.
-    assert!(decode_file(&test_file("1kHz_16_44_A_0.pk")).is_err());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    assert!(decode_file(&dir.join("does-not-exist.wav")).is_err());
+    // Not audio (as a waveform peak file is).
+    let junk = dir.join("1kHz_16_44_A_0.pk");
+    std::fs::write(&junk, (0..4096u32).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>()).unwrap();
+    assert!(decode_file(&junk).is_err());
 }
 
 #[test]
 fn refuses_files_over_the_memory_limit() {
-    if missing_test_files() {
-        return;
-    }
     use bubble_engine::loader::{LoadError, load_for_engine_limited};
     let path = test_file("1kHz_16_44_AB_M18.wav");
     // Resampling 44.1 → 48 kHz needs the decoded and resampled copies at once.
@@ -124,9 +112,6 @@ fn refuses_files_over_the_memory_limit() {
 
 #[test]
 fn converts_to_wav_at_the_engine_rate() {
-    if missing_test_files() {
-        return;
-    }
     use bubble_engine::loader::{convert_to_wav, needs_wav_conversion};
     let dir = tempfile_dir();
     let src = test_file("1kHz_16_44_AB_M18.wav");

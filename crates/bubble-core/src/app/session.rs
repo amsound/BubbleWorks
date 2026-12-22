@@ -106,7 +106,7 @@ fn linked_note(report: &dta_import::Report) -> Option<String> {
         })
         .count();
     (n > 0).then(|| {
-        format!("{n} cart(s) use a file of the same name and length found elsewhere: check them")
+        format!("{n} tile(s) use a file of the same name and length found elsewhere: check them")
     })
 }
 
@@ -119,7 +119,7 @@ fn default_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("Bubble"))
 }
 
-/// "Last saved at 09:00", or with the date when not today.
+/// "Last saved at 09:00" ("Last Saved at" on a Mac), or with the date when not today.
 pub fn saved_text(t: SystemTime) -> String {
     let tz = jiff::tz::TimeZone::system();
     let Ok(ts) = jiff::Timestamp::try_from(t) else {
@@ -127,10 +127,12 @@ pub fn saved_text(t: SystemTime) -> String {
     };
     let z = ts.to_zoned(tz.clone());
     let today = jiff::Timestamp::now().to_zoned(tz).date();
+    // Title Case on a Mac, where it sits in the window's title.
+    let last = if cfg!(target_os = "macos") { "Last Saved" } else { "Last saved" };
     if z.date() == today {
-        format!("Last saved at {}", z.strftime("%H:%M"))
+        format!("{last} at {}", z.strftime("%H:%M"))
     } else {
-        format!("Last saved {}", z.strftime("%-d %b %Y %H:%M"))
+        format!("{last} {}", z.strftime("%-d %b %Y %H:%M"))
     }
 }
 
@@ -295,7 +297,9 @@ impl Core {
         // Files being moved to the Recycle Bin (Session Settings' Clean up…): the job
         // could reuse one of them, so it starts on the disk once they are gone.
         let gate = self.cleanup.gate.clone();
-        std::thread::Builder::new()
+        // Kept here: if the thread can't start, the job fails the usual way.
+        let failed = tx.clone();
+        let started = std::thread::Builder::new()
             .name("bubble-job".into())
             .spawn(move || {
                 while gate.load(std::sync::atomic::Ordering::Acquire) {
@@ -303,8 +307,16 @@ impl Core {
                 }
                 let _ = tx.send(f(&theirs));
                 repaint();
-            })
-            .expect("spawn job thread");
+            });
+        if let Err(e) = started {
+            crate::log::info(&format!("could not start job {label}: {e}"));
+            // As the other job errors: "Could not …:" as the heading, the reason below.
+            let mut what = label.trim_end_matches('…').to_string();
+            if let Some(first) = what.get(..1) {
+                what.replace_range(..1, &first.to_lowercase());
+            }
+            let _ = failed.send(JobResult::Failed(format!("Could not start {what}:\n{e}")));
+        }
         self.job = Some(Job {
             label,
             cell,

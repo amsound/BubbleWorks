@@ -8,11 +8,11 @@ import { TileView, Tile, TileLive, LabelStyle, CartState } from "tile.slint";
 import { BottomBar, PageTab, StatusItem } from "bar.slint";
 import { QuickEditPanel, QuickEdit } from "quickedit.slint";
 import { CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar } from "cartsetup.slint";
-import { SettingsWindow, SessionSettingsWindow, OutputRow, PortRow, GroupRow, PageRow, StatusLine, OutputUse } from "settings.slint";
+import { SettingsWindow, OutputRow, PortRow, GroupRow, PageRow, StatusLine, OutputUse } from "settings.slint";
 import { SpeedBarWindow, SpeedInfo } from "speedbar.slint";
 import { PlayoutLogWindow, LogRow } from "playoutlog.slint";
 
-export { Theme, TextCommand, Tile, TileLive, LabelStyle, CartState, PageTab, StatusItem, QuickEdit, PopupRow, CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar, SettingsWindow, SessionSettingsWindow, OutputRow, PortRow, GroupRow, PageRow, SpeedBarWindow, SpeedInfo, PlayoutLogWindow, LogRow, StatusLine, OutputUse }
+export { Theme, TextCommand, Tile, TileLive, LabelStyle, CartState, PageTab, StatusItem, QuickEdit, PopupRow, CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar, SettingsWindow, OutputRow, PortRow, GroupRow, PageRow, SpeedBarWindow, SpeedInfo, PlayoutLogWindow, LogRow, StatusLine, OutputUse }
 
 // A menu entry; a separator has the separator title (see `src/menu.rs`).
 export struct MenuEntryData {
@@ -113,9 +113,8 @@ export component MainWindow inherits Window {
     out property <length> rename-w;
     out property <length> rename-h;
     in property <length> bar-height: 56px;
-    // Page bar size (0 small, 1 medium, 2 large) and the + button's dashed outline.
+    // Page bar size (0 small, 1 medium, 2 large).
     in property <int> bar-size;
-    in property <string> plus-dashes;
     // The page bar at the top of the window, not the bottom (Settings ▸ General).
     in property <bool> bar-top;
     // Starting up: the cart wall stays empty with a progress ring and what is happening
@@ -590,7 +589,6 @@ export component MainWindow inherits Window {
     bar := BottomBar {
         unit: 1px / root.scale;
         size: root.bar-size;
-        plus-dashes: root.plus-dashes;
         at-top: root.bar-top;
         x: 0;
         // On a whole device pixel, so the join with the carts lands on a pixel edge.
@@ -771,10 +769,11 @@ export component MainWindow inherits Window {
 
     // ---- quick edit ----
     for g in qe-gen: Rectangle {
-        // A click outside closes it, and does nothing else; a right-click (or
-        // Control-click) on another cell goes on to open that cell's quick edit or menu.
+        // A click outside closes it (and, on a page tab, Edit, Page or All, also acts:
+        // see below); a right-click (or Control-click) on another cell goes on to open that cell's quick edit or menu.
         // By touch, a tap outside closes it, and a press-and-hold on another cell opens
-        // that cell's quick edit or menu, as a right-click does.
+        // that cell's quick edit or menu, as a right-click does. Edit, Page and All in
+        // the bar act at once (and close it), as a page tab does.
         property <int> hold-cell: -1;
         property <length> hold-x;
         property <length> hold-y;
@@ -795,6 +794,28 @@ export component MainWindow inherits Window {
             pointer-event(e) => {
                 let touch = e.touch-finger-id != 0;
                 if e.kind == PointerEventKind.down {
+                    // Edit, Page and All act at once, as a page tab does (its release
+                    // lands on it once this cover is gone; a button's click needs the
+                    // press too, so it is made here). A stop goes first and waits for
+                    // nothing; quick edit then closes, its edits already applied.
+                    if e.button == PointerEventButton.left && !(Theme.mac && e.modifiers.control) {
+                        let b = bar.button-at(self.mouse-x - bar.x, self.mouse-y - bar.y);
+                        if b == 2 {
+                            root.stop-page();
+                            root.qe-close();
+                            return;
+                        }
+                        if b == 3 {
+                            root.stop-all();
+                            root.qe-close();
+                            return;
+                        }
+                        if b == 1 {
+                            root.qe-close();
+                            root.toggle-mode();
+                            return;
+                        }
+                    }
                     let i = root.cell-at(self.mouse-x, self.mouse-y);
                     if touch && e.button == PointerEventButton.left && i >= 0 {
                         parent.hold-cell = i;

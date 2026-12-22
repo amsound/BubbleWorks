@@ -1,6 +1,6 @@
-# Releases: pushing a tag like v0.3.0 builds BubbleWorks for Windows (x64), runs the
-# tests on Windows, and creates a draft release with the zip. Nothing is public until
-# the draft is read over and published on GitHub.
+# Releases: pushing a tag like v0.3.0 builds BubbleWorks for Windows (x64) and macOS
+# (universal), runs the tests on both, and creates a draft release with the zips.
+# Nothing is public until the draft is read over and published on GitHub.
 #
 # The tag must match the version in Cargo.toml. The build is made as in test-build.yml;
 # keep the two alike.
@@ -78,9 +78,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --locked
 
+  macos:
+    name: macOS universal
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      # BubbleWorks.app (Apple silicon and Intel), signed ad hoc: no Apple Developer ID.
+      - name: Build and bundle
+        run: scripts/macos-bundle.sh universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.zip
+          retention-days: 14
+
+  macos-tests:
+    name: Tests on macOS
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --locked
+
   draft:
     name: Draft the release
-    needs: [windows, windows-tests]
+    needs: [windows, windows-tests, macos, macos-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -102,6 +129,8 @@ jobs:
             --title "BubbleWorks ${GITHUB_REF_NAME#v}" \
             --notes "Windows: unzip, then run BubbleWorks.exe. The app is not signed, so SmartScreen asks first: More info, then Run anyway.
 
-          BubbleWorks sets each output device it uses to its mixer rate (48 kHz by default, or 44.1 kHz) so that Windows does not convert the audio again. This changes the device's Default format for every app on the computer, and it stays after BubbleWorks quits.
+          macOS: unzip, then open BubbleWorks.app. It is not notarised, so macOS refuses it the first time: open System Settings > Privacy & Security and choose Open Anyway, then open it again.
+
+          BubbleWorks sets each output device it uses to its mixer rate (48 kHz by default, or 44.1 kHz) so that the system does not convert the audio again. This changes the device's rate for every app on the computer (Windows: its Default format; macOS: its Format in Audio MIDI Setup), and it stays after BubbleWorks quits.
 
           BubbleWorks is free software under the GPL-3.0-or-later licence. The source is in this repository."

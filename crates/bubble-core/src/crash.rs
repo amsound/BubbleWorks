@@ -17,6 +17,24 @@ pub const BUSY: &str = "session busy";
 /// Name of the file pointing at a report the user has not been told about.
 const PENDING: &str = "pending";
 
+thread_local! {
+    /// Until when a panic on this thread writes no report ([`quiet_reports_for`]).
+    static QUIET_UNTIL: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// For a thread that starts again after a panic: panics on it in the next `d` write
+/// no crash report (each restart extends it), so a run of restarts leaves one report,
+/// the first, not one each time. Contained as ever, and still logged by the thread.
+pub fn quiet_reports_for(d: std::time::Duration) {
+    QUIET_UNTIL.with(|q| q.set(Some(std::time::Instant::now() + d)));
+}
+
+/// Whether a panic on this thread now writes a report.
+fn report_wanted() -> bool {
+    QUIET_UNTIL.with(|q| q.get().is_none_or(|t| std::time::Instant::now() >= t))
+}
+
 fn crash_dir() -> Option<PathBuf> {
     crate::dirs::data_dir().map(|d| d.join("Crashes"))
 }
@@ -33,6 +51,10 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
         // Windows. Only the cheap capture happens here; a short-lived thread does the
         // formatting and writing. If it cannot start, no report is written. The session
         // is not saved either (the regular autosave covers it).
+        if !on_main && !report_wanted() {
+            previous(info);
+            return;
+        }
         if !on_main {
             let backtrace = std::backtrace::Backtrace::force_capture();
             let what = info.to_string();
@@ -96,23 +118,18 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
             let _ = wait.recv_timeout(CRASH_WAIT);
         }
         previous(info);
-        // A panic on the interface thread leaves nothing to run the window: on Windows it
-        // could stay on screen, frozen. End it, for the next launch to offer recovery.
-        // The waits add up: the report and autosave (`CRASH_WAIT`), the log line in the
-        // earlier hook (at most 1.5 s) and this flush (the same): 6 s at most.
-        #[cfg(windows)]
-        {
-            crate::log::flush();
-            std::process::exit(101);
-        }
+        // A panic on the interface thread leaves nothing to run the window: it could stay
+        // on screen, frozen. End it, for the next launch to offer recovery. The waits add
+        // up: the report and autosave (`CRASH_WAIT`), the log line in the earlier hook
+        // (at most 1.5 s) and this flush (the same): 6 s at most.
+        crate::log::flush();
+        std::process::exit(101);
     }));
 }
 
-/// How long a crash on the interface thread waits for its report and autosave. Kept at
-/// 3 s on Windows (5 s elsewhere, as before) so that, with the two 1.5 s log flushes either side, a crash ends within 6 s on
-/// Windows.
-const CRASH_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(windows) { 3 } else { 5 });
+/// How long a crash on the interface thread waits for its report and autosave: 3 s, so
+/// that, with the two 1.5 s log flushes either side, a crash ends within 6 s.
+const CRASH_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Where a crash's report goes.
 fn report_file() -> Option<PathBuf> {
@@ -263,6 +280,145 @@ pub fn install_native(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
     }
 }
 
+/// macOS: crashes a Rust panic does not cover (a bad memory access, say in a graphics
+/// driver, an illegal instruction, or an abort). As on Windows, the crashed thread only
+/// wakes a thread waiting for this (a byte down a pipe, which a signal handler may do),
+/// which writes a report and then tries for the unsaved work; the crashed thread waits for
+/// that, at most `LIMIT_MS` (5 s). It then hands the signal to the handler that was there
+/// before (Rust's own, for a stack overflow) or the system's, so the process ends and
+/// macOS writes its own crash report as well.
+#[cfg(target_os = "macos")]
+pub fn install_native(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    /// No dump to write here (macOS writes its own report), so a short limit: a crash
+    /// inside the memory allocator can leave the guard thread unable to write anything,
+    /// and the window must not stay frozen for long.
+    const LIMIT_MS: i32 = 5_000;
+    const SIGNALS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
+
+    /// The pipe the crashed thread writes to, and the one it waits on.
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
+    static DONE: AtomicI32 = AtomicI32::new(-1);
+    /// The first crash's signal (0: none yet), fault address and whether it was the
+    /// interface thread.
+    static SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static ADDRESS: AtomicUsize = AtomicUsize::new(0);
+    static ON_MAIN: AtomicI32 = AtomicI32::new(0);
+    /// The handlers there before, one per signal in `SIGNALS`; written before Bubble's
+    /// are installed and only read after.
+    static mut OLD: [std::mem::MaybeUninit<libc::sigaction>; 5] =
+        [std::mem::MaybeUninit::uninit(); 5];
+
+    extern "C" fn handler(sig: i32, info: *mut libc::siginfo_t, _ctx: *mut std::ffi::c_void) {
+        // SAFETY: only async-signal-safe calls (write, poll, sigaction, raise) and atomics;
+        // `info` is the kernel's, valid during the handler; `OLD` is no longer written.
+        unsafe {
+            if SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                if !info.is_null() {
+                    ADDRESS.store((*info).si_addr() as usize, Ordering::SeqCst);
+                }
+                ON_MAIN.store(libc::pthread_main_np(), Ordering::SeqCst);
+                let byte = 1u8;
+                libc::write(WAKE.load(Ordering::SeqCst), (&byte as *const u8).cast(), 1);
+            }
+            // The first crash waits for its report; another thread's waits for the end.
+            let mut done = libc::pollfd { fd: DONE.load(Ordering::SeqCst), events: libc::POLLIN, revents: 0 };
+            libc::poll(&mut done, 1, LIMIT_MS);
+            if let Some(i) = SIGNALS.iter().position(|s| *s == sig) {
+                let old = std::ptr::addr_of!(OLD) as *const libc::sigaction;
+                libc::sigaction(sig, old.add(i), std::ptr::null_mut());
+            }
+            // Pending until this handler returns, then handled the old way (a fault
+            // would also simply happen again).
+            libc::raise(sig);
+        }
+    }
+
+    // Once only: a second install would take Bubble's own handler for the old one and
+    // hand a crash back to itself for ever.
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    let mut first = false;
+    INSTALLED.call_once(|| first = true);
+    if !first {
+        return;
+    }
+    let mut wake = [0i32; 2];
+    let mut done = [0i32; 2];
+    // SAFETY: two pipes, kept for the whole run, not passed on to programs Bubble starts.
+    unsafe {
+        if libc::pipe(wake.as_mut_ptr()) != 0 || libc::pipe(done.as_mut_ptr()) != 0 {
+            return;
+        }
+        for fd in wake.iter().chain(&done) {
+            libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    WAKE.store(wake[1], Ordering::SeqCst);
+    DONE.store(done[0], Ordering::SeqCst);
+    let done_write = done[1];
+    let wake_read = wake[0];
+    let spawned = std::thread::Builder::new()
+        .name("bubble-crash-guard".into())
+        .spawn(move || {
+            let mut byte = 0u8;
+            // SAFETY: blocks reading the pipe made above.
+            if unsafe { libc::read(wake_read, (&mut byte as *mut u8).cast(), 1) } != 1 {
+                return;
+            }
+            let sig = SIGNAL.load(Ordering::SeqCst);
+            let name = match sig {
+                libc::SIGSEGV => "SIGSEGV (bad memory access)",
+                libc::SIGBUS => "SIGBUS (bad memory access)",
+                libc::SIGILL => "SIGILL (illegal instruction)",
+                libc::SIGFPE => "SIGFPE (arithmetic error)",
+                libc::SIGABRT => "SIGABRT (abort)",
+                _ => "a signal",
+            };
+            let address = ADDRESS.load(Ordering::SeqCst);
+            let thread = if ON_MAIN.load(Ordering::SeqCst) != 0 { "main" } else { "another thread" };
+            let report_to = report_file();
+            let report = |saved: &str| {
+                format!(
+                    "BubbleWorks {} ({}) crashed (native) at {}\n\
+                     OS: macos {}\n\
+                     Signal: {sig} {name}, address {address:#x}, thread: {thread}\n\
+                     macOS's own report: Console > Crash Reports\n\
+                     Unsaved work: {saved}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    crate::log::build(),
+                    jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %Z"),
+                    std::env::consts::ARCH,
+                )
+            };
+            // The report first: the session or the heap may be what is broken.
+            write_report(&report_to, &report("not reached"));
+            let saved = autosave_now(&ctrl, session_id);
+            write_report(&report_to, &report(&saved));
+            crate::log::info_now(&format!(
+                "NATIVE CRASH {name} at {address:#x}; unsaved work: {saved}"
+            ));
+            // SAFETY: wakes the crashed thread through the pipe made above.
+            unsafe { libc::write(done_write, (&byte as *const u8).cast(), 1) };
+        });
+    if spawned.is_err() {
+        return;
+    }
+    for (i, sig) in SIGNALS.iter().enumerate() {
+        // SAFETY: a handler that stays valid for the whole run, on the thread's alternate
+        // stack where it has one (Rust gives its threads one, for a stack overflow); the
+        // old handler is kept for the handler to hand the signal back to.
+        unsafe {
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = handler as extern "C" fn(i32, *mut libc::siginfo_t, *mut std::ffi::c_void) as usize;
+            new.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut new.sa_mask);
+            let old = (std::ptr::addr_of_mut!(OLD) as *mut libc::sigaction).add(i);
+            libc::sigaction(*sig, &new, old);
+        }
+    }
+}
+
 /// Removes all but the newest dumps (the time in the name sorts them).
 #[cfg(windows)]
 fn prune_dumps(keep: usize) {
@@ -319,6 +475,21 @@ pub fn take_unreported() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_quiet_thread_writes_no_report_for_a_while() {
+        std::thread::spawn(|| {
+            assert!(super::report_wanted());
+            super::quiet_reports_for(std::time::Duration::from_secs(60));
+            assert!(!super::report_wanted());
+            // Other threads are not quietened.
+            assert!(std::thread::spawn(super::report_wanted).join().unwrap());
+            super::quiet_reports_for(std::time::Duration::ZERO);
+            assert!(super::report_wanted());
+        })
+        .join()
+        .unwrap();
+    }
+
     use super::*;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -379,6 +550,14 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
+            // A bad memory access, as a driver's crash would be (macOS).
+            #[cfg(target_os = "macos")]
+            "native" => {
+                let ctrl = controller(None, true);
+                install_native(ctrl, SESSION);
+                // SAFETY: deliberately not: a write to address 16, to crash.
+                unsafe { std::ptr::write_volatile(16 as *mut u64, 1) };
+            }
             other => panic!("unknown scenario {other}"),
         }
     }
@@ -435,12 +614,8 @@ mod tests {
     fn a_main_thread_panic_writes_a_report_and_saves_unsaved_work() {
         let home = tempfile::tempdir().unwrap();
         let (status, took) = run_child("main-dirty", home.path());
-        // On Windows the hook ends the process; elsewhere the program carries on.
-        if cfg!(windows) {
-            assert_eq!(status.code(), Some(101), "took {took:?}");
-        } else {
-            assert!(status.success());
-        }
+        // The hook ends the process, for the next launch to offer recovery.
+        assert_eq!(status.code(), Some(101), "took {took:?}");
         let report = one_report(home.path());
         assert!(report.contains("boom-on-main-thread"), "{report}");
         assert!(report.contains("Thread: main"), "{report}");
@@ -459,7 +634,7 @@ mod tests {
     fn a_main_thread_panic_with_nothing_unsaved_says_so() {
         let home = tempfile::tempdir().unwrap();
         let (status, _) = run_child("main", home.path());
-        assert_eq!(status.code(), if cfg!(windows) { Some(101) } else { Some(0) });
+        assert_eq!(status.code(), Some(101));
         let report = one_report(home.path());
         assert!(report.contains("boom-on-main-thread"), "{report}");
         assert!(report.contains("Unsaved work: none"), "{report}");
@@ -470,7 +645,7 @@ mod tests {
     fn a_main_thread_panic_with_the_session_locked_skips_the_autosave() {
         let home = tempfile::tempdir().unwrap();
         let (status, took) = run_child("main-busy", home.path());
-        assert_eq!(status.code(), if cfg!(windows) { Some(101) } else { Some(0) });
+        assert_eq!(status.code(), Some(101));
         let report = one_report(home.path());
         assert!(report.contains("boom-on-main-thread"), "{report}");
         assert!(report.contains(&format!("Unsaved work: {BUSY}")), "{report}");
@@ -496,15 +671,26 @@ mod tests {
     }
 
     #[test]
-    fn the_crash_waits_fit_the_time_a_crashed_windows_bubble_may_stay_on_screen() {
+    fn the_crash_waits_fit_the_time_a_crashed_bubble_may_stay_on_screen() {
         // The report and autosave wait, and the two 1.5 s log flushes either side.
         let flushes = Duration::from_millis(1500) * 2;
-        if cfg!(windows) {
-            assert_eq!(CRASH_WAIT, Duration::from_secs(3));
-            assert!(CRASH_WAIT + flushes <= Duration::from_secs(6));
-        } else {
-            assert_eq!(CRASH_WAIT, Duration::from_secs(5));
-        }
+        assert_eq!(CRASH_WAIT, Duration::from_secs(3));
+        assert!(CRASH_WAIT + flushes <= Duration::from_secs(6));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_native_crash_writes_a_report_saves_unsaved_work_and_ends() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, took) = run_child("native", home.path());
+        // Ended by the signal, handed back to the system's handler.
+        assert!(!status.success() && status.code().is_none(), "{status:?}");
+        let report = one_report(home.path());
+        assert!(report.contains("crashed (native)"), "{report}");
+        assert!(report.contains("SIGSEGV"), "{report}");
+        assert!(report.contains("autosaved to"), "{report}");
+        assert!(pending(home.path()).is_some());
+        assert!(took < Duration::from_secs(10), "took {took:?}");
     }
 
     #[test]

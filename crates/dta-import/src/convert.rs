@@ -381,7 +381,7 @@ pub fn convert(
     let offset = (-session.gain_offset as f32).clamp(GAIN_MIN_DB, GAIN_MAX_DB);
     session_warnings.push(format!(
         "reference gain offset {offset} dB not imported: BubbleWorks' output level is set on \
-         each computer (Audio > Output Level, −10 dB by default); cart gains kept as stored"
+         each computer (Audio > Output Level, −10 dB by default); tile gains kept as stored"
     ));
     if !session.options.hotkeys_on {
         session_warnings.push(
@@ -444,7 +444,7 @@ pub fn convert(
         .collect();
     add(
         devices.len() > 1,
-        "Per-cart output devices: carts were given Output A, B, … by the reference's device index; check Audio → Outputs on this machine",
+        "Per-tile output devices: tiles were given Output A, B, … by the reference's device index; check Audio → Outputs on this machine",
     );
     add(
         any(&|c| c.midi_play_out.is_valid() || c.midi_stop_out.is_valid()),
@@ -462,7 +462,7 @@ pub fn convert(
     let mut manual = Vec::new();
     if c.linked_same_file > 0 {
         manual.push(format!(
-            "{} cart(s) pointed at a file that was not there; each now uses a file of the same \
+            "{} tile(s) pointed at a file that was not there; each now uses a file of the same \
              name and length from elsewhere in the session. Check they sound right.",
             c.linked_same_file
         ));
@@ -484,7 +484,7 @@ pub fn convert(
         .any(|r| r.warnings.iter().any(|w| w.contains(UNCONFIRMED)))
     {
         manual.push(
-            "Check the carts flagged as unconfirmed (hot-keys, MIDI, groups, stop/next behaviour)"
+            "Check the tiles flagged as unconfirmed (hot-keys, MIDI, groups, stop/next behaviour)"
                 .into(),
         );
     }
@@ -1042,7 +1042,7 @@ impl Converter<'_> {
             unsupported.push(Unsupported {
                 field: "hotkey".into(),
                 value,
-                action: "dropped (disabled on this cart)".into(),
+                action: "dropped (disabled on this tile)".into(),
             });
             return;
         }

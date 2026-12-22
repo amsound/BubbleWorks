@@ -238,18 +238,22 @@ pub fn step_cell(rows: u16, cols: u16, at: (u16, u16), dr: i32, dc: i32) -> (u16
 impl Core {
     /// Window title: the session and whether it is saved, as in the reference.
     pub fn window_title(&self, snap: &Snapshot) -> String {
+        // Title Case on a Mac ("No Session", "Unsaved Changes").
+        let mac = cfg!(target_os = "macos");
+        let unsaved = if mac { "Unsaved Changes" } else { "Unsaved changes" };
         match &snap.path {
-            None => "BubbleWorks - No session".to_string(),
+            None => format!("BubbleWorks - No {}", if mac { "Session" } else { "session" }),
             Some(_) => {
                 let name = session_name(snap);
                 let saved = self.saved_at.map(crate::app::saved_text);
                 match (snap.dirty, saved) {
                     (false, Some(t)) => format!("BubbleWorks - {name} > {t}"),
                     (true, Some(t)) => format!(
-                        "BubbleWorks - {name} > Unsaved changes ({})",
+                        "BubbleWorks - {name} > {unsaved} ({})",
                         t.replacen("Last saved", "last saved", 1)
+                            .replacen("Last Saved", "last saved", 1)
                     ),
-                    (true, None) => format!("BubbleWorks - {name} > Unsaved changes"),
+                    (true, None) => format!("BubbleWorks - {name} > {unsaved}"),
                     (false, None) => format!("BubbleWorks - {name}"),
                 }
             }
@@ -273,9 +277,14 @@ impl Core {
         {
             out.push(item(
                 format!(
-                    "{name} is at {}, BubbleWorks at {}: change it in Windows Sound settings",
+                    "{name} is at {}, BubbleWorks at {}: change it in {}",
                     khz(*rate),
-                    khz(self.prefs.rate())
+                    khz(self.prefs.rate()),
+                    if cfg!(target_os = "macos") {
+                        "Audio MIDI Setup"
+                    } else {
+                        "Windows Sound settings"
+                    }
                 ),
                 Level::Warn,
             ));
@@ -294,7 +303,7 @@ impl Core {
         {
             out.push(item(
                 format!(
-                    "{} restarted: carts playing there stopped",
+                    "{} restarted: tiles playing there stopped",
                     crate::app::audio_out::outputs_text(outputs)
                 ),
                 Level::Error,
@@ -317,7 +326,7 @@ impl Core {
         if let Some((path, _)) = &self.read_failure {
             let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
             out.push(item(
-                format!("Could not read {name}: its cart stopped"),
+                format!("Could not read {name}: its tile stopped"),
                 Level::Error,
             ));
         }

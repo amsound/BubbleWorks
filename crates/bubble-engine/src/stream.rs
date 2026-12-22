@@ -520,7 +520,31 @@ impl Default for Streamer {
     }
 }
 
+/// The disk reader keeps every disk stream seconds ahead of the audio: it runs above the
+/// interface and other work, so a busy computer cannot starve a playing stream.
+fn raise_reader_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: the current thread's pseudo-handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+        }
+        /// QOS_CLASS_USER_INTERACTIVE (sys/qos.h).
+        const USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: sets this thread's own quality of service; no pointers involved.
+        unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+    }
+}
+
 fn reader_loop(rx: Receiver<ReaderStream>, stats: Arc<ReaderStats>) {
+    raise_reader_priority();
     let mut streams: Vec<ReaderStream> = Vec::new();
     let mut idle = false;
     loop {

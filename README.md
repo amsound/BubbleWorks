@@ -17,8 +17,8 @@
 
 <table>
   <tr>
-    <td><img src="docs/images/main-windows-light.png" alt="BubbleWorks, light appearance, carts playing"></td>
-    <td><img src="docs/images/main-windows-dark.png" alt="BubbleWorks, dark appearance, carts playing"></td>
+    <td><img src="docs/images/main-windows-light.png" alt="BubbleWorks, light appearance, tiles playing"></td>
+    <td><img src="docs/images/main-windows-dark.png" alt="BubbleWorks, dark appearance, tiles playing"></td>
   </tr>
   <tr>
     <td align="center">Light</td>
@@ -26,17 +26,17 @@
   </tr>
 </table>
 
-BubbleWorks plays audio from a wall of carts, from a mouse, a touch screen, hot keys or MIDI.
+BubbleWorks plays audio from a wall of tiles, from a mouse, a touch screen, hot keys or MIDI.
 It is built for shows that cannot stop: a trigger never waits for the disk, and a lost
 audio device or a crash costs as little as possible. It opens SpotOn sessions and
 packages, so an existing show moves across as it is.
 
 ## Features
 
-- **Cart wall:** pages of carts with colours, groups, hot keys and MIDI notes. Playing
-  carts show a ring and a progress bar (or a clock, or just the countdown) that read on
+- **Tile wall:** pages of tiles with colours, groups, hot keys and MIDI notes. Playing
+  tiles show a ring and a progress bar (or a clock, or just the countdown) that read on
   any colour.
-- **Cart Setup:** waveform, trims, Intro/Main/Outro sections, fades, gain, pan, speed and
+- **Tile setup:** waveform, trims, Intro/Main/Outro sections, fades, gain, pan, speed and
   play delay. Times can be typed, pasted or set at the playhead.
 - **Starts at once:** short files play from memory, and long ones stream from disk behind
   a few seconds held in memory.
@@ -57,18 +57,18 @@ packages, so an existing show moves across as it is.
    `BubbleWorks.exe`. The app is not signed, so SmartScreen asks first: More info, then
    Run anyway.
 2. Choose File ▸ New Session…, or open a BubbleWorks or SpotOn session with File ▸ Open….
-3. Drop audio files onto the wall, and click a cart to play it.
+3. Drop audio files onto the wall, and click a tile to play it.
 
 Settings ▸ Audio sets up outputs; the [user guide](docs/user-guide.md) covers the rest.
 
 <table>
   <tr>
-    <td><img src="docs/images/cart-setup-light.png" alt="Cart Setup, light appearance, a cart playing"></td>
-    <td><img src="docs/images/cart-setup-dark.png" alt="Cart Setup, dark appearance, a cart playing"></td>
+    <td><img src="docs/images/cart-setup-light.png" alt="Tile setup, light appearance, a tile playing"></td>
+    <td><img src="docs/images/cart-setup-dark.png" alt="Tile setup, dark appearance, a tile playing"></td>
   </tr>
   <tr>
-    <td align="center">Cart Setup</td>
-    <td align="center">Cart Setup, dark</td>
+    <td align="center">Tile setup</td>
+    <td align="center">Tile setup, dark</td>
   </tr>
   <tr>
     <td><img src="docs/images/quick-edit-light.png" alt="Quick edit, light appearance"></td>

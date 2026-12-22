@@ -735,7 +735,7 @@ export component QuickEditPanel inherits Panel {
             height: 36px;
             if !qe.control: CsIconButton {
                 icon: Ic.settings;
-                label: "Cart setup";
+                label: Theme.mac ? "Tile Setup" : "Tile setup";
                 accent: true;
                 clicked => {
                     root.action("setup");

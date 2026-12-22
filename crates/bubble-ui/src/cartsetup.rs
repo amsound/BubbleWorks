@@ -155,9 +155,15 @@ pub struct Setup {
     pub replaced: bool,
     /// How far back Cancel's undo goes then.
     pub undo_mark: usize,
+    /// The cart's bindings when Tile setup opened: Learn and ✕ change the session at
+    /// once, so Cancel puts these back (B-108).
+    pub bindings: Vec<bubble_project::Binding>,
     /// Two-finger pinch on a touch screen: the fingers and the last distance.
     touches: Vec<(u64, f64, f64)>,
     pinch: Option<f64>,
+    /// What a touch asked for that the window sends on (`take_queued`): a pinch that
+    /// began over the held playhead lets it go.
+    queued: Vec<Intent>,
     /// The playhead was grabbed while playing: it carries on when let go.
     resume: bool,
     /// With Sections on: the section being edited and auditioned, and whether the
@@ -395,8 +401,10 @@ impl Setup {
             push: true,
             replaced: false,
             undo_mark: 0,
+            bindings: Vec::new(),
             touches: Vec::new(),
             pinch: None,
+            queued: Vec::new(),
             resume: false,
             part: Part::Main,
             audition_loop: false,
@@ -808,16 +816,36 @@ impl Setup {
             }
         }
         if matches!(self.drag, Some(Drag::Playhead)) && self.playing(snap) {
-            let resume = std::mem::take(&mut self.resume);
-            if resume && !self.sounding {
-                intents.push(Intent::LiveSpeedRamp(self.id, self.draft.speed, 5));
-            } else if !resume && self.sounding {
-                intents.push(Intent::LiveSpeedRamp(self.id, 0.0, 5));
-            }
+            intents.extend(self.playhead_release());
         }
         self.sounding = false;
         self.scrub_at = None;
         self.drag = None;
+    }
+
+    /// Letting go of the playhead: it carries on as before it was held (playing, or
+    /// paused if it was).
+    fn playhead_release(&mut self) -> Option<Intent> {
+        let resume = std::mem::take(&mut self.resume);
+        if resume && !self.sounding {
+            Some(Intent::LiveSpeedRamp(self.id, self.draft.speed, 5))
+        } else if !resume && self.sounding {
+            Some(Intent::LiveSpeedRamp(self.id, 0.0, 5))
+        } else {
+            None
+        }
+    }
+
+    /// Stops the cart, logging why (B-111: a pinch was seen to stop playback, and the
+    /// log could not say what did).
+    fn kill(&self, why: &str, intents: &mut Vec<Intent>) {
+        bubble_core::log::info(&format!("Tile setup stopped the cart: {why}"));
+        intents.push(Intent::KillCart(self.id));
+    }
+
+    /// What touches asked for, for the window to send.
+    pub fn take_queued(&mut self) -> Vec<Intent> {
+        std::mem::take(&mut self.queued)
     }
 
     /// A double-click plays from there.
@@ -863,6 +891,14 @@ impl Setup {
                 self.zoom(d / prev, anchor);
             }
             self.pinch = Some(d);
+            // The first finger had taken the playhead, which holds the sound: the pinch
+            // lets it go, or playback stayed held (it looked stopped).
+            if matches!(self.drag, Some(Drag::Playhead)) {
+                let release = self.playhead_release();
+                self.queued.extend(release);
+                self.sounding = false;
+                self.scrub_at = None;
+            }
             self.drag = None;
             true
         } else {
@@ -1086,7 +1122,7 @@ impl Setup {
                 }
             }
             "zoom-fit" => self.zoom_fit(),
-            "stop" => intents.push(Intent::KillCart(self.id)),
+            "stop" => self.kill("its Stop button", intents),
             // Back to In: playing carries on from In (paused stays paused there);
             // stopped, the next Play starts at In.
             "to-in" => {
@@ -1121,7 +1157,7 @@ impl Setup {
             "sections" => {
                 // A different set of points from here on: the audition stops.
                 if self.playing(snap) && self.playing_part(snap).is_none() {
-                    intents.push(Intent::KillCart(self.id));
+                    self.kill("Sections switched", intents);
                 }
                 self.toggle_sections();
             }
@@ -1132,7 +1168,7 @@ impl Setup {
                     _ => Part::Outro,
                 };
                 if p != self.part && self.playing(snap) && self.playing_part(snap).is_none() {
-                    intents.push(Intent::KillCart(self.id));
+                    self.kill("another section chosen", intents);
                 }
                 self.choose_part(p);
             }
@@ -1253,10 +1289,12 @@ impl Setup {
         self.popup = rows.iter().map(|r| r.0.clone()).collect();
         rows.into_iter()
             .enumerate()
-            .map(|(i, (_, text, on))| PopupRow {
+            .map(|(i, (pick, text, on))| PopupRow {
                 id: i as i32,
                 text: text.into(),
-                enabled: true,
+                // A letter not set up here is never chosen (owner, 2026-12-19); the
+                // tile's own stays shown, ticked.
+                enabled: on || !matches!(pick, Pick::Output(o) if !core.output_set_up(o)),
                 checked: on,
             })
             .collect()
@@ -1275,7 +1313,7 @@ impl Setup {
             && self.draft.output != bubble_project::output_letter(i)
             && self.playing(snap)
         {
-            intents.push(Intent::KillCart(self.id));
+            self.kill("its output changed", intents);
         }
         let playing = self.playing(snap);
         let c = &mut self.draft;
@@ -1422,15 +1460,21 @@ impl Setup {
         let (a, b) = self.trims();
         let (in_x, out_x) = (self.x_of(a), self.x_of(b));
         let mut fade = String::new();
-        // Every fade is the S-curve (D-69), drawn as that curve, level by height, in 24
-        // steps over the part of the file between `t0` and `t1` (seconds) where it is
-        // heard. `level` gives the fade's level at a time: a fade longer than the cart
-        // is drawn starting part way, as it plays, not squeezed in whole.
+        // Every fade is the S-curve (D-69), drawn as that curve, level by height, over the
+        // part of the file between `t0` and `t1` (seconds) where it is heard. `level`
+        // gives the fade's level at a time: a fade longer than the cart is drawn
+        // starting part way, as it plays, not squeezed in whole. A step about every
+        // 3 points (at least 24), so the curve leaves the top smoothly (B-104). Silence
+        // and full level sit just inside the box's edges, and a line at the box's left
+        // or right edge is drawn just inside it, so the fade meets the In and Out lines
+        // there (B-116).
+        let inset = fade_inset(win.window().scale_factor());
         let curve = |t0: f64, t1: f64, level: &dyn Fn(f64) -> f32| {
             let mut p = String::new();
-            for k in 0..=24 {
-                let t = t0 + (t1 - t0) * k as f64 / 24.0;
-                let (x, y) = (self.x_of(t), h * (1.0 - level(t)));
+            let n = (((self.x_of(t1) - self.x_of(t0)).abs() / 3.0) as usize).clamp(24, 400);
+            for k in 0..=n {
+                let t = t0 + (t1 - t0) * k as f64 / n as f64;
+                let (x, y) = (edge_x(self.x_of(t), w, inset), fade_y(level(t), h, inset));
                 p += &format!("{}{x:.1} {y:.1}", if k == 0 { "M" } else { "L" });
             }
             p
@@ -1533,8 +1577,9 @@ impl Setup {
         }
         win.set_shade_in_x(if has_audio { shade_a } else { -100.0 });
         win.set_shade_out_x(if has_audio { shade_b } else { -100.0 });
-        win.set_in_x(if has_audio { in_x } else { -100.0 });
-        win.set_out_x(if has_audio { out_x } else { -100.0 });
+        // Drawn where the fades meet them (the same `edge_x`).
+        win.set_in_x(if has_audio { edge_x(in_x, w, inset) } else { -100.0 });
+        win.set_out_x(if has_audio { edge_x(out_x, w, inset) } else { -100.0 });
         win.set_in_tab(has_audio && in_x < 0.0);
         win.set_out_tab(has_audio && out_x > w);
         win.set_in_time(fmt_time(a).into());
@@ -1670,17 +1715,16 @@ impl Setup {
             } else {
                 Color::from_argb_u8(0, 0, 0, 0)
             },
-            // "Trim in" / "Main in" (sentence case, the spec's band labels).
-            in_title: if sec_on {
-                format!("{} in", title_case(self.part.name()))
-            } else {
-                "Trim in".into()
+            // "Trim in" / "Main in" (sentence case, the spec's band labels; Title Case on
+            // a Mac).
+            in_title: {
+                let part = if sec_on { title_case(self.part.name()) } else { "Trim".into() };
+                format!("{part} {}", if cfg!(target_os = "macos") { "In" } else { "in" })
             }
             .into(),
-            out_title: if sec_on {
-                format!("{} out", title_case(self.part.name()))
-            } else {
-                "Trim out".into()
+            out_title: {
+                let part = if sec_on { title_case(self.part.name()) } else { "Trim".into() };
+                format!("{part} {}", if cfg!(target_os = "macos") { "Out" } else { "out" })
             }
             .into(),
             intro: state(sec.and_then(|s| s.intro)),
@@ -1711,7 +1755,7 @@ impl Setup {
             message: message.into(),
             output: outputs.get(out_i).cloned().unwrap_or_default().into(),
             // A letter this computer has not set up (it plays on Output A).
-            output_warn: out_i >= core.prefs.effective_outputs().len(),
+            output_warn: !core.output_set_up(out_i),
             fade_in: model::fade_text(c.fade_in.map_or(0, |f| f.ms)).into(),
             // The field says just "Default"; its menu says how long that is.
             fade_out: if fo_i == 0 {
@@ -1743,14 +1787,14 @@ impl Setup {
             // over 0.45), for the eyedropper drawn on it.
             cart_light: luminance(rgb) > 0.45,
             midi: midi.join(", ").into(),
-            show_midi: !core.prefs.midi_disabled || !midi.is_empty(),
+            show_midi: core.midi_ports.iter().any(|p| core.prefs.midi_on(p)) || !midi.is_empty(),
             learning: learn.is_some_and(|l| l.action != Action::Outro),
             missing: c.asset.is_some_and(|a| snap.missing.contains(&a)),
         };
         if win.get_info() != info {
             win.set_info(info);
         }
-        let title: SharedString = format!("Cart Setup - {name}").into();
+        let title: SharedString = format!("{} - {name}", if cfg!(target_os = "macos") { "Tile Setup" } else { "Tile setup" }).into();
         if win.get_window_title() != title {
             win.set_window_title(title);
         }
@@ -1849,6 +1893,37 @@ impl Setup {
     }
 }
 
+/// How far in from the wave box's edge a 2 px line's middle must be to be seen whole, in
+/// logical pixels at a display scale: half the line and the box's 1 px border. Drawn on
+/// the bottom edge itself, a fade's silent end was half cut off and the rest hidden under
+/// the border, so where the S-curve is still flat a fade-in seemed to start to the right
+/// of the In line (and a fade-out to end short of the Out line); at the file's start the
+/// In line itself was half outside the box, at 100 % wholly under the border.
+fn fade_inset(scale: f32) -> f32 {
+    1.0 + 1.0 / scale.max(1.0)
+}
+
+/// Where an In or Out line (2 px wide, centred) and a fade's end meet it are drawn for `x`
+/// in a wave area `w` wide: at the file's start or end they come in just far enough to be
+/// seen whole, clear of the box's 1 px border on the left (`inset`, as `fade_inset`) and
+/// of the edge on the right. Elsewhere, on screen or off, exactly at `x`.
+fn edge_x(x: f32, w: f32, inset: f32) -> f32 {
+    if (0.0..inset).contains(&x) {
+        inset
+    } else if x > w - 1.0 && x <= w {
+        w - 1.0
+    } else {
+        x
+    }
+}
+
+/// The fade line's height in the wave area for `level` (0 silent, 1 full) when the area
+/// is `h` high: silence just above the bottom border, full level just under the top.
+fn fade_y(level: f32, h: f32, inset: f32) -> f32 {
+    let inset = inset.min(h / 2.0);
+    inset + (h - 2.0 * inset) * (1.0 - level.clamp(0.0, 1.0))
+}
+
 /// The engine's fade (the S-curve, D-69) at `t` from 0 (silent) to 1 (full), for
 /// drawing; as `shape` with `FadeCurve::RaisedCosine` in bubble-engine's mixer.
 fn log_fade(t: f32) -> f32 {
@@ -1859,6 +1934,41 @@ fn log_fade(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Silence on the fade line sits wholly above the wave box's bottom border (and full
+    // level wholly inside the top), so a fade-in is seen from the In line itself.
+    #[test]
+    fn fade_line_clear_of_the_edges() {
+        let h = 200.0;
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let inset = fade_inset(scale);
+            let border = 1.0 / scale;
+            // The line is 2 px wide, centred on its path.
+            assert!(fade_y(0.0, h, inset) + 1.0 <= h - border + 1e-4, "{scale}");
+            assert!(fade_y(1.0, h, inset) - 1.0 >= -1e-4, "{scale}");
+            // Rising all the way, and half way at the middle.
+            assert!(fade_y(0.25, h, inset) > fade_y(0.75, h, inset));
+            assert!((fade_y(0.5, h, inset) - h / 2.0).abs() < 1e-4);
+        }
+        // A tiny area still draws inside itself.
+        assert_eq!(fade_y(0.0, 2.0, fade_inset(1.0)), 1.0);
+    }
+
+    // The In and Out lines and the fades' ends land on the same x: whole lines inside the
+    // box at the file's start and end, exactly where they are anywhere else.
+    #[test]
+    fn edge_lines_inside_the_box() {
+        let (w, inset) = (800.0, fade_inset(1.5));
+        assert_eq!(edge_x(0.0, w, inset), inset);
+        assert_eq!(edge_x(1.0, w, inset), inset);
+        assert_eq!(edge_x(w, w, inset), w - 1.0);
+        for x in [-100.0, -0.5, inset, 2.0, 123.4, w - 1.0, w + 0.5, w + 100.0] {
+            assert_eq!(edge_x(x, w, inset), x);
+        }
+        // At 150 % the In line at the file's start covers whole pixels 1 to 3, just right of
+        // the border's pixel 0.
+        assert_eq!(((edge_x(0.0, w, inset) - 1.0) * 1.5).round(), 1.0);
+    }
 
     #[test]
     fn times_typed_or_pasted() {

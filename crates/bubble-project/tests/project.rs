@@ -38,6 +38,31 @@ fn spec_example_parses_validates_and_round_trips() {
 }
 
 #[test]
+fn step_to_next_is_left_out_until_set_and_round_trips() {
+    let mut p = from_json_str(&fixture()).unwrap();
+    let json = to_json_string(&p);
+    assert!(!json.contains("step_to_next"), "all defaults: not written");
+    p.settings.step_to_next = StepToNext {
+        enabled: true,
+        scope: StepScope::Range,
+        from: 3,
+        to: 30,
+        looping: true,
+        play: vec![BindingSource::Key {
+            key: "Space".into(),
+            modifiers: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let back = from_json_str(&to_json_string(&p)).unwrap();
+    assert_eq!(back.settings.step_to_next, p.settings.step_to_next);
+    // A later version's extra field inside it is kept.
+    let json = to_json_string(&p).replacen("\"looping\": true", "\"looping\": true, \"later\": 7", 1);
+    let back = from_json_str(&json).unwrap();
+    assert_eq!(back.settings.step_to_next.extra.get("later"), Some(&serde_json::json!(7)));
+}
+
+#[test]
 fn unknown_fields_are_preserved() {
     let mut v: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
     v["future_top_level"] = serde_json::json!({"x": 1});

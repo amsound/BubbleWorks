@@ -14,6 +14,9 @@ mod decode;
 pub mod device;
 #[cfg(windows)]
 mod device_rate;
+#[cfg(target_os = "macos")]
+#[path = "device_rate_mac.rs"]
+mod device_rate;
 pub mod device_volume;
 pub mod engine;
 pub mod loader;
@@ -23,6 +26,7 @@ pub mod overview;
 pub mod playable;
 pub mod status;
 pub mod stream;
+pub mod testsignal;
 
 pub use buffer::SampleBuffer;
 pub use command::{
@@ -37,6 +41,7 @@ pub use status::{
     Diagnostics, EngineStatus, METER_CHANNELS, VoicePeaks, VoicePhase, VoiceSection, VoiceView,
 };
 pub use stream::{Streamer, VoiceStream};
+pub use testsignal::{TestSignal, test_buffers};
 
 /// Converts decibels to linear gain (−inf for very low values).
 pub fn db_to_gain(db: f32) -> f32 {

@@ -142,6 +142,11 @@ fn make_session(dir: &Path) -> std::io::Result<PathBuf> {
                 if k % 7 == 3 {
                     cart.group = Some(group.id);
                 }
+                // The Settings audit: the last tile plays on Output C, not set up here,
+                // so Audio shows B and C as not set up (B-085).
+                if p == 3 && i == 21 && std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("settings") {
+                    cart.output = "C".into();
+                }
             }
             if p == 0 {
                 let cart = page.ensure_cart(3, 4);

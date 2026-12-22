@@ -119,6 +119,8 @@ fn list_host_devices() -> Result<Vec<OutputDeviceInfo>, DeviceError> {
 /// The system's id for the current default output (as `AudioOutput::device_id`), or
 /// `None` when there is none.
 pub fn default_output_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    crate::device_rate::own_notice_thread();
     cpal::default_host()
         .default_output_device()
         .and_then(|d| d.id().ok())
@@ -132,9 +134,13 @@ pub fn default_output_id() -> Option<String> {
 /// which, just after the default device was unplugged, failed with "Cannot change
 /// thread mode after it is set" and left the outputs on it silent. Following a new
 /// default is Bubble's job instead (`Core::watch_audio`), as for any device.
+///
+/// macOS: likewise, by its id. cpal's own default device is opened as a unit that follows
+/// the system default by itself, which would move a playing cart to a new default at once
+/// (AirPods connecting, a change in Control Centre); Bubble moves only when nothing plays.
 fn default_endpoint(host: &cpal::Host) -> Result<cpal::Device, DeviceError> {
     let default = host.default_output_device().ok_or(DeviceError::NoDevice)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let id = default.id().map_err(backend)?;
         host.output_devices()
@@ -142,7 +148,7 @@ fn default_endpoint(host: &cpal::Host) -> Result<cpal::Device, DeviceError> {
             .find(|d| d.id().is_ok_and(|i| i == id))
             .ok_or(DeviceError::NoDevice)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     Ok(default)
 }
 
@@ -198,6 +204,10 @@ pub struct AudioOutput {
 impl AudioOutput {
     /// Opens the device, builds the engine and starts the stream.
     pub fn open(req: &OutputRequest) -> Result<(AudioOutput, EngineHandle), DeviceError> {
+        // Before any stream: CoreAudio's notices (a device gone, a new default) need a
+        // thread of their own to reach Bubble at all.
+        #[cfg(target_os = "macos")]
+        crate::device_rate::own_notice_thread();
         if let Some((name, n)) = test_device()
             && req.device_name.as_deref() == Some(name.as_str())
         {
@@ -231,8 +241,8 @@ impl AudioOutput {
             .as_deref()
             .and_then(crate::device_volume::check);
 
-        // Windows: run the device at Bubble's rate, so Windows does not convert again.
-        #[cfg(windows)]
+        // Run the device at Bubble's rate, so the system does not convert again.
+        #[cfg(any(windows, target_os = "macos"))]
         let (device_rate, rate_note) = match (req.sample_rate, device.id()) {
             (Some(want), Ok(id)) => {
                 // Whichever of the two is off, or the device's when neither is.
@@ -258,12 +268,12 @@ impl AudioOutput {
                             "device format {dev} Hz, mix format {mix} Hz; as wanted"
                         )),
                     ),
-                    None => (None, Some("Windows did not give its formats".to_string())),
+                    None => (None, Some("the system did not give the device's rate".to_string())),
                 }
             }
             _ => (None, None),
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let (device_rate, rate_note): (Option<u32>, Option<String>) = (None, None);
 
         let default = device.default_output_config().map_err(backend)?;

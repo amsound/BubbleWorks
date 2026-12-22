@@ -62,25 +62,30 @@ fn rgb(c: [u8; 3]) -> Color {
 
 /// Black or white, whichever reads on `bg`.
 pub fn text_color(c: [u8; 3]) -> Color {
-    // Black or white, whichever contrasts more with the colour (WCAG relative
-    // luminance): it switches at a luminance of about 0.18, so orange and red carts get
-    // black text, which reads far better than white on them (tiles spec 11.1).
-    let lin = |v: u8| {
-        let v = v as f32 / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let l = 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
-    let on_black = (l + 0.05) / 0.05;
-    let on_white = 1.05 / (l + 0.05);
-    if on_black > on_white {
+    if black_reads_better(c) {
         Color::from_rgb_u8(0, 0, 0)
     } else {
         Color::from_rgb_u8(255, 255, 255)
     }
+}
+
+/// Whether black text reads better than white on `c`, by APCA lightness contrast (the
+/// WCAG 3 draft). The WCAG 2 ratio put black on strong reds and mid teals and greens,
+/// where it reads poorly (B-103); APCA gives those white and keeps black on yellow,
+/// orange and light colours.
+pub fn black_reads_better(c: [u8; 3]) -> bool {
+    let y = |c: [u8; 3]| {
+        let ch = |v: u8| (v as f64 / 255.0).powf(2.4);
+        let y = 0.2126729 * ch(c[0]) + 0.7151522 * ch(c[1]) + 0.0721750 * ch(c[2]);
+        // APCA's soft clamp near black.
+        if y < 0.022 { y + (0.022 - y).powf(1.414) } else { y }
+    };
+    let bg = y(c);
+    let (black, white) = (y([0, 0, 0]), y([255, 255, 255]));
+    // Dark text on the colour, then light text on it (APCA's two polarities).
+    let on_dark = ((bg.powf(0.56) - black.powf(0.57)) * 1.14).max(0.0);
+    let on_light = ((white.powf(0.62) - bg.powf(0.65)) * 1.14).max(0.0);
+    on_dark > on_light
 }
 
 /// What the interface selects: a cart, or (keyboard cursor) an empty cell.
@@ -342,6 +347,7 @@ fn tile(
         },
         selected,
         learning: snap.learning.is_some_and(|l| l.cart == cart.id),
+        step_next: snap.step_mark == Some(cart.id),
         control,
         // No tip on the tile (the rerouted output's said more than it helped, and it was
         // hidden under dimmed tiles); the amber badge, Quick edit and Cart Setup say it.
@@ -543,7 +549,7 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
         midi: midi.join("  ").into(),
         learning: snap.learning.is_some_and(|l| l.cart == cart.id),
         output_warn: bubble_project::output_index(&cart.output)
-            .is_some_and(|i| i >= core.prefs.effective_outputs().len()),
+            .is_some_and(|i| !core.output_set_up(i)),
         cart_color: self::rgb(rgb),
         looping: cart.looping,
         next: cart.play_next.is_some(),
@@ -554,6 +560,18 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
 
 #[cfg(test)]
 mod tests {
+    /// B-103: red and teal tiles (tiles 38, 40 and 33 of the owner's show) get white
+    /// text; yellow, orange and light colours keep black.
+    #[test]
+    fn tile_text_is_white_on_red_and_teal_and_black_on_light_colours() {
+        for white in [[0xFF, 0, 0], [0x40, 0x80, 0x80], [0, 0x80, 0], [0xE0, 0x40, 0x40], [0x80, 0x80, 0x80]] {
+            assert!(!black_reads_better(white), "{white:?} wants white");
+        }
+        for black in [[0xFF, 0xFF, 0], [0xFF, 0xA5, 0], [0xFF, 0x80, 0], [0, 0xFF, 0], [0xC0, 0xC0, 0xC0], [0, 0xFF, 0xFF]] {
+            assert!(black_reads_better(black), "{black:?} wants black");
+        }
+    }
+
     use super::*;
 
     #[test]

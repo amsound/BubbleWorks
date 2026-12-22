@@ -105,6 +105,18 @@ export global Ic {
         f20: @image-url("icons/fluent/chevron_down_20_regular.svg"),
         f24: @image-url("icons/fluent/chevron_down_24_regular.svg"),
     };
+    // Solid carets on the waveform's In and Out tabs when the trim point is off the
+    // view: SVGs, not "◀" and "▶", which Windows draws as blue Segoe UI Emoji buttons.
+    out property <IconFiles> caret-left: {
+        f16: @image-url("icons/fluent/caret_left_16_filled.svg"),
+        f20: @image-url("icons/fluent/caret_left_20_filled.svg"),
+        f24: @image-url("icons/fluent/caret_left_24_filled.svg"),
+    };
+    out property <IconFiles> caret-right: {
+        f16: @image-url("icons/fluent/caret_right_16_filled.svg"),
+        f20: @image-url("icons/fluent/caret_right_20_filled.svg"),
+        f24: @image-url("icons/fluent/caret_right_24_filled.svg"),
+    };
     out property <IconFiles> settings: {
         f16: @image-url("icons/fluent/settings_16_regular.svg"),
         f20: @image-url("icons/fluent/settings_20_regular.svg"),

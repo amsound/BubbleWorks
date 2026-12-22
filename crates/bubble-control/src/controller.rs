@@ -326,7 +326,45 @@ pub struct Controller {
     /// anything new, as soon as there is room (see `flush_deferred`). Plays are never
     /// kept here: a trigger that could not start must not start late.
     deferred_stops: Vec<(usize, EngineCommand)>,
+    /// The output being tested from Settings (D-75), if any.
+    test: Option<OutputTest>,
+    /// Step to next (D-77): the tile number the border is at, per page (Active page)
+    /// or for the range (`usize::MAX`). Not saved: it starts at the first tile.
+    step_pos: HashMap<usize, u32>,
+    /// Step to next's Play or Reset waiting for a key or note, and why the last one
+    /// was refused.
+    step_learn: Option<StepTrigger>,
+    step_refused: Option<String>,
+    /// Show mode: Step to next's Play and Reset work only then (Edit mode ignores them).
+    step_show: bool,
 }
+
+/// Step to next's two triggers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepTrigger {
+    Play,
+    Reset,
+}
+
+/// A tile Step to next can play: its number, page and cart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StepTile {
+    number: u32,
+    page: usize,
+    cart: Uuid,
+}
+
+/// An output test: which output, what it plays, and its muted channels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputTest {
+    pub output: usize,
+    pub signal: bubble_engine::TestSignal,
+    pub muted: Vec<bool>,
+    pub started: std::time::Instant,
+}
+
+/// The test's voices, one per channel: keys no cart is ever given.
+const TEST_KEY: u32 = u32::MAX - 16;
 
 /// Settings that belong to this machine rather than the session (Bubble's
 /// preferences): what the room's outputs need, and how the operator clicks.
@@ -441,6 +479,11 @@ impl Controller {
             batch: false,
             machine: Machine::default(),
             deferred_stops: Vec::new(),
+            test: None,
+            step_pos: HashMap::new(),
+            step_learn: None,
+            step_refused: None,
+            step_show: true,
         };
         c.rebuild_keys();
         c
@@ -506,6 +549,9 @@ impl Controller {
         self.dirty = false;
         self.current_page = 0;
         self.learn = None;
+        self.step_learn = None;
+        self.step_refused = None;
+        self.step_pos.clear();
         self.rebuild_keys();
         self.rearm();
         self.info(format!("Opened \u{201c}{}\u{201d}", self.project.name));
@@ -689,6 +735,8 @@ impl Controller {
     /// Connects one engine per device and the routes for outputs A, B, … All engines
     /// must run at the same sample rate (assets are prepared once, at that rate).
     pub fn attach_outputs(&mut self, engines: Vec<EngineHandle>, routes: Vec<Route>) {
+        // New engines: the old test's voices went with the old ones.
+        self.test = None;
         debug_assert!(
             engines
                 .windows(2)
@@ -730,6 +778,19 @@ impl Controller {
             .filter(|id| !self.engine_ids.contains(id))
             .collect();
         self.log_lost_plays(&gone);
+        // An engine kept from before may still loop a test started meanwhile: end it
+        // (only where one sounds: the command ring has no room to spare).
+        for e in 0..self.engines.len() {
+            let mut keys = Vec::new();
+            self.engines[e].status().for_each_voice(|v| {
+                if v.cart.0 >= TEST_KEY && !keys.contains(&v.cart) {
+                    keys.push(v.cart);
+                }
+            });
+            for k in keys {
+                self.send_to(e, EngineCommand::Kill { target: StopTarget::Cart(k) });
+            }
+        }
         let rate = self.rate();
         self.apply_master();
         if rate > 0 && self.assets.rate() != rate {
@@ -809,6 +870,8 @@ impl Controller {
     /// a trigger never plays where its output no longer is), with each output's own
     /// limiter.
     pub fn set_routes(&mut self, routes: Vec<Route>) {
+        // A test belongs to the routes it started on.
+        self.stop_output_test();
         self.routes = routes;
         for e in 0..self.engines.len() {
             let groups = limiter_groups(&self.routes, e);
@@ -1551,6 +1614,24 @@ impl Controller {
             );
             return false;
         }
+        // An output under test plays nothing else until the test stops (D-75).
+        let under_test = self
+            .output_test()
+            .and_then(|t| self.routes.get(t.output))
+            .is_some_and(|tr| {
+                tr.engine == route.engine
+                    && route.offset < tr.offset + tr.channels
+                    && tr.offset < route.offset + route.channels
+            });
+        if under_test {
+            self.log_push_by(
+                Some(cart),
+                label,
+                LogKind::Rejected("output being tested".into()),
+                Some(source),
+            );
+            return false;
+        }
         let mut params = self.play_params(&c, page_idx, *info, velocity);
         params.output_offset = route.offset;
         params.output_channels = route.channels;
@@ -1816,6 +1897,8 @@ impl Controller {
 
     /// Stops everything with each cart's fade (or immediately when `fade` is false).
     pub fn stop_all(&mut self, fade: bool) {
+        // Stop all ends an output test too (D-75).
+        self.test = None;
         if fade {
             self.send(EngineCommand::Stop {
                 target: StopTarget::All,
@@ -2079,6 +2162,7 @@ impl Controller {
 
     /// Starts learn mode: the next key or MIDI message becomes a binding.
     pub fn start_learn(&mut self, cart: Uuid, action: Action) {
+        self.step_learn = None;
         self.learn = Some(Learn { cart, action });
     }
 
@@ -2100,13 +2184,57 @@ impl Controller {
     }
 
     fn route_input(&mut self, ev: &InputEvent) -> bool {
-        if let Some(learn) = self.learn {
+        if let Some(which) = self.step_learn {
             if let Some(source) = source_from_event(ev) {
-                self.set_binding(learn.cart, source, learn.action);
-                self.learn = None;
+                self.set_step_source(which, source);
+                self.step_learn = None;
                 return true;
             }
             return false;
+        }
+        // A tile's Learn comes before Step to next's triggers, and refuses their keys
+        // and notes (they are matched first, so the tile's would never play).
+        if let Some(learn) = self.learn {
+            if let Some(source) = source_from_event(ev) {
+                self.learn = None;
+                let st = &self.project.settings.step_to_next;
+                let same = |s: &BindingSource| crate::input::describe(s) == crate::input::describe(&source);
+                let taken = if st.play.iter().any(same) {
+                    Some("Play")
+                } else if st.reset.iter().any(same) {
+                    Some("Reset")
+                } else {
+                    None
+                };
+                match taken {
+                    Some(which) => self.info(format!(
+                        "{} is Step to next's {which}: not learned",
+                        crate::input::describe(&source)
+                    )),
+                    None => self.set_binding(learn.cart, source, learn.action),
+                }
+                return true;
+            }
+            return false;
+        }
+        // Step to next's Play and Reset (D-77), before the tiles' own triggers.
+        let st = &self.project.settings.step_to_next;
+        if st.enabled && self.step_show {
+            let play = st.play.iter().map(|s| matches(s, ev)).max_by_key(|h| *h != Hit::No);
+            let reset = st.reset.iter().map(|s| matches(s, ev)).max_by_key(|h| *h != Hit::No);
+            let source = match ev {
+                InputEvent::Key { .. } => TriggerSource::Key,
+                InputEvent::Midi { .. } => TriggerSource::Midi,
+            };
+            if play.is_some_and(|h| h != Hit::No) || reset.is_some_and(|h| h != Hit::No) {
+                if play == Some(Hit::Press) {
+                    self.step_play(source);
+                }
+                if reset == Some(Hit::Press) {
+                    self.step_reset();
+                }
+                return true;
+            }
         }
 
         let velocity = match ev {
@@ -2972,7 +3100,7 @@ impl Controller {
         }
         if n > 0 {
             self.mark_dirty();
-            self.info(format!("Moved {n} cart(s) to Output {to}"));
+            self.info(format!("Moved {n} tile(s) to Output {to}"));
         }
         n
     }
@@ -3004,7 +3132,7 @@ impl Controller {
         }
         self.mark_dirty();
         self.info(format!(
-            "{affected} cart(s) followed their outputs to new letters"
+            "{affected} tile(s) followed their outputs to new letters"
         ));
         affected
     }
@@ -3115,7 +3243,7 @@ impl Controller {
         }
         if p.cells.iter().any(|c| c.row >= rows || c.col >= cols) {
             return Err(ControlError::Invalid(
-                "carts would fall outside the new grid; move or clear them first".into(),
+                "tiles would fall outside the new grid; move or clear them first".into(),
             ));
         }
         if (p.rows, p.cols) != (rows, cols) {
@@ -3165,6 +3293,459 @@ impl Controller {
     }
 
     /// Adds an unnamed group (shown as "G<n>") and returns its id.
+    /// Tests output `output` (D-75): stops at once whatever plays on it, then loops the
+    /// signal, one voice per channel through its attenuation and limiter as a tile
+    /// plays. One test at a time: another output's stops first. False when the output
+    /// is not available.
+    pub fn start_output_test(&mut self, output: usize, signal: bubble_engine::TestSignal) -> bool {
+        let Some((channels, rate)) = self.output_test_shape(output) else {
+            return false;
+        };
+        let buffers = bubble_engine::test_buffers(signal, channels, rate);
+        self.start_output_test_with(output, signal, buffers)
+    }
+
+    /// The tested output's channels and the rate, to build its buffers with the lock
+    /// let go (they take a moment on a slow tablet; MIDI waits for the lock).
+    pub fn output_test_shape(&self, output: usize) -> Option<(u16, u32)> {
+        let route = self.routes.get(output)?;
+        (route.engine < self.engines.len()).then(|| (route.channels, self.rate()))
+    }
+
+    /// [`Self::start_output_test`] with the buffers built already (one per channel, at
+    /// the rate from [`Self::output_test_shape`]).
+    pub fn start_output_test_with(
+        &mut self,
+        output: usize,
+        signal: bubble_engine::TestSignal,
+        buffers: Vec<Vec<f32>>,
+    ) -> bool {
+        let Some(route) = self.routes.get(output).copied() else {
+            return false;
+        };
+        if route.engine >= self.engines.len() {
+            return false;
+        }
+        // Checked before anything is stopped: a test that cannot start must not have cut
+        // the tiles playing on this output (the routes may have changed since the buffers
+        // were made).
+        if buffers.len() != route.channels as usize {
+            return false;
+        }
+        let muted = match &self.test {
+            // Switching Tone and Ident keeps the mutes; a new output starts with none.
+            Some(t) if t.output == output => t.muted.clone(),
+            _ => vec![false; route.channels as usize],
+        };
+        self.stop_output_test();
+        // Whatever plays on this output stops now (another output sharing its channels
+        // is stopped too: it would sound over the test).
+        let mut keys = Vec::new();
+        self.engines[route.engine].status().for_each_voice(|v| keys.push(v.cart));
+        let span = |r: &Route| r.offset..r.offset + r.channels;
+        for k in keys {
+            let Some(id) = self.by_key.get(&k.0).copied() else { continue };
+            let Some(cart) = self.project.cart(id).cloned() else { continue };
+            let r = self.route_for(&cart);
+            let (a, b) = (span(&r), span(&route));
+            if r.engine == route.engine && a.start < b.end && b.start < a.end {
+                self.send_to(route.engine, EngineCommand::Kill { target: StopTarget::Cart(k) });
+            }
+        }
+        let rate = self.rate();
+        for (c, buf) in buffers.into_iter().enumerate() {
+            let audio = bubble_engine::Playable::resident(bubble_engine::SampleBuffer::from_interleaved(
+                rate, 1, buf,
+            ));
+            let params = PlayParams {
+                gain: if muted.get(c).copied().unwrap_or(false) { 0.0 } else { 1.0 },
+                looping: true,
+                // No page or group: Stop page leaves it, Stop all ends it.
+                page: u32::MAX,
+                output_offset: route.offset + c as u16,
+                output_channels: 1,
+                ..PlayParams::default()
+            };
+            self.send_to(
+                route.engine,
+                EngineCommand::Play {
+                    cart: CartKey(TEST_KEY + c as u32),
+                    audio,
+                    stream: None,
+                    params,
+                },
+            );
+        }
+        self.test = Some(OutputTest {
+            output,
+            signal,
+            muted,
+            started: std::time::Instant::now(),
+        });
+        true
+    }
+
+    /// Mutes or unmutes one channel of the running test (ramped, the loop carries on).
+    pub fn mute_test_channel(&mut self, channel: usize, muted: bool) {
+        let Some(t) = &mut self.test else { return };
+        let Some(m) = t.muted.get_mut(channel) else { return };
+        *m = muted;
+        let engine = self.routes.get(t.output).map_or(0, |r| r.engine);
+        self.send_to(
+            engine,
+            EngineCommand::SetGain {
+                cart: CartKey(TEST_KEY + channel as u32),
+                gain: if muted { 0.0 } else { 1.0 },
+            },
+        );
+    }
+
+    /// Ends the test, if one runs (at once, with the anti-click ramp).
+    pub fn stop_output_test(&mut self) {
+        let Some(t) = self.test.take() else { return };
+        let engine = self.routes.get(t.output).map_or(0, |r| r.engine);
+        for c in 0..t.muted.len().max(6) {
+            self.send_to(
+                engine,
+                EngineCommand::Kill {
+                    target: StopTarget::Cart(CartKey(TEST_KEY + c as u32)),
+                },
+            );
+        }
+    }
+
+    /// The running test: which output, what, and its mutes. None once its voices are
+    /// gone however that happened (a tile's Stop others, a device lost), after the
+    /// moment they take to start.
+    pub fn output_test(&self) -> Option<&OutputTest> {
+        let t = self.test.as_ref()?;
+        let sounding = (0..t.muted.len() as u32).any(|c| self.sounding(CartKey(TEST_KEY + c)));
+        (sounding || t.started.elapsed() < std::time::Duration::from_millis(500)).then_some(t)
+    }
+
+    // ----- Step to next (D-77) ---------------------------------------------
+
+    /// Where the border's place is kept: the page shown (Active page) or the range.
+    fn step_slot(&self) -> usize {
+        match self.project.settings.step_to_next.scope {
+            bubble_project::StepScope::ActivePage => self.current_page,
+            bubble_project::StepScope::Range => usize::MAX,
+        }
+    }
+
+    /// The tiles Step to next plays, in number order: those in scope that can play.
+    /// Empty and muted tiles, missing or refused files, and tiles another tile's Play
+    /// next starts are skipped; control tiles play.
+    fn step_tiles(&self) -> Vec<StepTile> {
+        let st = &self.project.settings.step_to_next;
+        let p = &self.project;
+        // Tiles a Play next will start.
+        let mut chained: HashSet<Uuid> = HashSet::new();
+        for (pi, page) in p.pages.iter().enumerate() {
+            for cell in &page.cells {
+                match cell.cart.play_next.as_deref() {
+                    Some("next_cell") => {
+                        let idx = cell.row as u32 * page.cols as u32 + cell.col as u32 + 1;
+                        let (r, c) = ((idx / page.cols as u32) as u16, (idx % page.cols as u32) as u16);
+                        if let Some(n) = p.pages[pi].cell(r, c) {
+                            chained.insert(n.cart.id);
+                        }
+                    }
+                    Some(id) => {
+                        if let Ok(id) = Uuid::parse_str(id) {
+                            chained.insert(id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (pi, page) in p.pages.iter().enumerate() {
+            if st.scope == bubble_project::StepScope::ActivePage && pi != self.current_page {
+                continue;
+            }
+            for cell in &page.cells {
+                let number = p.cell_number(pi, cell.row, cell.col);
+                if st.scope == bubble_project::StepScope::Range && !(st.from..=st.to).contains(&number) {
+                    continue;
+                }
+                let c = &cell.cart;
+                let plays = c.control.is_some()
+                    || (!c.muted
+                        && c.asset.is_some_and(|a| {
+                            !matches!(
+                                self.assets.state(a),
+                                Some(AssetState::Missing { .. } | AssetState::Error { .. })
+                            )
+                        }));
+                if plays && !chained.contains(&c.id) {
+                    out.push(StepTile { number, page: pi, cart: c.id });
+                }
+            }
+        }
+        out.sort_by_key(|t| t.number);
+        out
+    }
+
+    /// Whether Step to next can be used: on, and (Range) From not after To with a
+    /// tile that can play between them. Settings shows the numbers in red otherwise.
+    pub fn step_valid(&self) -> bool {
+        self.step_usable().is_some()
+    }
+
+    /// The tiles in scope, when the range is sound and one of them can play (one scan).
+    fn step_usable(&self) -> Option<Vec<StepTile>> {
+        let st = &self.project.settings.step_to_next;
+        let range_ok = st.scope == bubble_project::StepScope::ActivePage || st.from <= st.to;
+        let tiles = if range_ok { self.step_tiles() } else { Vec::new() };
+        (!tiles.is_empty()).then_some(tiles)
+    }
+
+    /// The tile the border marks, at index `i` of `tiles`.
+    fn step_mark_in(&self, tiles: &[StepTile]) -> Option<usize> {
+        let first = tiles.first()?;
+        let pos = self.step_pos.get(&self.step_slot()).copied().unwrap_or(first.number);
+        Some(match tiles.iter().position(|t| t.number >= pos) {
+            Some(i) => i,
+            None if self.project.settings.step_to_next.looping => 0,
+            None => tiles.len() - 1,
+        })
+    }
+
+    /// The tile to play next (the white border), when Step to next is on and usable.
+    pub fn step_mark(&self) -> Option<Uuid> {
+        if !self.project.settings.step_to_next.enabled {
+            return None;
+        }
+        let tiles = self.step_usable()?;
+        self.step_mark_in(&tiles).map(|i| tiles[i].cart)
+    }
+
+    /// Play: plays the marked tile as any trigger would and moves the border on at
+    /// once (to the first again with Loop; without, it stays on the last). A range
+    /// crossing pages shows the page of the tile that plays.
+    pub fn step_play(&mut self, source: TriggerSource) -> bool {
+        if !self.project.settings.step_to_next.enabled {
+            return false;
+        }
+        let Some(tiles) = self.step_usable() else { return false };
+        let Some(i) = self.step_mark_in(&tiles) else { return false };
+        let t = tiles[i];
+        let next = match tiles.get(i + 1) {
+            Some(n) => n.number,
+            None if self.project.settings.step_to_next.looping => tiles[0].number,
+            None => t.number,
+        };
+        let slot = self.step_slot();
+        self.step_pos.insert(slot, next);
+        if t.page != self.current_page {
+            self.set_current_page(t.page);
+        }
+        self.trigger(t.cart, source, None)
+    }
+
+    /// Puts the border on `cart` when Step to next can play it (Edit mode's selection
+    /// on the way back to Show mode). Returns whether it moved there.
+    pub fn step_set(&mut self, cart: Uuid) -> bool {
+        if !self.project.settings.step_to_next.enabled {
+            return false;
+        }
+        let Some(t) = self.step_usable().and_then(|ts| ts.into_iter().find(|t| t.cart == cart)) else {
+            return false;
+        };
+        let slot = self.step_slot();
+        self.step_pos.insert(slot, t.number);
+        if t.page != self.current_page {
+            self.set_current_page(t.page);
+        }
+        true
+    }
+
+    /// Reset: the border back to the first tile; nothing stops.
+    pub fn step_reset(&mut self) {
+        let slot = self.step_slot();
+        self.step_pos.remove(&slot);
+    }
+
+    /// Show or Edit mode, from the window: Step to next's Play and Reset keys and notes
+    /// do nothing in Edit mode (D-77).
+    pub fn set_show_mode(&mut self, show: bool) {
+        self.step_show = show;
+    }
+
+    /// Left and Right outside Edit mode: the border one tile back or on, in number
+    /// order, or across pages in a range that crosses them (the window follows).
+    /// Returns false when Step to next is not in use (the arrows then do nothing).
+    pub fn step_move(&mut self, delta: i32) -> bool {
+        if !self.project.settings.step_to_next.enabled {
+            return false;
+        }
+        let Some(tiles) = self.step_usable() else { return false };
+        let Some(i) = self.step_mark_in(&tiles) else { return false };
+        let j = (i as i64 + delta as i64).clamp(0, tiles.len() as i64 - 1) as usize;
+        self.step_go(tiles[j]);
+        true
+    }
+
+    /// Up and Down outside Edit mode: the border to the tile above or below in the same
+    /// column, past cells it cannot play, and on to the next or previous page when the
+    /// range crosses pages. Stays where it is when there is none that way. Returns false
+    /// when Step to next is not in use.
+    pub fn step_move_row(&mut self, down: bool) -> bool {
+        if !self.project.settings.step_to_next.enabled {
+            return false;
+        }
+        let Some(tiles) = self.step_usable() else { return false };
+        let Some(i) = self.step_mark_in(&tiles) else { return false };
+        let from = tiles[i];
+        let Some((page, row, col)) = self.project.cart_position(from.cart) else { return true };
+        let by_number: HashMap<u32, StepTile> = tiles.iter().map(|t| (t.number, *t)).collect();
+        let p = &self.project;
+        let range = p.settings.step_to_next.scope == bubble_project::StepScope::Range;
+        // The cells of this column, from the tile on, the way the arrow points.
+        let mut cells: Vec<(usize, u16)> = Vec::new();
+        let pages: Vec<usize> = if !range {
+            vec![page]
+        } else if down {
+            (page..p.pages.len()).collect()
+        } else {
+            (0..=page).rev().collect()
+        };
+        for pi in pages {
+            let rows = p.pages[pi].rows;
+            if col >= p.pages[pi].cols {
+                continue;
+            }
+            let all: Vec<u16> = if down { (0..rows).collect() } else { (0..rows).rev().collect() };
+            for r in all {
+                let past = if down { r > row } else { r < row };
+                if pi != page || past {
+                    cells.push((pi, r));
+                }
+            }
+        }
+        let to = cells
+            .into_iter()
+            .find_map(|(pi, r)| by_number.get(&p.cell_number(pi, r, col)).copied());
+        if let Some(to) = to {
+            self.step_go(to);
+        }
+        true
+    }
+
+    /// The border to `to`, showing its page.
+    fn step_go(&mut self, to: StepTile) {
+        let slot = self.step_slot();
+        self.step_pos.insert(slot, to.number);
+        if to.page != self.current_page {
+            self.set_current_page(to.page);
+        }
+    }
+
+    /// Waits for the next key or note for Play or Reset (Settings' Learn).
+    pub fn learn_step(&mut self, which: Option<StepTrigger>) {
+        self.step_learn = which;
+        self.step_refused = None;
+        if which.is_some() {
+            self.learn = None;
+        }
+    }
+
+    pub fn step_learning(&self) -> Option<StepTrigger> {
+        self.step_learn
+    }
+
+    /// Why the last Learn was refused ("In use by tile 12"), once.
+    pub fn take_step_refused(&mut self) -> Option<String> {
+        self.step_refused.take()
+    }
+
+    /// Takes `source` for Play or Reset, unless a tile (or the other trigger) uses it.
+    fn set_step_source(&mut self, which: StepTrigger, source: BindingSource) {
+        let same = |a: &BindingSource| crate::input::describe(a) == crate::input::describe(&source);
+        let tile = self.project.bindings.iter().find(|b| same(&b.source)).map(|b| {
+            b.targets
+                .first()
+                .and_then(|id| self.project.cart_position(*id))
+                .map(|(p, r, c)| self.project.cell_number(p, r, c))
+        });
+        let st = &self.project.settings.step_to_next;
+        let other = match which {
+            StepTrigger::Play => &st.reset,
+            StepTrigger::Reset => &st.play,
+        };
+        if let Some(n) = tile {
+            self.step_refused = Some(match n {
+                Some(n) => format!("In use by tile {n}"),
+                None => "In use by a tile".into(),
+            });
+            return;
+        }
+        if other.iter().any(same) {
+            self.step_refused = Some(match which {
+                StepTrigger::Play => "In use by Reset".into(),
+                StepTrigger::Reset => "In use by Play".into(),
+            });
+            return;
+        }
+        self.checkpoint("step-trigger");
+        let kind = std::mem::discriminant(&source);
+        let st = &mut Arc::make_mut(&mut self.project).settings.step_to_next;
+        let list = match which {
+            StepTrigger::Play => &mut st.play,
+            StepTrigger::Reset => &mut st.reset,
+        };
+        // One key and one note each: a new one replaces the old of its kind.
+        list.retain(|s| std::mem::discriminant(s) != kind);
+        list.push(source);
+        self.mark_dirty();
+    }
+
+    /// Removes Play's or Reset's key (`key`) or MIDI note.
+    pub fn clear_step_trigger(&mut self, which: StepTrigger, key: bool) {
+        let is = |s: &BindingSource| matches!(s, BindingSource::Key { .. }) == key;
+        let st = &self.project.settings.step_to_next;
+        let list = match which {
+            StepTrigger::Play => &st.play,
+            StepTrigger::Reset => &st.reset,
+        };
+        if !list.iter().any(is) {
+            return;
+        }
+        self.checkpoint("step-trigger");
+        let st = &mut Arc::make_mut(&mut self.project).settings.step_to_next;
+        match which {
+            StepTrigger::Play => st.play.retain(|s| !is(s)),
+            StepTrigger::Reset => st.reset.retain(|s| !is(s)),
+        }
+        self.mark_dirty();
+    }
+
+    /// Moves every tile of group `from` to group `to` (one undo step); returns how many.
+    pub fn move_group(&mut self, from: Uuid, to: Uuid) -> usize {
+        let has = |id| self.project.groups.iter().any(|g| g.id == id);
+        let matched = self.project.carts().any(|(_, c)| c.cart.group == Some(from));
+        if from == to || !has(from) || !has(to) || !matched {
+            return 0;
+        }
+        self.checkpoint("move-group");
+        let mut n = 0;
+        for page in &mut Arc::make_mut(&mut self.project).pages {
+            for cell in &mut page.cells {
+                if cell.cart.group == Some(from) {
+                    cell.cart.group = Some(to);
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            self.mark_dirty();
+            self.info(format!("Moved {n} tile(s) to another group"));
+        }
+        n
+    }
+
     pub fn add_group(&mut self) -> Uuid {
         self.checkpoint("group");
         let id = Uuid::new_v4();
@@ -3223,6 +3804,41 @@ impl Controller {
         }
     }
 
+    /// Puts `cart`'s bindings back as `saved` (from [`Self::bindings_for`]) had them:
+    /// Tile setup's Cancel, so a key or note learned or cleared there comes undone
+    /// (B-108). Does nothing when they already match.
+    pub fn restore_bindings(&mut self, cart: Uuid, saved: &[Binding]) {
+        // Another session came in meanwhile (Restore from Backup): not this one's cart.
+        if self.project.cart(cart).is_none() {
+            return;
+        }
+        let key = |b: &Binding| (b.id, b.source.clone(), b.action);
+        let mut now: Vec<_> = self.bindings_for(cart).into_iter().map(key).collect();
+        let mut was: Vec<_> = saved.iter().map(key).collect();
+        now.sort_by_key(|k| k.0);
+        was.sort_by_key(|k| k.0);
+        if now == was {
+            return;
+        }
+        self.checkpoint("binding-restore");
+        self.unbind(cart, |_| true);
+        let p = Arc::make_mut(&mut self.project);
+        for b in saved {
+            match p.bindings.iter_mut().find(|x| x.id == b.id) {
+                Some(x) => {
+                    if !x.targets.contains(&cart) {
+                        x.targets.push(cart);
+                    }
+                }
+                None => p.bindings.push(Binding {
+                    targets: vec![cart],
+                    ..b.clone()
+                }),
+            }
+        }
+        self.mark_dirty();
+    }
+
     /// Takes `cart` off every binding `which` picks: a binding shared with other carts
     /// (an imported hotkey for several carts) keeps them, one for this cart alone goes.
     /// Returns whether anything changed.
@@ -3234,10 +3850,11 @@ impl Controller {
                 changed = true;
             }
         }
-        // Bindings with targets of their own kind (page changes, Stop All) never had any.
-        Arc::make_mut(&mut self.project)
-            .bindings
-            .retain(|b| !b.targets.is_empty() || !needs_targets(b.action));
+        // Bindings with targets of their own kind (page changes, Stop All) never had any;
+        // a cart's trigger or Outro left with none goes (as `forget_cart_bindings`).
+        Arc::make_mut(&mut self.project).bindings.retain(|b| {
+            !b.targets.is_empty() || !(needs_targets(b.action) || b.action == Action::Outro)
+        });
         changed
     }
 
