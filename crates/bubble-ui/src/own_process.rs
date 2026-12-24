@@ -13,13 +13,30 @@ const NOTE: &str = "NOTE: ";
 /// Whether this is that process already. If not, the test this is called from is run in one,
 /// and has passed when this returns.
 pub fn is_here() -> bool {
+    here_or_run(|program| Command::new(program))
+}
+
+/// The same, from a copy of the test program with a name no other process has: for a test
+/// that finds itself by that name in a list Windows keeps, where the tests running beside it
+/// would otherwise look the same.
+#[cfg(windows)]
+pub fn is_here_by_own_name() -> bool {
+    let folder = tempfile::tempdir().unwrap();
+    here_or_run(|program| {
+        let copy = folder.path().join(format!("BubbleWorks-own-{}.exe", std::process::id()));
+        std::fs::copy(program, &copy).unwrap();
+        Command::new(copy)
+    })
+}
+
+fn here_or_run(command: impl FnOnce(&std::path::Path) -> Command) -> bool {
     // The test program names each test's thread after it.
     let thread = std::thread::current();
     let test = thread.name().expect("not called from a test");
     if std::env::var(TEST).is_ok_and(|t| t == test) {
         return true;
     }
-    let mut own = Command::new(std::env::current_exe().unwrap());
+    let mut own = command(&std::env::current_exe().unwrap());
     own.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(TEST, test);
     let said = run(test, own);
     // A name that fits no test would pass with none run.

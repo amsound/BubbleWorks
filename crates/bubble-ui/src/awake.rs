@@ -302,8 +302,9 @@ mod tests {
     fn windows_holds_the_request_and_a_new_one_when_the_user_is_back() {
         use crate::own_process;
         use std::sync::atomic::Ordering;
-        // The request and the raised priority last as long as the process.
-        if !own_process::is_here() {
+        // The request and the raised priority last as long as the process. Other tests ask
+        // too (the screen coming back on), and Windows lists who asks by program name.
+        if !own_process::is_here_by_own_name() {
             return;
         }
         let before = listed_by_windows();
