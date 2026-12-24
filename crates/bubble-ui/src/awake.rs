@@ -129,9 +129,48 @@ pub fn power_message(wparam: usize, lparam: isize) {
             screen = Some(state);
         }
     }
-    if let Some(why) = ask_again(wparam, screen, &OFF) {
+    power_event(wparam, screen, &OFF);
+}
+
+#[cfg(any(windows, test))]
+fn power_event(event: usize, screen: Option<u8>, off: &std::sync::atomic::AtomicBool) {
+    if let Some(why) = ask_again(event, screen, off) {
+        #[cfg(windows)]
         renew(why);
+        tell_back(why);
     }
+}
+
+#[cfg(any(windows, test))]
+type Back = Box<dyn Fn(&'static str)>;
+
+#[cfg(any(windows, test))]
+thread_local! {
+    static BACK: std::cell::RefCell<Option<Back>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What to do on the main thread when the computer or its screen is back (given why).
+#[cfg(any(windows, test))]
+pub fn on_back(f: impl Fn(&'static str) + 'static) {
+    BACK.set(Some(Box::new(f)));
+}
+
+/// Not from inside Windows' message: the app may be busy, and must not be waited for.
+#[cfg(any(windows, test))]
+fn tell_back(why: &'static str) {
+    let _ = slint::invoke_from_event_loop(move || {
+        BACK.with_borrow(|f| {
+            if let Some(f) = f {
+                f(why);
+            }
+        });
+    });
+}
+
+/// Windows says the screen is off (0), on (1) or dimmed (2), for the app's tests.
+#[cfg(test)]
+pub fn screen_event(state: u8, off: &std::sync::atomic::AtomicBool) {
+    power_event(SETTING, Some(state), off);
 }
 
 #[cfg(any(windows, test))]

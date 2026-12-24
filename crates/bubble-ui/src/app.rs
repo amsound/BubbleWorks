@@ -1621,6 +1621,15 @@ fn wire_session_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell
 }
 
 fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
+    #[cfg(any(windows, test))]
+    {
+        let app = Rc::downgrade(app);
+        crate::awake::on_back(move |why| {
+            if let Some(app) = app.upgrade() {
+                with(&app, move |a| a.draw_after_screen_off(why));
+            }
+        });
+    }
     on!(ui, app, on_menu_activated, |a, i, id| {
         if let Some(cmd) = usize::try_from(id)
             .ok()
@@ -6384,6 +6393,37 @@ impl App {
         });
     }
 
+    /// The screen is back on (Windows): what was drawn while it was off may never have
+    /// reached it, and the windows stayed white until something changed in them (B-266).
+    /// All are drawn again at once, and a few times more in case that was too early.
+    #[cfg(any(windows, test))]
+    fn draw_after_screen_off(&mut self, why: &str) {
+        let windows = self.draw_all_again();
+        log_info(&format!("{why}: drawing Bubble's windows again ({windows} open)"));
+        for ms in [300, 1000, 3000] {
+            let me = self.me.clone();
+            slint::Timer::single_shot(Duration::from_millis(ms), move || {
+                if let Some(app) = me.upgrade() {
+                    with(&app, |a| {
+                        a.draw_all_again();
+                    });
+                }
+            });
+        }
+    }
+
+    /// Draws every open window again; how many there are.
+    #[cfg(any(windows, test))]
+    fn draw_all_again(&mut self) -> usize {
+        self.full_redraw();
+        let tools = (self.setup.iter().map(|s| s.win.window()))
+            .chain(self.settings.iter().map(|s| s.win.window()))
+            .chain(self.playout_log.iter().map(|l| l.win.window()))
+            .chain(self.speed_bars.iter().map(|b| b.win.window()));
+        // One asked of a hidden window would stay waiting, and block later ones.
+        1 + tools.filter(|w| w.is_visible()).map(|w| w.request_redraw()).count()
+    }
+
     /// Apart from playing carts: how soon the next update is needed (loading, a job,
     /// the MIDI light, a window place to save), else the idle second.
     fn other_wake(&self, snap: &Snapshot) -> Duration {
@@ -6745,6 +6785,8 @@ mod leave_tests;
 mod page_menu_tests;
 #[cfg(test)]
 mod quick_edit_tests;
+#[cfg(test)]
+mod screen_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
