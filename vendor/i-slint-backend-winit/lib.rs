@@ -94,9 +94,14 @@ pub mod live {
 
 /// Bubble: lets go of the OpenGL context and configuration kept for every window (B-114),
 /// once the event loop has ended: they then go with the last window, as before, and not in
-/// Windows' process teardown (thread-local destructors under the loader lock).
+/// Windows' process teardown (thread-local destructors under the loader lock). On macOS the
+/// next window shares nothing with those still open (B-133).
 pub fn let_go_of_kept_graphics() {
-    #[cfg(all(enable_femtovg_renderer, supports_opengl, target_os = "windows"))]
+    #[cfg(all(
+        enable_femtovg_renderer,
+        supports_opengl,
+        any(target_os = "windows", target_os = "macos")
+    ))]
     renderer::femtovg::forget_kept_context();
 }
 
@@ -125,6 +130,33 @@ pub static MAY_RECREATE_HOOK: std::sync::OnceLock<fn(&i_slint_core::api::Window)
 /// changes nothing then.
 pub static FIRST_SHOW_HOOK: std::sync::OnceLock<fn(&winit::window::Window)> =
     std::sync::OnceLock::new();
+
+/// Bubble: the Windows menu bar's theme when the app chooses one apart from the system's
+/// (0 follow the window's colour scheme, as Slint does; 1 light; 2 dark). Slint gave the
+/// menu bar the system's theme only, so it stayed dark when Bubble was set to Light (B-122).
+pub(crate) static MENU_BAR_THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Bubble: draws this window's native menu bar (Windows) dark (`Some(true)`), light
+/// (`Some(false)`) or as the system does (`None`), now and for a menu bar made later
+/// (also when the window is rebuilt). Elsewhere it does nothing. The same choice again
+/// changes nothing (redrawing the menu bar toggles the window's active state).
+pub fn set_menu_bar_theme(window: &i_slint_core::api::Window, dark: Option<bool>) {
+    let theme = match dark {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if MENU_BAR_THEME.swap(theme, std::sync::atomic::Ordering::Relaxed) == theme {
+        return;
+    }
+    if let Some(adapter) = i_slint_core::window::WindowInner::from_pub(window)
+        .window_adapter()
+        .internal(i_slint_core::InternalToken)
+        .and_then(|wa| (wa as &dyn core::any::Any).downcast_ref::<WinitWindowAdapter>())
+    {
+        adapter.refresh_menu_bar_theme();
+    }
+}
 
 /// Bubble: a test aid. When set and it returns true for a window, that window's frame is
 /// reported as a drawing error instead of being drawn. Only asked once a first frame has
@@ -204,6 +236,16 @@ mod renderer {
 mod accesskit;
 #[cfg(muda)]
 mod muda;
+// Bubble: only with the feature Bubble's tests turn on.
+#[cfg(all(muda, target_os = "macos", feature = "menu-bar-alone"))]
+#[doc(hidden)]
+pub use self::muda::MenuBarAlone;
+// Bubble: when and how a changed menu layout is applied on a Mac (public for its tests).
+#[doc(hidden)]
+pub mod menu_plan;
+// Bubble: what is done about a Mac window's display link that stops (public for its tests).
+#[doc(hidden)]
+pub mod link_watch;
 #[cfg(xdg_desktop_settings)]
 mod xdg_desktop_settings;
 

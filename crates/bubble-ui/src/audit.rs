@@ -10,7 +10,9 @@ use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bubble_project::{AssetRef, ExclusiveGroup, Page, Project};
+use bubble_project::{
+    Action, AssetRef, Binding, BindingSource, ExclusiveGroup, MidiChannel, MidiMessage, Page, Project,
+};
 use uuid::Uuid;
 
 /// The audit folder, when an audit is running.
@@ -27,6 +29,8 @@ pub fn soak() -> bool {
 /// open. Returns the session file.
 pub fn prepare() -> Option<PathBuf> {
     let out = folder()?;
+    // Results from an earlier run must not pass for this one's, should it not finish.
+    let _ = std::fs::remove_file(out.join("results.json"));
     let home = out.join("home");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::create_dir_all(home.join("config"));
@@ -43,6 +47,10 @@ pub fn prepare() -> Option<PathBuf> {
         )
     } else if std::env::var("BUBBLE_AUDIT_MONO").as_deref() == Ok("1") {
         "{\"skip_volume_check\": true, \"outputs\": [{\"device\": \"\", \"first_channel\": 0, \"channels\": 1}]}".into()
+    } else if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("places") {
+        // The main window has a place saved, to see that it opens there.
+        let (x, y, w, h) = crate::app::AUDIT_PLACE;
+        format!("{{\"skip_volume_check\": true, \"window\": {{\"x\": {x}, \"y\": {y}, \"w\": {w}, \"h\": {h}}}}}")
     } else {
         "{\"skip_volume_check\": true}".into()
     };
@@ -117,6 +125,7 @@ fn make_session(dir: &Path) -> std::io::Result<PathBuf> {
             path: format!("Audio/{file}"),
             absolute_hint: None,
             fingerprint: None,
+            pasted: false,
             meta: None,
             extra: Default::default(),
         });
@@ -156,6 +165,40 @@ fn make_session(dir: &Path) -> std::io::Result<PathBuf> {
             page
         })
         .collect();
+    // The chips audit (B-113): every kind of tile chip on page 1, a hotkey and a MIDI
+    // note on the first carts and a speed on some, so their text can be measured.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("chips") {
+        let carts: Vec<_> = project.pages[0].cells.iter().map(|c| c.cart.id).take(12).collect();
+        for (k, id) in carts.into_iter().enumerate() {
+            let mut bind = |source| {
+                project.bindings.push(Binding {
+                    id: Uuid::new_v4(),
+                    source,
+                    action: Action::Play,
+                    targets: vec![id],
+                    policy: None,
+                    scope: None,
+                    velocity_to_gain: false,
+                    extra: Default::default(),
+                })
+            };
+            bind(BindingSource::Key { key: format!("F{}", k + 1), modifiers: Vec::new() });
+            if k % 2 == 0 {
+                bind(BindingSource::Midi {
+                    device: "*".into(),
+                    channel: MidiChannel(None),
+                    message: MidiMessage::NoteOn,
+                    number: 60 + k as u8,
+                    threshold: None,
+                });
+            }
+        }
+        for (k, cell) in project.pages[0].cells.iter_mut().enumerate().take(12) {
+            if k % 3 == 1 {
+                cell.cart.speed = 0.75;
+            }
+        }
+    }
     let path = dir.join("Audit Session.bubble");
     bubble_project::save(&mut project, &path).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(path)

@@ -47,6 +47,11 @@ pub fn enabled() -> bool {
     })
 }
 
+/// Shader programs compiled since the start, by every window.
+pub fn programs_compiled() -> u32 {
+    femtovg::bubble_profile::PROG_COMPILED.load(Relaxed)
+}
+
 struct State {
     totals: [Duration; KINDS],
     counts: [u32; KINDS],

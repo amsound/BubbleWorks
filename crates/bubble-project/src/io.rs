@@ -5,13 +5,15 @@
 //! * Saving writes a temp file in the target directory, fsyncs it, keeps the
 //!   previous version as `<file>.bak`, then atomically renames over the target.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use uuid::Uuid;
 
-use crate::model::{CURRENT_FORMAT_VERSION, FORMAT_NAME, Project, app_version};
+use crate::model::{AssetRef, CURRENT_FORMAT_VERSION, FORMAT_NAME, Project, app_version};
 use crate::validate::{Issue, validate};
 
 pub const EXTENSION: &str = "bubble";
@@ -59,14 +61,20 @@ fn summarize(issues: &[Issue]) -> String {
 
 /// Parses, migrates and validates a project from JSON text.
 pub fn from_json_str(text: &str) -> Result<Project, LoadError> {
+    checked(parsed(text)?)
+}
+
+fn parsed(text: &str) -> Result<Project, LoadError> {
     let value: Value = serde_json::from_str(text).map_err(|e| LoadError::Syntax {
         line: e.line(),
         column: e.column(),
         message: e.to_string(),
     })?;
     let value = migrate(value)?;
-    let project: Project =
-        serde_json::from_value(value).map_err(|e| LoadError::Shape(e.to_string()))?;
+    serde_json::from_value(value).map_err(|e| LoadError::Shape(e.to_string()))
+}
+
+fn checked(project: Project) -> Result<Project, LoadError> {
     let issues = validate(&project);
     if issues.is_empty() {
         Ok(project)
@@ -93,6 +101,36 @@ fn migrate(value: Value) -> Result<Value, LoadError> {
 }
 
 pub fn load(path: &Path) -> Result<Project, LoadError> {
+    from_json_str(&text_of(path)?)
+}
+
+/// [`load`] for an autosave or a backup. Those are written as the session is, unchecked,
+/// and up to 0.3.2 a tile could name a file or a group the session no longer had. It then
+/// comes as a tile whose file is missing (or without a group), not as nothing at all.
+pub fn load_kept(path: &Path) -> Result<Project, LoadError> {
+    let mut p = parsed(&text_of(path)?)?;
+    let groups: HashSet<Uuid> = p.groups.iter().map(|g| g.id).collect();
+    let mut known: HashSet<Uuid> = p.assets.iter().map(|a| a.id).collect();
+    for cart in p.pages.iter_mut().flat_map(|p| &mut p.cells).map(|c| &mut c.cart) {
+        cart.group = cart.group.filter(|g| groups.contains(g));
+        if let Some(id) = cart.asset
+            && known.insert(id)
+        {
+            p.assets.push(AssetRef {
+                id,
+                path: "Unknown file".into(),
+                absolute_hint: None,
+                fingerprint: None,
+                pasted: false,
+                meta: None,
+                extra: Default::default(),
+            });
+        }
+    }
+    checked(p)
+}
+
+fn text_of(path: &Path) -> Result<String, LoadError> {
     let io = |e| LoadError::Io {
         path: path.display().to_string(),
         source: e,
@@ -100,8 +138,7 @@ pub fn load(path: &Path) -> Result<Project, LoadError> {
     if fs::metadata(path).map_err(io)?.len() > MAX_PROJECT_BYTES {
         return Err(LoadError::TooLarge);
     }
-    let text = fs::read_to_string(path).map_err(io)?;
-    from_json_str(&text)
+    fs::read_to_string(path).map_err(io)
 }
 
 /// Deterministic pretty JSON with a trailing newline.

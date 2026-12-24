@@ -27,7 +27,8 @@ Design boards: docs/design.
 |---|---|
 | `ui/main.slint` | The main window: menu bar, busy popover, cart wall, quick edit, dialogs, context menus |
 | `ui/tile.slint` | One cart tile |
-| `ui/bar.slint` | The page bar: Edit/Show, page tabs, status line, STOP PAGE, STOP ALL |
+| `ui/bar.slint` | The page bar: Edit/Show, page tabs, the alerts' button, STOP PAGE, STOP ALL |
+| `ui/alerts.slint` | The list of alerts that opens from the page bar |
 | `ui/quickedit.slint` | Quick edit panel |
 | `ui/cartsetup.slint` | Cart Setup: waveform, trims, sections, transport, the cart's sound and settings |
 | `ui/settings.slint` | Settings (this computer) and Session Settings (this session) |
@@ -35,7 +36,7 @@ Design boards: docs/design.
 | `ui/playoutlog.slint` | Playout Log |
 | `ui/theme.slint` | Light/dark colours, the text field that reports focus, buttons, pop-up buttons |
 | `src/app.rs` | Input → `Intent`s, the per-frame core work, everything shown |
-| `src/model.rs` | Snapshot → tiles, tabs, status, quick edit (text from `bubble_core::view`) |
+| `src/model.rs` | Snapshot → tiles, tabs, alerts, quick edit (text from `bubble_core::view`) |
 | `src/cartsetup.rs` | Cart Setup: the draft cart, the waveform view and gestures, the audition |
 | `src/settings.rs` | Both settings windows: what they show, their choices, the outputs draft, Audio status |
 | `src/speedbar.rs`, `src/playoutlog.rs` | Speed Bar and Playout Log |

@@ -38,7 +38,15 @@ pub unsafe trait OpenGLInterface {
     /// Returns the address of the OpenGL function specified by name, or a null pointer if the
     /// function does not exist.
     fn get_proc_address(&self, name: &std::ffi::CStr) -> *const std::ffi::c_void;
+    /// Bubble: the shader programs to use, if this context shares its objects with other
+    /// windows' (macOS). None: this window compiles its own.
+    fn shared_programs(&self) -> Option<Rc<femtovg::renderer::SharedPrograms>> {
+        None
+    }
 }
+
+/// Bubble: for `OpenGLInterface::shared_programs`.
+pub use femtovg::renderer::SharedPrograms;
 
 #[cfg(target_arch = "wasm32")]
 struct WebGLNeedsNoCurrentContext;
@@ -119,9 +127,11 @@ impl OpenGLBackend {
         let opengl_context = Box::new(opengl_context);
         #[cfg(not(target_arch = "wasm32"))]
         let gl_renderer = unsafe {
-            femtovg::renderer::OpenGl::new_from_function_cstr(|name| {
-                opengl_context.get_proc_address(name)
-            })
+            // Bubble: with the programs of the windows it shares with, if any.
+            femtovg::renderer::OpenGl::new_from_function_cstr_sharing(
+                |name| opengl_context.get_proc_address(name),
+                opengl_context.shared_programs(),
+            )
             .unwrap()
         };
 

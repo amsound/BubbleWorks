@@ -636,6 +636,69 @@ fn a_file_shorter_than_stated_ends_the_voice() {
     assert!(ended);
 }
 
+/// A tile that starts near the end of its file has the rest of it in memory (a converted
+/// file's head even runs a little past the end): nothing is left on disk to read, and that
+/// is no failure to read it.
+#[test]
+fn a_start_near_the_end_of_the_file_is_not_a_read_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    for (rate, len) in [(SR, 96_000), (44_100, 88_200), (96_000, 192_001)] {
+        let path = dir.path().join(format!("{rate}.wav"));
+        tone_wav(&path, len, rate);
+        for back in [2_400, 100, 1] {
+            let trim_in = (len - back) as u64;
+            let s = streamed(&path, &[trim_in]);
+            let start = s.heads().last().unwrap().start;
+            assert!(start > 0 && s.stream_from(start) >= s.frames());
+            let case = format!("{rate} Hz, {back} frames before the end");
+            let params = || PlayParams {
+                start_frame: start,
+                ..PlayParams::default()
+            };
+            let mut r = Rig::new();
+            r.play(1, &s, params());
+            let heard = r.render(8_000);
+            assert_eq!(r.h.status().active_voices(), 0, "{case}");
+            // Every frame that is left is heard, up to the last.
+            let (head, ch) = (s.heads().last().unwrap(), 2);
+            let left = s.frames() - start;
+            for n in 0..left {
+                let f = head.buffer.frame(n);
+                assert_eq!(
+                    (heard[n * ch], heard[n * ch + 1]),
+                    (f.get(0), f.get(1)),
+                    "{case}: frame {n} of {left}"
+                );
+            }
+            assert!(heard[left * ch..].iter().all(|x| *x == 0.0), "{case}");
+            assert_eq!(r.streamer.take_read_failure(), None, "{case}");
+        }
+    }
+}
+
+/// A file that has gone, or is another one, when the disk reader needs it is reported.
+#[test]
+fn a_file_that_cannot_be_read_while_playing_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    for damage in ["gone", "not audio"] {
+        tone_wav(&path, SR as usize * 2, SR);
+        let s = streamed(&path, &[]);
+        match damage {
+            "gone" => std::fs::remove_file(&path).unwrap(),
+            _ => std::fs::write(&path, b"not audio").unwrap(),
+        }
+        let mut r = Rig::new();
+        r.play(1, &s, PlayParams::default());
+        r.render(20_000);
+        assert_eq!(
+            r.streamer.take_read_failure().as_deref(),
+            path.to_str(),
+            "{damage}"
+        );
+    }
+}
+
 #[test]
 fn streamed_files_hold_only_their_heads() {
     let dir = tempfile::tempdir().unwrap();
@@ -785,4 +848,110 @@ fn cart_setup_edits_keep_up_with_the_clock() {
         last = op;
     }
     assert_eq!(r.underruns(), (0, 0), "no gaps");
+}
+
+/// Takes the reader's reports until `n` have come (bounded: the reader posts them on
+/// its next pass).
+fn reports(r: &Rig, n: usize) -> Vec<bubble_engine::StreamReport> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut got = Vec::new();
+    while got.len() < n {
+        got.extend(r.streamer.take_reports());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reports did not come: {got:?}"
+        );
+        std::thread::yield_now();
+    }
+    got
+}
+
+#[test]
+fn the_handover_from_head_to_disk_is_reported_with_its_margin() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ramp.wav");
+    ramp_wav(&path, SR as usize * 2, SR);
+    let s = streamed(&path, &[]);
+    let mut r = Rig::new();
+    r.play(1, &s, PlayParams::default());
+    // Past the head (4 800 frames), the reader having kept up.
+    r.render(10_000);
+    let got = reports(&r, 1);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let h = &got[0];
+    assert_eq!(h.file, "ramp.wav");
+    assert_eq!(h.kind, bubble_engine::StreamEvent::Handover);
+    // The rest of the file (2 s less the head) was in the ring.
+    assert!(h.margin > Duration::from_millis(1_800), "{h:?}");
+    assert!(h.first_data.is_some() && h.full.is_some(), "{h:?}");
+    assert_eq!(r.underruns(), (0, 0));
+    // Once per play: nothing more as it goes on.
+    r.render(10_000);
+    assert!(r.streamer.take_reports().is_empty());
+}
+
+#[test]
+fn a_reader_too_late_for_the_handover_is_reported_with_the_underrun() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late.wav");
+    ramp_wav(&path, SR as usize * 2, SR);
+    let s = streamed(&path, &[]);
+    let mut r = Rig::new();
+    r.streamer.set_paused(true);
+    r.play(1, &s, PlayParams::default());
+    let mut out = vec![0.0; 10_000 * 2];
+    assert_no_alloc(|| r.m.process(&mut out));
+    let got = reports(&r, 2);
+    assert_eq!(got[0].kind, bubble_engine::StreamEvent::Handover);
+    assert_eq!(got[0].margin, Duration::ZERO);
+    assert_eq!(got[0].first_data, None);
+    assert_eq!(got[1].kind, bubble_engine::StreamEvent::Underrun);
+    assert_eq!(got[1].file, "late.wav");
+    let (events, missing, next) = r.h.status().dropout_events(Default::default());
+    assert!(!r.h.status().dropout_events_since(next));
+    assert_eq!(missing, 0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, bubble_engine::DropoutKind::DiskLate);
+    assert_eq!(events[0].c, 1);
+    r.streamer.set_paused(false);
+}
+
+#[test]
+fn a_play_that_runs_out_often_is_reported_once_and_summed_up_at_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("often.wav");
+    ramp_wav(&path, SR as usize * 10, SR);
+    let s = streamed(&path, &[]);
+    let mut r = Rig::new();
+    r.streamer.set_paused(true);
+    r.play(1, &s, PlayParams::default());
+    // Out once at the end of the head...
+    let mut out = vec![0.0; 10_000 * 2];
+    assert_no_alloc(|| r.m.process(&mut out));
+    // ... the disk catches up (4 s ahead), then falls behind again past that.
+    r.streamer.set_paused(false);
+    r.render(1_024);
+    r.streamer.set_paused(true);
+    let mut out = vec![0.0; 512 * 2];
+    for _ in 0..(SR as usize * 5 / 512) {
+        assert_no_alloc(|| r.m.process(&mut out));
+    }
+    assert_eq!(r.underruns().0, 2);
+    let got = reports(&r, 2);
+    assert_eq!(got[0].kind, bubble_engine::StreamEvent::Handover);
+    assert_eq!(got[1].kind, bubble_engine::StreamEvent::Underrun);
+    // The second time is not reported on its own...
+    assert!(r.streamer.take_reports().is_empty());
+    // ... but when the play ends.
+    r.send(EngineCommand::Stop {
+        target: bubble_engine::StopTarget::All,
+        fade: None,
+    });
+    for _ in 0..20 {
+        assert_no_alloc(|| r.m.process(&mut out));
+    }
+    r.h.collect_garbage();
+    let got = reports(&r, 1);
+    assert_eq!(got[0].kind, bubble_engine::StreamEvent::Ended { underruns: 2 });
+    r.streamer.set_paused(false);
 }

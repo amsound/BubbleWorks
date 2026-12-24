@@ -9,6 +9,8 @@
 //!   from disk by [`stream`].
 
 pub mod buffer;
+mod callback_watch;
+pub mod clock;
 pub mod command;
 mod decode;
 pub mod device;
@@ -19,6 +21,7 @@ mod device_rate;
 mod device_rate;
 pub mod device_volume;
 pub mod engine;
+pub mod events;
 pub mod loader;
 pub mod markers;
 pub mod mixer;
@@ -33,14 +36,15 @@ pub use command::{
     CartKey, EndReason, EngineCommand, EngineEvent, Fade, FadeCurve, LIMIT_CHANNELS, PlayParams,
     Retrigger, SectionPlan, StopOthers, StopTarget, VoiceId,
 };
+pub use events::{DropoutEvent, DropoutKind};
 pub use engine::{CommandQueueFull, Engine, EngineConfig, EngineHandle};
 pub use mixer::{MAX_BLOCK, Mixer};
 pub use overview::Overview;
 pub use playable::Playable;
 pub use status::{
-    Diagnostics, EngineStatus, METER_CHANNELS, VoicePeaks, VoicePhase, VoiceSection, VoiceView,
+    Diagnostics, EngineStatus, EventMark, METER_CHANNELS, VoicePeaks, VoicePhase, VoiceSection, VoiceView,
 };
-pub use stream::{Streamer, VoiceStream};
+pub use stream::{StreamEvent, StreamReport, Streamer, VoiceStream};
 pub use testsignal::{TestSignal, test_buffers};
 
 /// Converts decibels to linear gain (−inf for very low values).

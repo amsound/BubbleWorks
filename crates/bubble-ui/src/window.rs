@@ -9,6 +9,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit;
 
 use crate::MainWindow;
+use crate::places::{self, Area, Edges};
 
 /// The window's current place in logical points,
 /// or `None` while it is minimised or full screen.
@@ -68,7 +69,14 @@ pub fn restore_place(ui: &MainWindow, place: Option<WindowPlace>) {
         return;
     };
     w.set_size(slint::LogicalSize::new(p.w, p.h));
-    w.set_position(slint::LogicalPosition::new(p.x, p.y));
+    // The place kept is the window's outer corner (`place`). A Mac has to be asked for it
+    // another way before the window is made (`move_to`): asked for as it is, the window
+    // opened its title bar's height higher at every launch (B-148).
+    if cfg!(target_os = "macos") {
+        move_to(w, p.x, p.y);
+    } else {
+        w.set_position(slint::LogicalPosition::new(p.x, p.y));
+    }
     #[cfg(windows)]
     RESIZE_LATER.with(|r| r.set(Some((p.w, p.h))));
     if p.maximized {
@@ -347,28 +355,7 @@ pub fn system_dark(ui: &MainWindow) -> Option<bool> {
     #[cfg(windows)]
     {
         let _ = ui;
-        use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
-        };
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        let value = wide("AppsUseLightTheme");
-        let mut light = 0u32;
-        let mut len = std::mem::size_of::<u32>() as u32;
-        // SAFETY: NUL-terminated names and a 4-byte buffer, as a DWORD takes.
-        let r = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&mut light as *mut u32).cast(),
-                &mut len,
-            )
-        };
-        // No value at all: Windows' own default, light.
-        Some(r == 0 && light == 0)
+        Some(windows_apps_dark())
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     ui.window()
@@ -377,9 +364,39 @@ pub fn system_dark(ui: &MainWindow) -> Option<bool> {
         .map(|t| t == winit::window::Theme::Dark)
 }
 
+/// Windows: whether programs are to be dark (Settings > Personalisation > Colours), read
+/// from the setting itself.
+#[cfg(windows)]
+fn windows_apps_dark() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut light = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated names and a 4-byte buffer, as a DWORD takes.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    // No value at all: Windows' own default, light.
+    r == 0 && light == 0
+}
+
 /// The title bar (and on a Mac the app's menus, which macOS draws in the app's
-/// appearance) follow Bubble's appearance, not only the system's (W4).
+/// appearance) follow Bubble's appearance, not only the system's (W4). On Windows every
+/// Bubble window's title bar, the menu bar and the drop-down menus do (B-122).
 pub fn set_title_bar_theme(ui: &MainWindow, a: Appearance) {
+    #[cfg(not(windows))]
     ui.window().with_winit_window(|w| {
         w.set_theme(match a {
             Appearance::System => None,
@@ -388,7 +405,24 @@ pub fn set_title_bar_theme(ui: &MainWindow, a: Appearance) {
         })
     });
     #[cfg(windows)]
-    set_menu_theme(a);
+    {
+        let forced = match a {
+            Appearance::System => None,
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+        };
+        FORCED_DARK.store(
+            match forced {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        theme_all_title_bars();
+        i_slint_backend_winit::set_menu_bar_theme(ui.window(), forced);
+        set_menu_theme(a);
+    }
     #[cfg(target_os = "macos")]
     {
         use objc2::MainThreadMarker;
@@ -409,6 +443,158 @@ pub fn set_title_bar_theme(ui: &MainWindow, a: Appearance) {
         let appearance = name.and_then(NSAppearance::appearanceNamed);
         NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
     }
+}
+
+/// Windows: Bubble's own Light (1) or Dark (2) choice for the title bars, or 0 to follow
+/// the system.
+#[cfg(windows)]
+static FORCED_DARK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Windows: whether Bubble shows the system's appearance now (not a Light or Dark of its
+/// own, from Settings, the audit or the soak).
+#[cfg(windows)]
+pub fn follows_system() -> bool {
+    FORCED_DARK.load(std::sync::atomic::Ordering::Relaxed) == 0
+}
+
+/// Windows: whether title bars are to be dark: Bubble's choice, else the system's.
+#[cfg(windows)]
+fn title_bars_dark() -> bool {
+    match FORCED_DARK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => windows_apps_dark(),
+    }
+}
+
+/// Windows: every Bubble window's title bar in Bubble's appearance. winit themed only
+/// the window it was asked about (the main window), and the tool windows kept the
+/// system's dark or light whatever Bubble showed (B-122).
+#[cfg(windows)]
+fn theme_all_title_bars() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GWL_STYLE, GetWindowLongW, WS_CAPTION,
+    };
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> i32 {
+        // SAFETY: a window handle Windows has just given.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        // Windows with a title bar only (not winit's hidden message window).
+        if style & WS_CAPTION == WS_CAPTION {
+            theme_title_bar(hwnd as isize);
+        }
+        1
+    }
+    // SAFETY: the interface thread's own windows (every Bubble window is made there),
+    // with a callback that only reads and themes each.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
+}
+
+/// Windows: one window's title bar in Bubble's appearance, kept so when Windows sends a
+/// setting change: winit then puts the system's theme back on every window, as it was
+/// never told of Bubble's choice (its `set_theme` does not remember one on Windows).
+#[cfg(windows)]
+fn theme_title_bar(hwnd: isize) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_NCDESTROY, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    };
+    /// The subclass's id on the window (1 to 3 are Bubble's other subclasses).
+    const THEME_SUBCLASS: usize = 4;
+
+    /// Sets the title bar's theme. The subclass's data keeps what was set last (0 none
+    /// yet, 1 light, 2 dark): when that changes the frame is redrawn, as Windows 10
+    /// often leaves the caption as it was until the window's focus changes. It is set
+    /// again each time, as winit may have put the system's theme back meanwhile.
+    fn apply(hwnd: HWND) {
+        use windows_sys::Win32::UI::Shell::GetWindowSubclass;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+        // DWMWA_USE_IMMERSIVE_DARK_MODE: 20 since Windows 10 20H1, 19 before it.
+        let attribute = if windows_build() >= 18985 { 20 } else { 19 };
+        let dark = title_bars_dark();
+        let value: i32 = dark.into();
+        // SAFETY: a window of ours and a BOOL, as the attribute takes. Windows before
+        // 1809 refuses the attribute and keeps its light title bar.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &value as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        let now = if dark { 2 } else { 1 };
+        let mut before = 0usize;
+        // SAFETY: this window's own subclass and its data, on its thread.
+        let found = unsafe { GetWindowSubclass(hwnd, Some(proc), THEME_SUBCLASS, &mut before) };
+        if found != 0 && before != now {
+            // SAFETY: as above; the frame is only redrawn, nothing moves or activates.
+            unsafe {
+                SetWindowSubclass(hwnd, Some(proc), THEME_SUBCLASS, now);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    unsafe extern "system" fn proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        // SAFETY: passes the message on, as a subclass must; winit handles it there.
+        let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        match msg {
+            // After winit has put the system's theme back: Bubble's choice again (or the
+            // system's new one, if Bubble follows it).
+            WM_SETTINGCHANGE | WM_THEMECHANGED => apply(hwnd),
+            // SAFETY: this window's own subclass, removed as it goes.
+            WM_NCDESTROY => unsafe {
+                RemoveWindowSubclass(hwnd, Some(proc), THEME_SUBCLASS);
+            },
+            _ => {}
+        }
+        r
+    }
+
+    let hwnd = hwnd as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    use windows_sys::Win32::UI::Shell::GetWindowSubclass;
+    let mut data = 0usize;
+    // SAFETY: a window of ours, on its own thread, and a function valid for the whole
+    // run; the subclass is added once, with nothing set yet.
+    unsafe {
+        if GetWindowSubclass(hwnd, Some(proc), THEME_SUBCLASS, &mut data) == 0 {
+            SetWindowSubclass(hwnd, Some(proc), THEME_SUBCLASS, 0);
+        }
+    }
+    apply(hwnd);
+}
+
+/// A window's title bar in Bubble's appearance (Windows; set for the others by
+/// `set_title_bar_theme`): for a window made again.
+pub fn theme_title_bar_of(w: &slint::Window) {
+    #[cfg(windows)]
+    theme_title_bar(hwnd(w));
+    #[cfg(not(windows))]
+    let _ = w;
 }
 
 /// Windows: the drop-down and right-click menus follow Bubble's appearance (Windows
@@ -536,8 +722,11 @@ pub fn on_session_end(
         use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonCreate;
         use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SC_CLOSE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SYSCOMMAND,
+            SC_CLOSE, WM_CLOSE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+            WM_SYSCOMMAND,
         };
+
+        const SC_SCREENSAVE: u32 = 0xF140;
 
         /// ENDSESSION_CRITICAL: Windows will not wait, whatever is answered.
         const CRITICAL: isize = 0x4000_0000;
@@ -576,6 +765,13 @@ pub fn on_session_end(
                 const { std::cell::Cell::new(None) });
             if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) as u32 == SC_CLOSE {
                 USER_CLOSE.set(Some(std::time::Instant::now()));
+            }
+            // Asked of the window in front before a screen saver starts: not over a show.
+            if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) as u32 == SC_SCREENSAVE {
+                return 0;
+            }
+            if msg == WM_POWERBROADCAST {
+                crate::awake::power_message(wparam, lparam);
             }
             if msg == WM_CLOSE {
                 let user = USER_CLOSE
@@ -640,6 +836,7 @@ pub fn on_session_end(
         {
             // SAFETY: the main window, and a function valid for the whole run.
             unsafe { SetWindowSubclass(h.hwnd.get() as HWND, Some(proc), 1, 0) };
+            crate::awake::watch_screen(h.hwnd.get() as HWND);
         }
     }
     // macOS: Quit from the Dock, a script, or logging out sends the app `terminate:`,
@@ -956,6 +1153,8 @@ fn finish<T: slint::ComponentHandle + 'static>(win: &T, ui: &MainWindow, minimis
         set_icon(w);
         keep_above(w, p);
         no_maximise(w, minimise);
+        // Its title bar in Bubble's appearance, not only the system's (B-122).
+        theme_title_bar_of(w);
     }
     apply(win.window(), ui.window(), minimise);
     let (w, p) = (win.as_weak(), ui.as_weak());
@@ -999,22 +1198,6 @@ pub fn pointer_in_window(ui: &MainWindow) -> Option<(f32, f32)> {
         ((py - inner.y as f64) / s) as f32,
     ))
 }
-
-/// Places a tool window (`w` × `h` logical points, before it is shown) in the middle of
-/// the main window, and inside it when it fits: never under the Windows taskbar or
-/// off the bottom of the screen when the main window is maximised.
-/// The tallest a tool window may be (logical): the parent's screen less a title bar,
-/// the taskbar or Dock and a margin.
-fn tallest_allowed(parent: &slint::Window) -> f32 {
-    // The work area less the tool window's title bar and a margin, and never more than
-    // `TOOL_MAX_HEIGHT`: a section with a long list (pages, groups) scrolls instead.
-    work_area(parent)
-        .map_or(700.0, |(_, _, _, h)| h - 80.0)
-        .min(TOOL_MAX_HEIGHT)
-}
-
-/// The tallest a Settings or Session Settings window opens (its pages scroll beyond).
-const TOOL_MAX_HEIGHT: f32 = 720.0;
 
 /// Whether the window, not maximised, has its visible frame exactly on the work area of
 /// its screen (within 2 pixels): how Windows stretches windows in tablet posture. A
@@ -1071,112 +1254,538 @@ pub fn stretched_over_screen(ui: &MainWindow) -> bool {
     }
 }
 
-/// The work area (the screen without the taskbar or Dock) of the monitor holding
-/// `win`, in logical points: (x, y, width, height).
-pub fn work_area(win: &slint::Window) -> Option<(f32, f32, f32, f32)> {
-    let s = win.scale_factor();
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+/// What the system adds round a window on the main window's screen.
+#[cfg(windows)]
+fn edges(main: &slint::Window) -> Edges {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
+    };
+    let s = main.scale_factor();
+    let (border, top) =
+        frame_at((s * 96.0).round() as u32).map_or(Edges::nearly(s), |(b, t)| (b as f32, t as f32));
+    // Windows 11 says how thick its line is; Windows 10 cannot, and draws one pixel.
+    let mut line = 0u32;
+    if let Ok(RawWindowHandle::Win32(h)) = main.window_handle().window_handle().map(|h| h.as_raw()) {
+        // SAFETY: a plain query on the window's own handle into a number of the size given.
+        let r = unsafe {
+            DwmGetWindowAttribute(
+                h.hwnd.get() as _,
+                DWMWA_VISIBLE_FRAME_BORDER_THICKNESS as u32,
+                (&mut line as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
         };
-        if let Ok(RawWindowHandle::Win32(h)) =
-            win.window_handle().window_handle().map(|h| h.as_raw())
-        {
-            // SAFETY: plain queries on the window's own handle; MONITORINFO is sized
-            // before the call.
-            unsafe {
-                let mon = MonitorFromWindow(h.hwnd.get() as _, MONITOR_DEFAULTTONEAREST);
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(mon, &mut info) != 0 {
-                    let r = info.rcWork;
-                    return Some((
-                        r.left as f32 / s,
-                        r.top as f32 / s,
-                        (r.right - r.left) as f32 / s,
-                        (r.bottom - r.top) as f32 / s,
-                    ));
-                }
-            }
+        if r != 0 {
+            line = 0;
         }
     }
-    win.with_winit_window(|w| {
-        w.current_monitor().map(|m| {
-            let (p, z) = (m.position(), m.size());
-            // No work area here: allow for a menu bar and a Dock.
-            let top = if cfg!(target_os = "macos") { 25.0 } else { 0.0 };
-            let bottom = if cfg!(target_os = "macos") { 80.0 } else { 0.0 };
-            (
-                p.x as f32 / s,
-                p.y as f32 / s + top,
-                z.width as f32 / s,
-                z.height as f32 / s - top - bottom,
-            )
-        })
+    Edges::windows(border, top, line.max(1) as f32, s)
+}
+
+/// What Windows says is round the inside of an ordinary window without menus, in pixels: at
+/// the left, right and bottom, and at the top.
+#[cfg(windows)]
+fn frame_at(dpi: u32) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+    // SAFETY: all zeros is an empty RECT.
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    // SAFETY: grows the empty RECT by the frame.
+    let ok = unsafe { AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, 0, 0, dpi) };
+    (ok != 0).then_some((-r.left, -r.top))
+}
+
+#[cfg(not(windows))]
+fn edges(_main: &slint::Window) -> Edges {
+    Edges { hidden: 0.0, line: 0.0, title: title_bar() }
+}
+
+/// The height of a tool window's title bar on a Mac (Windows': `edges`).
+fn title_bar() -> f32 {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        use objc2_app_kit::{NSWindow, NSWindowStyleMask};
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let inside = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 400.0));
+        let frame = NSWindow::frameRectForContentRect_styleMask(
+            inside,
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
+            mtm,
+        );
+        return (frame.size.height - inside.size.height) as f32;
+    }
+    0.0
+}
+
+/// Pixels to one unit of `places`' sums for a place `w` reports. Windows: the desktop is
+/// in pixels, whatever each screen's scale, so the main window's scale does for all. A Mac:
+/// the desktop is in points, and a window reports them times its own screen's scale.
+fn unit(w: &slint::Window, main: &slint::Window) -> f32 {
+    if cfg!(target_os = "macos") {
+        w.scale_factor()
+    } else {
+        main.scale_factor()
+    }
+}
+
+/// What shows of a window: with its title bar, and without it (and without its menus).
+/// None before the window exists.
+fn areas(w: &slint::Window, main: &slint::Window) -> Option<(Area, Area)> {
+    let s = unit(w, main);
+    let (top, inside) = on_desktop(w)?;
+    let inside = Area { x: inside.x / s, y: inside.y / s, w: inside.w / s, h: inside.h / s };
+    Some((edges(main).around(&inside, top / s), inside))
+}
+
+/// The top of a window and its inside, in the units the window reports. Windows is asked
+/// itself, so that a test can do it with a window that is not Slint's.
+#[cfg(windows)]
+fn on_desktop(w: &slint::Window) -> Option<(f32, Area)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+    let handle = w.window_handle();
+    let RawWindowHandle::Win32(h) = handle.window_handle().ok()?.as_raw() else { return None };
+    let h = h.hwnd.get() as _;
+    // SAFETY: plain queries on the window's own handle, into places of the right kind.
+    unsafe {
+        let (mut outer, mut size): (RECT, RECT) = std::mem::zeroed();
+        let mut at = POINT { x: 0, y: 0 };
+        let ok = GetWindowRect(h, &mut outer) != 0
+            && GetClientRect(h, &mut size) != 0
+            && ClientToScreen(h, &mut at) != 0;
+        let inside = Area { x: at.x as f32, y: at.y as f32, w: size.right as f32, h: size.bottom as f32 };
+        ok.then_some((outer.top as f32, inside))
+    }
+}
+
+#[cfg(not(windows))]
+fn on_desktop(w: &slint::Window) -> Option<(f32, Area)> {
+    w.with_winit_window(|w| {
+        let (outer, inner) = (w.outer_position().ok()?, w.inner_position().ok()?);
+        let size = w.inner_size();
+        let inside =
+            Area { x: inner.x as f32, y: inner.y as f32, w: size.width as f32, h: size.height as f32 };
+        Some((outer.y as f32, inside))
     })
     .flatten()
 }
 
-/// A settings window's height: its first page's (`wanted`), on the screen, or
-/// `default` when that could not be measured.
-pub fn settings_height(parent: &slint::Window, wanted: f32, default: f32) -> f32 {
-    let h = if wanted >= 300.0 { wanted.ceil() } else { default };
-    h.min(tallest_allowed(parent)).max(380.0)
-}
-
-/// Centres a window of w × h (logical) on the screen holding `parent` (its work area:
-/// never under the taskbar). Worked in that screen's pixels, so it lands right on a
-/// second screen of another scale too.
-pub fn centre_on_screen(child: &slint::Window, parent: &slint::Window, w: f32, h: f32) {
-    // The title bar is outside `h`.
-    const TITLE: f32 = 32.0;
-    let s = parent.scale_factor();
-    match work_area(parent) {
-        Some((ax, ay, aw, ah)) => {
-            let x = (ax + ((aw - w) / 2.0).max(0.0)) * s;
-            let y = (ay + ((ah - h - TITLE) / 2.0).max(0.0)) * s;
-            child.set_position(slint::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+/// The usable part (without the taskbar, or the Dock and menu bar) of the screen holding
+/// the main window.
+pub fn usable_screen(main: &slint::Window) -> Option<Area> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = main.window_handle();
+    let handle = handle.window_handle().ok()?.as_raw();
+    #[cfg(windows)]
+    if let RawWindowHandle::Win32(h) = handle {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        let s = main.scale_factor();
+        // SAFETY: plain queries on the window's own handle; MONITORINFO is sized before
+        // the call.
+        unsafe {
+            let mon = MonitorFromWindow(h.hwnd.get() as _, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut info) != 0 {
+                let r = info.rcWork;
+                return Some(Area {
+                    x: r.left as f32 / s,
+                    y: r.top as f32 / s,
+                    w: (r.right - r.left) as f32 / s,
+                    h: (r.bottom - r.top) as f32 / s,
+                });
+            }
         }
-        None => place_over(child, parent, w, h),
+    }
+    #[cfg(target_os = "macos")]
+    if let RawWindowHandle::AppKit(h) = handle {
+        use objc2::rc::Retained;
+        use objc2_app_kit::{NSScreen, NSView};
+        let mtm = objc2::MainThreadMarker::new()?;
+        // SAFETY: the window's own view, on the main thread.
+        let view = unsafe { Retained::retain(h.ns_view.as_ptr() as *mut NSView) }?;
+        let screen = view
+            .window()
+            .and_then(|w| w.screen())
+            .or_else(|| NSScreen::mainScreen(mtm))?;
+        let v = screen.visibleFrame();
+        // AppKit measures up from the bottom of the first screen; windows are placed down
+        // from its top.
+        let top = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+        return Some(Area {
+            x: v.origin.x as f32,
+            y: (top - v.origin.y - v.size.height) as f32,
+            w: v.size.width as f32,
+            h: v.size.height as f32,
+        });
+    }
+    let _ = handle;
+    None
+}
+
+/// Moves a window's outer top left corner to a place on the desktop (Windows: pixels; a
+/// Mac: points), shown yet or not.
+fn move_to(w: &slint::Window, x: f32, y: f32) {
+    if cfg!(target_os = "macos") {
+        // A window not made yet is made with the inside of it at the place asked for, and
+        // its title bar above.
+        let made = w.with_winit_window(|_| ()).is_some();
+        let y = if made { y } else { y + title_bar() };
+        w.set_position(slint::LogicalPosition::new(x, y));
+    } else {
+        w.set_position(slint::PhysicalPosition::new(x.round() as i32, y.round() as i32));
     }
 }
 
-/// Whether a window at this place (a point on its title bar) would be in a screen's
-/// work area now: a remembered place can be off every screen once a monitor is
-/// unplugged, or under the taskbar.
-pub fn on_a_screen(any: &slint::Window, pos: slint::PhysicalPosition) -> bool {
-    any.with_winit_window(|w| {
-        let s = w.scale_factor();
-        let probe = (pos.x + (60.0 * s) as i32, pos.y + (12.0 * s) as i32);
-        w.available_monitors().any(|m| {
+/// Puts a window, its inside `size`, where `places` worked out.
+fn put(w: &slint::Window, main: &slint::Window, at: &Area, size: slint::LogicalSize) -> Kept {
+    let s = if cfg!(target_os = "macos") { 1.0 } else { main.scale_factor() };
+    let (x, y) = edges(main).outer(at);
+    let kept = Kept {
+        x: x * s,
+        y: y * s,
+        middle: ((at.x + at.w / 2.0) * s, (at.y + at.h / 2.0) * s),
+        size,
+    };
+    move_to(w, kept.x, kept.y);
+    kept
+}
+
+/// Checks a window just shown is where it was put, once it exists, and puts it right if not.
+///
+/// Windows makes a window on a screen of its own choice, at that screen's scale, and only
+/// then moves it. Next to a screen of another scale it can be so big at first that most of
+/// it still lies on the wrong one, and it keeps that one's scale. Done at once, and again a
+/// moment later when any change of scale has gone through, unless the window was moved or
+/// sized meanwhile. Nothing moves when it is right, as it is with one screen.
+pub fn settle<T: slint::ComponentHandle + 'static>(win: &T, put: Kept) {
+    settle_when_made(win.as_weak(), put, 100);
+}
+
+/// What `settle` asks of a window: a real one, or a test's pretend one.
+trait OnDesktop: Clone + 'static {
+    /// As `real_place`.
+    fn place(&self) -> Option<(f32, f32, f32)>;
+    /// The screens whose scale its place and size depend on: none on a Mac, where both are
+    /// in points and right whatever the scale.
+    fn scaling_screens(&self) -> Vec<Screen>;
+    /// With its borders, in pixels.
+    fn outer_size(&self) -> (f32, f32);
+    /// Its inside, in pixels, as the system has it.
+    fn inner_size(&self) -> Option<(u32, u32)>;
+    /// Its inside, as Slint has it.
+    fn size(&self) -> slint::LogicalSize;
+    fn move_to(&self, x: f32, y: f32);
+    fn set_size(&self, size: slint::LogicalSize);
+}
+
+impl<T: slint::ComponentHandle + 'static> OnDesktop for slint::Weak<T> {
+    fn place(&self) -> Option<(f32, f32, f32)> {
+        real_place(self.upgrade()?.window())
+    }
+    fn scaling_screens(&self) -> Vec<Screen> {
+        match self.upgrade() {
+            Some(w) if !cfg!(target_os = "macos") => screens(w.window()),
+            _ => Vec::new(),
+        }
+    }
+    fn outer_size(&self) -> (f32, f32) {
+        let size = self.upgrade().and_then(|w| w.window().with_winit_window(|w| w.outer_size()));
+        size.map_or((0.0, 0.0), |s| (s.width as f32, s.height as f32))
+    }
+    fn inner_size(&self) -> Option<(u32, u32)> {
+        self.upgrade()?.window().with_winit_window(|w| w.inner_size().into())
+    }
+    fn size(&self) -> slint::LogicalSize {
+        self.upgrade().map_or_else(Default::default, |w| w.window().size().to_logical(w.window().scale_factor()))
+    }
+    fn move_to(&self, x: f32, y: f32) {
+        if let Some(w) = self.upgrade() {
+            move_to(w.window(), x, y);
+        }
+    }
+    fn set_size(&self, size: slint::LogicalSize) {
+        if let Some(w) = self.upgrade() {
+            w.window().set_size(size);
+        }
+    }
+}
+
+fn settle_when_made(w: impl OnDesktop, put: Kept, tries: u32) {
+    use std::time::Duration;
+    // It is made in the event loop's next turn: looked for every 10 ms, for a second.
+    let wait = Duration::from_millis(if tries == 100 { 0 } else { 10 });
+    slint::Timer::single_shot(wait, move || {
+        let Some(before) = w.place() else {
+            if tries > 0 {
+                settle_when_made(w, put, tries - 1);
+            }
+            return;
+        };
+        correct(&w, &put, before);
+        let left = (w.place(), w.inner_size());
+        slint::Timer::single_shot(Duration::from_millis(150), move || {
+            let Some(place) = w.place().filter(|p| Some(*p) == left.0) else { return };
+            // Its size only now: Slint has heard of a change of scale by this time.
+            let sized = w.inner_size() != left.1;
+            correct(&w, &put, place);
+            if sized {
+                return;
+            }
+            let size = w.size();
+            if (size.width - put.size.width).abs() > 1.5 || (size.height - put.size.height).abs() > 1.5 {
+                w.set_size(put.size);
+            }
+        });
+    });
+}
+
+/// A screen: where it is and how big, in the units of `Kept`, and its scale.
+#[derive(Clone, Copy)]
+struct Screen {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+}
+
+impl Screen {
+    fn holds(&self, (x, y): (f32, f32)) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+}
+
+/// The screens there are; none before the window exists.
+fn screens(w: &slint::Window) -> Vec<Screen> {
+    w.with_winit_window(|w| {
+        let screen = |m: winit::monitor::MonitorHandle| {
+            let scale = m.scale_factor() as f32;
+            let u = if cfg!(target_os = "macos") { scale } else { 1.0 };
             let (p, z) = (m.position(), m.size());
-            probe.0 >= p.x
-                && probe.1 >= p.y
-                && probe.0 < p.x + z.width as i32
-                && probe.1 < p.y + z.height as i32
-        })
+            Screen {
+                x: p.x as f32 / u,
+                y: p.y as f32 / u,
+                w: z.width as f32 / u,
+                h: z.height as f32 / u,
+                scale,
+            }
+        };
+        w.available_monitors().map(screen).collect()
     })
-    .unwrap_or(false)
+    .unwrap_or_default()
 }
 
-pub fn place_over(child: &slint::Window, parent: &slint::Window, w: f32, h: f32) {
-    let s = parent.scale_factor();
-    let pos = parent.position();
-    let size = parent.size();
-    let (px, py) = (pos.x as f32 / s, pos.y as f32 / s);
-    let (pw, ph) = (size.width as f32 / s, size.height as f32 / s);
-    // The tool window's title bar is outside `h`.
-    const TITLE: f32 = 32.0;
-    let mut x = px + (pw - w) / 2.0;
-    let mut y = py + (ph - h - TITLE) / 2.0;
-    // Centred on the window, but wholly on its screen and never under the taskbar.
-    if let Some((ax, ay, aw, ah)) = work_area(parent) {
-        x = x.min(ax + aw - w).max(ax);
-        y = y.min(ay + ah - h - TITLE).max(ay);
+/// A window's outer place on the desktop (Windows: pixels; a Mac: points) and its scale, as
+/// the system has them. None before it exists, or while it is minimised or fills the screen.
+fn real_place(w: &slint::Window) -> Option<(f32, f32, f32)> {
+    w.with_winit_window(|w| {
+        if w.is_minimized() == Some(true) || w.is_maximized() || w.fullscreen().is_some() {
+            return None;
+        }
+        let s = w.scale_factor() as f32;
+        let u = if cfg!(target_os = "macos") { s } else { 1.0 };
+        let p = w.outer_position().ok()?;
+        Some((p.x as f32 / u, p.y as f32 / u, s))
+    })
+    .flatten()
+}
+
+/// Moves a window to where it was put, if it is not there or has another screen's scale.
+fn correct(w: &impl OnDesktop, put: &Kept, (x, y, scale): (f32, f32, f32)) {
+    let off = |a: f32, b: f32| (a - b).abs() > 1.5;
+    let screen = w.scaling_screens().into_iter().find(|m| m.holds(put.middle));
+    let wrong_scale = screen.filter(|m| (m.scale - scale).abs() >= 0.01).map(|m| {
+        // The place that puts the window's middle on the screen's: whatever its size, most
+        // of it is then on that screen, so Windows gives it that scale.
+        let (width, height) = w.outer_size();
+        (m.x + (m.w - width) / 2.0, m.y + (m.h - height) / 2.0)
+    });
+    if wrong_scale.is_none() && !off(x, put.x) && !off(y, put.y) {
+        return;
     }
-    child.set_position(slint::LogicalPosition::new(x, y));
+    if let Some((x, y)) = wrong_scale {
+        w.move_to(x, y);
+    }
+    w.move_to(put.x, put.y);
+    bubble_core::log::info(&format!(
+        "a window opened at {x:.0},{y:.0} (scale {scale}); put at {:.0},{:.0}",
+        put.x, put.y
+    ));
+}
+
+/// Sizes a tool window not yet shown and puts it over the main window, wholly on its
+/// screen. Its inside is `full`; a side is shorter, down to `least`, only when the screen
+/// cannot hold it. Returns where it went and the size it got, for `settle`.
+pub fn open_over(
+    child: &slint::Window,
+    main: &slint::Window,
+    full: (f32, f32),
+    least: (f32, f32),
+) -> Option<Kept> {
+    let Some((whole, _)) = areas(main, main) else {
+        child.set_size(slint::LogicalSize::new(full.0, full.1));
+        return None;
+    };
+    let screen = usable_screen(main).unwrap_or(whole);
+    let edges = edges(main);
+    let w = places::side_that_fits(full.0, least.0, 2.0 * edges.line, screen.w);
+    let h = places::side_that_fits(full.1, least.1, edges.title, screen.h);
+    let size = slint::LogicalSize::new(w, h);
+    child.set_size(size);
+    let at = places::over(&whole, &screen, edges.shown((w, h)));
+    Some(put(child, main, &at, size))
+}
+
+/// Something in a window, on the desktop, from the window's `inside`.
+fn from_inside(inside: &Area, a: Area) -> Area {
+    Area {
+        x: inside.x + a.x,
+        y: inside.y + a.y,
+        ..a
+    }
+}
+
+/// `from_inside` for the audit.
+pub fn area_on_desktop(main: &slint::Window, a: Area) -> Option<Area> {
+    areas(main, main).map(|(_, inside)| from_inside(&inside, a))
+}
+
+/// For the audit: puts the main window so that `at` is what shows of it.
+pub fn move_main(ui: &MainWindow, at: &Area) {
+    let w = ui.window();
+    let Some((whole, inside)) = areas(w, w) else { return };
+    let line = edges(w).line;
+    let size = slint::LogicalSize::new(at.w - 2.0 * line, at.h - (whole.h - inside.h));
+    w.set_size(size);
+    put(w, w, at, size);
+}
+
+/// For the audit: gives a tool window this frame, as a drag of it and of its edges would.
+pub fn move_tool(w: &slint::Window, main: &slint::Window, at: &Area) {
+    let edges = edges(main);
+    let size = slint::LogicalSize::new(at.w - 2.0 * edges.line, at.h - edges.title);
+    w.set_size(size);
+    put(w, main, at, size);
+}
+
+/// For the audit: what the system says shows of a window, asked for another way than
+/// `areas` does, so the sums are not checked against themselves.
+pub fn real_frame(w: &slint::Window, main: &slint::Window) -> Option<Area> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = w.window_handle();
+    let handle = handle.window_handle().ok()?.as_raw();
+    #[cfg(windows)]
+    if let RawWindowHandle::Win32(h) = handle {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        };
+        let s = main.scale_factor();
+        // SAFETY: a plain query on the window's own handle into a RECT of the size given.
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            let size = std::mem::size_of::<RECT>() as u32;
+            let to = (&mut r as *mut RECT).cast();
+            if DwmGetWindowAttribute(h.hwnd.get() as _, DWMWA_EXTENDED_FRAME_BOUNDS as u32, to, size) == 0 {
+                return Some(Area {
+                    x: r.left as f32 / s,
+                    y: r.top as f32 / s,
+                    w: (r.right - r.left) as f32 / s,
+                    h: (r.bottom - r.top) as f32 / s,
+                });
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let RawWindowHandle::AppKit(h) = handle {
+        use objc2::rc::Retained;
+        use objc2_app_kit::{NSScreen, NSView};
+        let mtm = objc2::MainThreadMarker::new()?;
+        // SAFETY: the window's own view, on the main thread.
+        let view = unsafe { Retained::retain(h.ns_view.as_ptr() as *mut NSView) }?;
+        let f = view.window()?.frame();
+        let top = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+        return Some(Area {
+            x: f.origin.x as f32,
+            y: (top - f.origin.y - f.size.height) as f32,
+            w: f.size.width as f32,
+            h: f.size.height as f32,
+        });
+    }
+    let _ = (handle, main);
+    None
+}
+
+/// Puts a Speed bar not yet shown (its inside `w` × `h`) above or below its tile, and
+/// returns where, and that for `settle`. `tile` and `quick` (quick edit, while open) are in
+/// the main window's own coordinates; no tile when it is not on show. `open`: the other Speed bars, each with
+/// where it opened, for one whose window is not made yet.
+pub fn place_speed_bar<'a>(
+    child: &slint::Window,
+    main: &slint::Window,
+    (w, h): (f32, f32),
+    tile: Option<Area>,
+    quick: Option<Area>,
+    open: impl Iterator<Item = (&'a slint::Window, Option<Area>)>,
+) -> Option<(Area, Kept)> {
+    let (whole, inside) = areas(main, main)?;
+    let screen = usable_screen(main).unwrap_or(whole);
+    let [tile, quick] = [tile, quick].map(|a| a.map(|a| from_inside(&inside, a)));
+    let others: Vec<Area> = open
+        .filter_map(|(o, opened_at)| areas(o, main).map(|(whole, _)| whole).or(opened_at))
+        .collect();
+    let at = places::speed_bar(edges(main).shown((w, h)), &screen, &whole, tile, quick, &others);
+    let kept = put(child, main, &at, slint::LogicalSize::new(w, h));
+    Some((at, kept))
+}
+
+/// Where a window is on the desktop and how big, to open it there again or to check it
+/// opened there (Windows: pixels; a Mac: points).
+#[derive(Clone, Copy)]
+pub struct Kept {
+    x: f32,
+    y: f32,
+    /// A point well inside it: the screen it belongs to is the one holding this.
+    middle: (f32, f32),
+    /// Its inside.
+    pub size: slint::LogicalSize,
+}
+
+/// A window's place and size now.
+pub fn keep(w: &slint::Window) -> Kept {
+    let s = if cfg!(target_os = "macos") { w.scale_factor() } else { 1.0 };
+    let (pos, size) = (w.position(), w.size());
+    let (x, y) = (pos.x as f32 / s, pos.y as f32 / s);
+    Kept {
+        x,
+        y,
+        middle: (x + size.width as f32 / s / 2.0, y + size.height as f32 / s / 2.0),
+        size: size.to_logical(w.scale_factor()),
+    }
+}
+
+/// Puts a window not yet shown back where it was, unless that is off every screen now (a
+/// monitor unplugged): then None, and nothing is done.
+pub fn put_back(child: &slint::Window, main: &slint::Window, kept: Kept) -> Option<Kept> {
+    let s = if cfg!(target_os = "macos") { 1.0 } else { main.scale_factor() };
+    put_back_on(child, &screens(main), s, kept)
+}
+
+fn put_back_on(child: &slint::Window, screens: &[Screen], s: f32, kept: Kept) -> Option<Kept> {
+    // A point on its title bar must be on a screen.
+    let on_a_screen = screens.iter().any(|m| m.holds((kept.x + 60.0 * s, kept.y + 12.0 * s)));
+    if on_a_screen {
+        move_to(child, kept.x, kept.y);
+        child.set_size(kept.size);
+    }
+    on_a_screen.then_some(kept)
 }
 
 /// Windows: turns the window's open, close, minimise and maximise animations on or off.
@@ -1400,12 +2009,17 @@ pub fn icon() -> slint::Image {
     slint::Image::from_rgba8(buf)
 }
 
-/// Brings Slint's default macOS app menu in line with the Mac: Quit (⌘Q) closes the
-/// window, so it asks about unsaved changes like the close button does; a Settings…
-/// item for this computer's settings (`on_settings`, ⌘, as on any Mac); and a Window menu. Slint rebuilds the menu bar when the menus change, so this is checked on
-/// every refresh and only acts when its changes are missing.
+/// Brings Slint's default macOS app menu in line with the Mac: Quit (⌘Q) asks first, as
+/// closing the main window does, whichever window is in front (`on_quit`); a Settings…
+/// item for this computer's settings (`on_settings`, ⌘, as on any Mac); and a Window menu.
+/// Slint keeps the app menu and the Window menu when the other menus change
+/// (vendor/README.md); this is checked on every refresh and only acts when its changes are
+/// missing.
 #[cfg(target_os = "macos")]
-pub fn patch_app_menu() {
+///
+/// `on`: whether its Settings… and About do anything now, and `quit`: whether Quit does;
+/// dimmed if not.
+pub fn patch_app_menu(on: bool, quit: bool) {
     use objc2::{MainThreadMarker, sel};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
@@ -1416,8 +2030,8 @@ pub fn patch_app_menu() {
     let app = NSApplication::sharedApplication(mtm);
     let Some(main) = app.mainMenu() else { return };
     let window = NSString::from_str("Window");
-    // Slint rebuilds its items when the menus change and our Window menu can end up
-    // first, where macOS would show it as the app menu: keep it last.
+    // Slint puts its own menus before our Window menu; should it ever not be last, move it
+    // (first in the bar, macOS would show it as the app menu).
     if let Some(item) = main.itemWithTitle(&window)
         && main.indexOfItem(&item) != main.numberOfItems() - 1
     {
@@ -1430,7 +2044,7 @@ pub fn patch_app_menu() {
             m.itemAtIndex(i).is_some_and(|it| {
                 it.keyEquivalent().to_string() == "q"
                     && (it.action() == Some(sel!(terminate:))
-                        || it.action() == Some(sel!(performClose:)))
+                        || it.action() == Some(sel!(quitBubble:)))
             })
         })
     };
@@ -1441,21 +2055,27 @@ pub fn patch_app_menu() {
     else {
         return;
     };
-    // Slint titles it "App"; once the menu bar changes macOS shows that title.
-    let name = NSString::from_str("BubbleWorks");
+    // Slint titles it after the program's file, which a test build may have renamed. Only
+    // the item, never the menu's own title: macOS (13 at least) keeps its mark for the
+    // bold app name there, and a new title overwrites it, so the name went to normal
+    // weight (B-137).
     if app_item.title().to_string() != "BubbleWorks" {
-        app_item.setTitle(&name);
-        app_menu.setTitle(&name);
+        app_item.setTitle(&NSString::from_str("BubbleWorks"));
     }
+    let target = SETTINGS_TARGET.with(|t| {
+        t.borrow_mut()
+            .get_or_insert_with(|| SettingsTarget::new(mtm))
+            .clone()
+    });
     for i in 0..app_menu.numberOfItems() {
         if let Some(item) = app_menu.itemAtIndex(i)
             && item.action() == Some(sel!(terminate:))
         {
-            // SAFETY: performClose: is a standard NSWindow action, sent to the key
-            // window through the responder chain (nil target).
+            // SAFETY: quitBubble: is implemented by `SettingsTarget`, kept alive in
+            // SETTINGS_TARGET for the life of the app.
             unsafe {
-                item.setAction(Some(sel!(performClose:)));
-                item.setTarget(None);
+                item.setAction(Some(sel!(quitBubble:)));
+                item.setTarget(Some(&target));
             }
         }
     }
@@ -1472,11 +2092,6 @@ pub fn patch_app_menu() {
                 &NSString::from_str(","),
             )
         };
-        let target = SETTINGS_TARGET.with(|t| {
-            t.borrow_mut()
-                .get_or_insert_with(|| SettingsTarget::new(mtm))
-                .clone()
-        });
         // SAFETY: the target answers the item's action.
         unsafe { item.setTarget(Some(&target)) };
         app_menu.insertItem_atIndex(&item, 2);
@@ -1488,11 +2103,6 @@ pub fn patch_app_menu() {
     // Objective-C exception when it next rebuilt the menu, which aborted Bubble as a
     // session opened.
     let about = NSString::from_str("About BubbleWorks");
-    let target = SETTINGS_TARGET.with(|t| {
-        t.borrow_mut()
-            .get_or_insert_with(|| SettingsTarget::new(mtm))
-            .clone()
-    });
     for i in 0..app_menu.numberOfItems() {
         if let Some(it) = app_menu.itemAtIndex(i)
             && it.action() != Some(sel!(aboutBubble:))
@@ -1506,6 +2116,20 @@ pub fn patch_app_menu() {
                 it.setAction(Some(sel!(aboutBubble:)));
                 it.setTarget(Some(&target));
             }
+        }
+    }
+    for i in 0..app_menu.numberOfItems() {
+        let Some(it) = app_menu.itemAtIndex(i) else { continue };
+        let action = it.action();
+        let on = if action == Some(sel!(quitBubble:)) {
+            quit
+        } else if action == Some(sel!(openSettings:)) || action == Some(sel!(aboutBubble:)) {
+            on
+        } else {
+            continue;
+        };
+        if it.isEnabled() != on {
+            it.setEnabled(on);
         }
     }
     if main.itemWithTitle(&window).is_none() {
@@ -1533,12 +2157,261 @@ pub fn patch_app_menu() {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn patch_app_menu() {}
+pub fn patch_app_menu(_on: bool, _quit: bool) {}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests, with none of Bubble's windows in front (`TEST_KEY`): one of the system's is.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub static TEST_SYSTEM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For tests: a file panel is on screen.
+    pub static TEST_PANEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For tests: what `edit_in_panel` was asked for, last.
+    pub static TEST_PANEL_EDIT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Whether a window of this program has the keyboard (macOS), whoever made it.
+#[cfg(target_os = "macos")]
+pub fn a_window_is_key() -> bool {
+    #[cfg(test)]
+    if let Some(key) = TEST_KEY.get() {
+        return key != 0 || TEST_SYSTEM.get();
+    }
+    objc2::MainThreadMarker::new().is_some_and(|mtm| {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow().is_some()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn a_window_is_key() -> bool {
+    false
+}
+
+/// Whether one of the system's file panels is on screen (macOS).
+#[cfg(target_os = "macos")]
+pub fn panel_open() -> bool {
+    use objc2_app_kit::{NSApplication, NSSavePanel};
+    #[cfg(test)]
+    if TEST_PANEL.get() {
+        return true;
+    }
+    // The Open panel is a kind of Save panel.
+    objc2::MainThreadMarker::new().is_some_and(|mtm| {
+        let windows = NSApplication::sharedApplication(mtm).windows();
+        windows.iter().any(|w| w.isVisible() && w.downcast_ref::<NSSavePanel>().is_some())
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn panel_open() -> bool {
+    false
+}
+
+/// Gives Cut, Copy, Paste, Undo or Redo ("cut" …) to the field typed in, in a file panel or a
+/// small window of its own (Go to Folder), as macOS' own Edit menu would.
+#[cfg(target_os = "macos")]
+pub fn edit_in_panel(what: &'static str) {
+    use objc2::{MainThreadMarker, sel};
+    #[cfg(test)]
+    TEST_PANEL_EDIT.set(what);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let action = match what {
+        "cut" => sel!(cut:),
+        "copy" => sel!(copy:),
+        "paste" => sel!(paste:),
+        "undo" => sel!(undo:),
+        "redo" => sel!(redo:),
+        _ => return,
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    // SAFETY: standard editing actions, sent to whatever has the keyboard (nil target).
+    unsafe { app.sendAction_to_from(action, None, None) };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn edit_in_panel(_what: &'static str) {}
+
+/// A key pressed with ⌘ on a Mac: with Shift too, and what it types. Or [`ESCAPE`].
+pub type MenuKey = (bool, char);
+
+/// Escape, pressed alone: no menu has it, but it is the Colours panel's Cancel.
+pub const ESCAPE: MenuKey = (false, '\u{1b}');
+
+/// ⌘., a Mac's Cancel: for the window in front, and never a menu's.
+pub const PERIOD: MenuKey = (false, '.');
+
+/// ⌘C.
+pub const COPY: MenuKey = (false, 'c');
+
+/// ⇧⌘A: Stop All Now.
+pub const STOP_ALL_NOW: MenuKey = (true, 'a');
+
+/// Where such a key goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum KeyGoes {
+    /// On its way, to the menu bar.
+    On,
+    /// No further: Bubble has it.
+    Taken,
+    /// To the system's window in front (a question, a file panel), past the menu bar.
+    ToWindow,
+    /// To that window as Escape, which presses its Cancel as ⌘. does.
+    Cancel,
+}
+
+/// macOS: `f` is asked about each key pressed with ⌘ before the menu bar has it. The bar
+/// keeps the keys of its items from the windows, even while they are off.
+#[cfg(target_os = "macos")]
+pub fn on_menu_key(f: impl Fn(MenuKey) -> KeyGoes + 'static) {
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask};
+    let held = std::cell::Cell::new(None);
+    let block = block2::RcBlock::new(move |ev: std::ptr::NonNull<NSEvent>| {
+        // SAFETY: macOS gives a live event for the length of the call.
+        let event = unsafe { ev.as_ref() };
+        match menu_key_goes(event, &held, &f) {
+            KeyGoes::On => return ev.as_ptr(),
+            KeyGoes::Taken => {}
+            KeyGoes::Cancel => {
+                if let Some(esc) = escape(event) {
+                    return objc2::rc::Retained::autorelease_ptr(esc);
+                }
+            }
+            KeyGoes::ToWindow => {
+                let front = objc2::MainThreadMarker::new()
+                    .and_then(|mtm| NSApplication::sharedApplication(mtm).keyWindow());
+                if let Some(win) = front {
+                    give_key(&win, event);
+                }
+            }
+        }
+        std::ptr::null_mut()
+    });
+    // SAFETY: the block returns the event it was given, another live one, or null.
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+    };
+    // For as long as Bubble runs.
+    std::mem::forget(monitor);
+}
+
+/// Escape, pressed where and when `ev` was.
+#[cfg(target_os = "macos")]
+pub fn escape(ev: &objc2_app_kit::NSEvent) -> Option<objc2::rc::Retained<objc2_app_kit::NSEvent>> {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    let esc = objc2_foundation::NSString::from_str("\u{1b}");
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, ev.locationInWindow(), NSEventModifierFlags::empty(), ev.timestamp(),
+        ev.windowNumber(), None, &esc, &esc, ev.isARepeat(), 53,
+    )
+}
+
+/// Gives a window a key as the app does when no menu item has it.
+#[cfg(target_os = "macos")]
+pub fn give_key(win: &objc2_app_kit::NSWindow, ev: &objc2_app_kit::NSEvent) {
+    if !win.performKeyEquivalent(ev) {
+        win.sendEvent(ev);
+    }
+}
+
+/// Where a key press goes, `f` saying so. The repeats of one that did not go to the menu bar
+/// go nowhere: the window it closed may have gone, and ⌘W is Close Session then.
+#[cfg(target_os = "macos")]
+pub fn menu_key_goes(
+    ev: &objc2_app_kit::NSEvent,
+    held: &std::cell::Cell<Option<MenuKey>>,
+    f: &impl Fn(MenuKey) -> KeyGoes,
+) -> KeyGoes {
+    let Some(key) = menu_key(ev) else {
+        held.set(None);
+        return KeyGoes::On;
+    };
+    if ev.isARepeat() {
+        return if held.get() == Some(key) { KeyGoes::Taken } else { KeyGoes::On };
+    }
+    let goes = f(key);
+    held.set((goes != KeyGoes::On).then_some(key));
+    goes
+}
+
+/// The key as a menu shortcut has it.
+#[cfg(target_os = "macos")]
+fn menu_key(ev: &objc2_app_kit::NSEvent) -> Option<MenuKey> {
+    use objc2_app_kit::NSEventModifierFlags as M;
+    let with = ev.modifierFlags() & (M::Command | M::Shift | M::Control | M::Option);
+    let shift = with.contains(M::Shift);
+    if with.is_empty() && ev.keyCode() == 53 {
+        return Some(ESCAPE);
+    }
+    if with != M::Command && with != (M::Command | M::Shift) {
+        return None;
+    }
+    let one = |s: Option<objc2::rc::Retained<objc2_foundation::NSString>>| {
+        s.and_then(|s| s.to_string().chars().next())
+    };
+    let plain = one(ev.charactersIgnoringModifiers());
+    // A full stop typed with Shift, as on a French keyboard: ⌘. all the same.
+    if shift && plain == Some('.') {
+        return Some((false, '.'));
+    }
+    // With ⌘ a Russian keyboard, say, types Latin letters, and only `characters` has them.
+    let c = one(ev.characters()).filter(char::is_ascii_graphic).or(plain)?;
+    Some((shift, c.to_ascii_lowercase()))
+}
+
+/// The Mac's menu bar as the graphics audit checks it.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct NativeMenuBar {
+    pub titles: Vec<String>,
+    /// Which native item is first (its address), to notice when it is replaced.
+    pub app_item: usize,
+    /// Whether the first menu is the app menu (it has Quit).
+    pub app_menu_first: bool,
+    /// Menus with nothing in them.
+    pub empty: Vec<String>,
+}
+
+/// The native menu bar's state now; None where there is none to read. Reads the menu, not
+/// the screen, so it needs no permission; it cannot see the weight a title is drawn in.
+#[cfg(target_os = "macos")]
+pub fn native_menu_bar() -> Option<NativeMenuBar> {
+    use objc2::{MainThreadMarker, rc::Retained, sel};
+    let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new()?);
+    let main = app.mainMenu()?;
+    let items: Vec<_> = (0..main.numberOfItems())
+        .filter_map(|i| main.itemAtIndex(i))
+        .collect();
+    let first = items.first()?;
+    let app_menu_first = first.submenu().is_some_and(|m| {
+        (0..m.numberOfItems()).any(|i| {
+            m.itemAtIndex(i)
+                .is_some_and(|it| it.action() == Some(sel!(quitBubble:)))
+        })
+    });
+    Some(NativeMenuBar {
+        titles: items.iter().map(|i| i.title().to_string()).collect(),
+        app_item: Retained::as_ptr(first) as usize,
+        app_menu_first,
+        empty: items
+            .iter()
+            .filter(|i| i.submenu().is_none_or(|m| m.numberOfItems() == 0))
+            .map(|i| i.title().to_string())
+            .collect(),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn native_menu_bar() -> Option<NativeMenuBar> {
+    None
+}
 
 #[cfg(target_os = "macos")]
 objc2::define_class!(
-    /// Answers Bubble ▸ Settings… and About Bubble by running the handlers `on_settings`
-    /// and `on_about` set.
+    /// Answers Bubble ▸ Settings…, About Bubble and Quit by running the handlers
+    /// `on_settings`, `on_about` and `on_quit` set.
     #[unsafe(super(objc2::runtime::NSObject))]
     #[thread_kind = objc2::MainThreadOnly]
     #[name = "BubbleSettingsTarget"]
@@ -1548,6 +2421,15 @@ objc2::define_class!(
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&objc2::runtime::AnyObject>) {
             ON_SETTINGS.with(|f| {
+                if let Some(f) = f.borrow().as_ref() {
+                    f();
+                }
+            });
+        }
+
+        #[unsafe(method(quitBubble:))]
+        fn quit_bubble(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            ON_QUIT.with(|f| {
                 if let Some(f) = f.borrow().as_ref() {
                     f();
                 }
@@ -1586,6 +2468,11 @@ thread_local! {
 }
 
 thread_local! {
+    static ON_QUIT: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     static ON_ABOUT: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1593,6 +2480,11 @@ thread_local! {
 /// What Bubble ▸ About Bubble does (macOS; elsewhere it is in the Help menu).
 pub fn on_about(f: impl Fn() + 'static) {
     ON_ABOUT.with(|s| *s.borrow_mut() = Some(Box::new(f)));
+}
+
+/// What Quit in the app menu does (macOS; elsewhere it is File ▸ Exit).
+pub fn on_quit(f: impl Fn() + 'static) {
+    ON_QUIT.with(|s| *s.borrow_mut() = Some(Box::new(f)));
 }
 
 /// What Bubble ▸ Settings… does (macOS; elsewhere it is File ▸ Settings…).
@@ -1624,40 +2516,19 @@ pub fn on_main(f: impl FnOnce() + Send + 'static) {
     let _ = slint::invoke_from_event_loop(f);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(test)]
 thread_local! {
-    static MAIN_MENU: std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSMenu>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// A Mac has one menu bar, and Slint gives a window with no menu of its own an empty
-/// one when it becomes key. So a tool window keeps the main window's: remember it
-/// while the main window is key, and put it back when the tool window becomes key.
-pub fn remember_menu() {
-    #[cfg(target_os = "macos")]
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        let menu = objc2_app_kit::NSApplication::sharedApplication(mtm).mainMenu();
-        MAIN_MENU.with(|m| *m.borrow_mut() = menu);
-    }
-}
-
-/// See `remember_menu`. Runs after Slint has swapped in its own.
-pub fn restore_menu() {
-    #[cfg(target_os = "macos")]
-    on_main(|| {
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return;
-        };
-        MAIN_MENU.with(|m| {
-            if let Some(menu) = m.borrow().as_ref() {
-                objc2_app_kit::NSApplication::sharedApplication(mtm).setMainMenu(Some(menu));
-            }
-        });
-    });
+    /// For tests, whose windows never have the keyboard: the window (its address) that is
+    /// said to have it, 0 for none of Bubble's.
+    pub static TEST_KEY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the window has the keyboard (is the key window).
 pub fn is_key(w: &slint::Window) -> bool {
+    #[cfg(test)]
+    if let Some(key) = TEST_KEY.get() {
+        return key == std::ptr::from_ref(w) as usize;
+    }
     w.with_winit_window(|w| w.has_focus()).unwrap_or(false)
 }
 
@@ -1694,7 +2565,8 @@ pub fn keep_above(child: &slint::Window, parent: &slint::Window) {
 }
 
 /// Windows: turns all input to a window on or off, as a modal dialog does for its owner
-/// (a click on it then brings the dialog forward).
+/// (a click on it then brings the dialog forward). macOS: the buttons and the moving of its
+/// title bar; the rest is Bubble's (`blocked` in main.slint, `App::keep_tool_in_front`).
 pub fn set_enabled(w: &slint::Window, on: bool) {
     #[cfg(windows)]
     {
@@ -1706,8 +2578,36 @@ pub fn set_enabled(w: &slint::Window, on: bool) {
             unsafe { EnableWindow(h.hwnd.get() as _, on.into()) };
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = w.window_handle();
+        if let Ok(RawWindowHandle::AppKit(h)) = handle.window_handle().map(|h| h.as_raw())
+            // SAFETY: the window's own view, on the main thread.
+            && let Some(view) =
+                unsafe { objc2::rc::Retained::retain(h.ns_view.as_ptr() as *mut objc2_app_kit::NSView) }
+            && let Some(win) = view.window()
+        {
+            set_title_bar_enabled(&win, on);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (w, on);
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_title_bar_enabled(win: &objc2_app_kit::NSWindow, on: bool) {
+    use objc2_app_kit::NSWindowButton as B;
+    for b in [B::CloseButton, B::MiniaturizeButton, B::ZoomButton] {
+        if let Some(b) = win.standardWindowButton(b)
+            && b.isEnabled() != on
+        {
+            b.setEnabled(on);
+        }
+    }
+    if win.isMovable() != on {
+        win.setMovable(on);
+    }
 }
 
 /// Tells the window where the pointer really is. It hears nothing while it is disabled or
@@ -1742,6 +2642,38 @@ pub fn focus(w: &slint::Window) {
 /// Windows: a menu (the menu bar's or a context menu) is open on the main window.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub static MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// When that menu last closed.
+#[cfg_attr(not(windows), allow(dead_code))]
+static MENU_CLOSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How long after a menu closes a click in it may still be on its way.
+pub const MENU_SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Windows says a menu opened on the main window.
+#[cfg(any(windows, test))]
+pub fn menu_opened() {
+    MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Windows says it closed.
+#[cfg(any(windows, test))]
+pub fn menu_closed() {
+    if let Ok(mut closed) = MENU_CLOSED.lock() {
+        *closed = Some(std::time::Instant::now());
+    }
+    MENU_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Windows: a menu is open on the main window, or closed so lately that a click in it may
+/// still be on its way: its items must stay where they are. (On a Mac the vendored backend
+/// sees to that.)
+pub fn menu_in_use() -> bool {
+    MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+        || MENU_CLOSED
+            .lock()
+            .is_ok_and(|c| c.is_some_and(|t| t.elapsed() < MENU_SETTLES))
+}
 
 /// The main window's HWND (Windows; 0 elsewhere or before it exists).
 pub fn hwnd(w: &slint::Window) -> isize {
@@ -1910,12 +2842,12 @@ pub fn keep_menus_out_of_the_way(ui: &MainWindow) {
                     return 0;
                 }
                 WM_ENTERMENULOOP => {
-                    MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    menu_opened();
                     // SAFETY: this window; the timer is killed when the menu closes.
                     unsafe { SetTimer(hwnd, MENU_TIMER, 16, None) };
                 }
                 WM_EXITMENULOOP => {
-                    MENU_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+                    menu_closed();
                     // SAFETY: this window's own timer.
                     unsafe { KillTimer(hwnd, MENU_TIMER) };
                 }
@@ -1941,4 +2873,447 @@ pub fn keep_menus_out_of_the_way(ui: &MainWindow) {
     }
     #[cfg(not(windows))]
     let _ = ui;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::software_renderer::{RepaintBufferType, SoftwareRenderer};
+    use slint::platform::{Platform, Renderer, WindowAdapter, WindowEvent, WindowProperties};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// A window that is never made or shown: it only notes what it is asked for, and is
+    /// where and as big as the test says.
+    struct Asked {
+        window: slint::Window,
+        renderer: SoftwareRenderer,
+        position: RefCell<Option<slint::WindowPosition>>,
+        at: Cell<slint::PhysicalPosition>,
+        size: Cell<slint::PhysicalSize>,
+        /// The least the system lets it be sized to by hand.
+        least: Cell<Option<slint::LogicalSize>>,
+        /// A window of Windows' own to stand for it.
+        #[cfg(windows)]
+        real: Cell<Option<std::num::NonZeroIsize>>,
+    }
+
+    impl WindowAdapter for Asked {
+        fn window(&self) -> &slint::Window {
+            &self.window
+        }
+        fn size(&self) -> slint::PhysicalSize {
+            self.size.get()
+        }
+        fn set_size(&self, size: slint::WindowSize) {
+            self.size.set(size.to_physical(self.window.scale_factor()));
+        }
+        fn renderer(&self) -> &dyn Renderer {
+            &self.renderer
+        }
+        fn position(&self) -> Option<slint::PhysicalPosition> {
+            Some(self.at.get())
+        }
+        fn set_position(&self, position: slint::WindowPosition) {
+            *self.position.borrow_mut() = Some(position);
+        }
+        fn update_window_properties(&self, properties: WindowProperties<'_>) {
+            self.least.set(properties.layout_constraints().min);
+        }
+        #[cfg(windows)]
+        fn window_handle_06(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            use raw_window_handle::{HandleError, Win32WindowHandle, WindowHandle};
+            let hwnd = self.real.get().ok_or(HandleError::Unavailable)?;
+            // SAFETY: the test keeps that window for as long as it uses this one.
+            Ok(unsafe { WindowHandle::borrow_raw(Win32WindowHandle::new(hwnd).into()) })
+        }
+    }
+
+    thread_local! {
+        /// The last window made, and the time Slint's timers see.
+        static LAST: RefCell<Option<Rc<Asked>>> = const { RefCell::new(None) };
+        static NOW: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    struct Pretend;
+
+    impl Platform for Pretend {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            let asked = Rc::new_cyclic(|me: &std::rc::Weak<Asked>| Asked {
+                window: slint::Window::new(me.clone()),
+                renderer: SoftwareRenderer::new_with_repaint_buffer_type(RepaintBufferType::NewBuffer),
+                position: RefCell::new(None),
+                at: Cell::default(),
+                size: Cell::new(slint::PhysicalSize::new(1200, 760)),
+                least: Cell::new(None),
+                #[cfg(windows)]
+                real: Cell::new(None),
+            });
+            LAST.set(Some(asked.clone()));
+            Ok(asked)
+        }
+        fn duration_since_start(&self) -> Duration {
+            NOW.get()
+        }
+    }
+
+    fn pretend() {
+        slint::platform::set_platform(Box::new(Pretend)).unwrap();
+    }
+
+    /// The scales tried: 100 % to 200 %.
+    #[cfg(windows)]
+    const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
+    /// As Bubble is: Windows then gives sizes at the scale asked for.
+    #[cfg(windows)]
+    fn know_scales() {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        // SAFETY: a setting of this test's own thread.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
+
+    /// `edges` takes a window's frame from Windows at each scale. Checked against the parts
+    /// Microsoft describes, asked for another way: the sizing border and its padding all
+    /// round, and the caption on top. No window is needed, nor a screen.
+    #[cfg(windows)]
+    #[test]
+    fn the_frame_is_windows_own_at_each_scale() {
+        use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYCAPTION};
+        know_scales();
+        pretend();
+        let ui = MainWindow::new().unwrap();
+        for s in SCALES {
+            let dpi = (s * 96.0) as u32;
+            // SAFETY: plain queries.
+            let part = |what| unsafe { GetSystemMetricsForDpi(what, dpi) };
+            let border = part(SM_CXSIZEFRAME) + part(SM_CXPADDEDBORDER);
+            let top = border + part(SM_CYCAPTION);
+            println!("{dpi} dpi: {border} at the sides, {top} on top");
+            assert!(border > 0 && top > border, "{dpi} dpi: {border}, {top}");
+            assert_eq!(frame_at(dpi), Some((border, top)), "{dpi} dpi");
+            // Worked out from the audit's logs: a Surface Go 3 (144) and a Pro 7 (192).
+            let logged = match dpi {
+                144 => Some((11, 45)),
+                192 => Some((13, 58)),
+                _ => None,
+            };
+            if logged.is_some_and(|l| l != (border, top)) {
+                say(&format!("window frames have other sizes on this PC: {border}, {top} at {dpi} dpi, not {logged:?}"));
+            }
+            ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: s });
+            let e = edges(ui.window());
+            let line = e.line * s;
+            assert!(line >= 1.0 && (line - line.round()).abs() < 0.01, "{dpi} dpi: a line of {line}");
+            assert!((e.hidden * s + line - border as f32).abs() < 0.01, "{dpi} dpi: {e:?}");
+            assert!((e.title * s - line - top as f32).abs() < 0.01, "{dpi} dpi: {e:?}");
+        }
+    }
+
+    /// What shows of an open window is its inside with the line round it, below its title
+    /// bar. With a window of Windows' own, made but never shown, so no screen is needed.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_window_is_counted_with_the_line_round_it() {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, WS_OVERLAPPEDWINDOW,
+        };
+        know_scales();
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let none = std::ptr::null_mut();
+        // SAFETY: a plain window of a class Windows has, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0, class.as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW, 120, 90, 500, 300, none, none, none,
+                std::ptr::null(),
+            )
+        };
+        let Some(real) = std::num::NonZeroIsize::new(hwnd as isize) else {
+            let why = std::io::Error::last_os_error();
+            return leave_out(&format!("an open window's frame: Windows makes no window here ({why})"));
+        };
+        // SAFETY: plain queries on that window.
+        let (outer, size, at) = unsafe {
+            let (mut outer, mut size): (RECT, RECT) = std::mem::zeroed();
+            let mut at = POINT { x: 0, y: 0 };
+            assert!(GetWindowRect(hwnd, &mut outer) != 0 && GetClientRect(hwnd, &mut size) != 0);
+            assert!(ClientToScreen(hwnd, &mut at) != 0);
+            (outer, size, at)
+        };
+        assert!(outer.left < at.x && outer.top < at.y && size.right > 0 && size.bottom > 0);
+        pretend();
+        let ui = MainWindow::new().unwrap();
+        assert!(areas(ui.window(), ui.window()).is_none(), "not made yet");
+        LAST.with_borrow(|w| w.as_ref().unwrap().real.set(Some(real)));
+        for s in SCALES {
+            ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: s });
+            let line = edges(ui.window()).line * s;
+            assert!(line >= 1.0, "a line of {line}");
+            let (whole, inside) = areas(ui.window(), ui.window()).unwrap();
+            let (left, right) = (at.x as f32, (at.x + size.right) as f32);
+            let bottom = (at.y + size.bottom) as f32;
+            for (is, should) in [
+                (inside.x, left),
+                (inside.y, at.y as f32),
+                (inside.right(), right),
+                (inside.bottom(), bottom),
+                (whole.x, left - line),
+                (whole.y, outer.top as f32),
+                (whole.right(), right + line),
+                (whole.bottom(), bottom + line),
+            ] {
+                assert!((is * s - should).abs() < 0.01, "at {s}: {whole:?} round {inside:?}, a line of {line}");
+            }
+        }
+        // SAFETY: made above, and used by nothing any more.
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Says something even though the test passes. Not `eprintln!`, which the test program
+    /// keeps to itself then.
+    #[cfg(windows)]
+    fn say(what: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "NOTE: {what}");
+    }
+
+    /// This computer cannot check something: the test says so and passes, but not on a CI
+    /// machine, which must be able to.
+    #[cfg(windows)]
+    fn leave_out(what: &str) {
+        assert!(std::env::var_os("CI").is_none(), "on a CI machine: {what}");
+        say(&format!("not tested: {what}"));
+    }
+
+    /// Lets this much time go by, a millisecond at a time.
+    fn pass(ms: u64) {
+        for _ in 0..ms {
+            NOW.set(NOW.get() + Duration::from_millis(1));
+            slint::platform::update_timers_and_animations();
+        }
+    }
+
+    /// Where the system puts the outer corner of a new window asked for at `at`: a Mac puts
+    /// its inside there and its title bar above; Windows its outer corner.
+    fn made_at(y: f32) -> f32 {
+        if cfg!(target_os = "macos") { y - title_bar() } else { y }
+    }
+
+    #[test]
+    fn the_main_window_opens_where_it_was_launch_after_launch() {
+        pretend();
+        let ui = MainWindow::new().unwrap();
+        let asked = LAST.take().unwrap();
+        // On the main screen, on one left of and above it, and one to return to from
+        // filling the screen (Windows shows that one its own way, `show_maximised`).
+        let maximised = [false, cfg!(target_os = "macos")];
+        for (x, y) in [(200.0, 160.0), (-1500.0, -700.0), (1700.0, 40.0)] {
+            for maximized in maximised {
+                let first = WindowPlace { x, y, w: 1000.0, h: 700.0, maximized };
+                let mut kept = first;
+                for launch in 1..=5 {
+                    restore_place(&ui, Some(kept));
+                    let Some(slint::WindowPosition::Logical(at)) = asked.position.take() else {
+                        panic!("not asked for in logical units");
+                    };
+                    // What the system makes of it, and `place` then keeps.
+                    kept = WindowPlace { x: at.x, y: made_at(at.y), ..kept };
+                    assert_eq!(kept, first, "launch {launch}");
+                }
+            }
+        }
+    }
+
+    /// The Playout log moved, sized and closed opens again as it was left, time after time
+    /// (B-139: on a Mac each opening was a title bar higher).
+    #[test]
+    fn the_playout_log_opens_where_it_was_closed_time_after_time() {
+        pretend();
+        let screens = [
+            Screen { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale: 1.0 },
+            Screen { x: -2560.0, y: -900.0, w: 2560.0, h: 1440.0, scale: 1.0 },
+        ];
+        for scale in [1.0, 1.5, 2.0] {
+            // Places are in pixels; a Mac's are points times the window's scale.
+            let u = if cfg!(target_os = "macos") { scale } else { 1.0 };
+            for (x, y) in [(300.0, 220.0), (-2000.0, -640.0)] {
+                let mut kept: Option<Kept> = None;
+                for opening in 0..5 {
+                    let win = crate::PlayoutLogWindow::new().unwrap();
+                    let log = LAST.take().unwrap();
+                    log.window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+                    let (x, y, size) = match kept {
+                        // As the user leaves it the first time.
+                        None => (x, y, slint::LogicalSize::new(760.0, 320.0)),
+                        Some(k) => {
+                            assert!(put_back_on(win.window(), &screens, 1.0, k).is_some());
+                            let at = match log.position.take() {
+                                Some(slint::WindowPosition::Logical(p)) => (p.x, p.y),
+                                Some(slint::WindowPosition::Physical(p)) => (p.x as f32, p.y as f32),
+                                None => panic!("not asked for"),
+                            };
+                            (at.0, made_at(at.1), log.size.get().to_logical(scale))
+                        }
+                    };
+                    log.at.set(slint::PhysicalPosition::new((x * u) as i32, (y * u) as i32));
+                    log.size.set(size.to_physical(scale));
+                    let now = keep(win.window());
+                    if let Some(k) = kept {
+                        assert_eq!((now.x, now.y, now.size), (k.x, k.y, k.size), "opening {opening}");
+                    }
+                    kept = Some(now);
+                }
+                // Its screen unplugged: it is not put there.
+                let win = crate::PlayoutLogWindow::new().unwrap();
+                let kept = Kept { x: 5000.0, ..kept.unwrap() };
+                assert!(put_back_on(win.window(), &screens, 1.0, kept).is_none());
+                assert!(LAST.take().unwrap().position.take().is_none());
+            }
+        }
+    }
+
+    /// The least width the system is given for a window is the one it holds a drag to.
+    #[test]
+    fn settings_cannot_be_made_narrower_than_it_opens() {
+        pretend();
+        let win = crate::SettingsWindow::new().unwrap();
+        let settings = LAST.take().unwrap();
+        win.show().unwrap();
+        let least = settings.least.get().expect("no least size");
+        assert_eq!((least.width, least.height), (920.0, 420.0));
+        win.hide().unwrap();
+    }
+
+    /// Windows' desktop, as far as `settle` goes: a window is made on the main screen, at
+    /// its scale, some time after it is shown, then moved to its place. It takes the scale
+    /// of the screen most of it is on, and its size in pixels goes with it.
+    #[derive(Clone)]
+    struct Desk(Rc<RefCell<OnDesk>>);
+
+    struct OnDesk {
+        screens: Vec<Screen>,
+        made: Duration,
+        x: f32,
+        y: f32,
+        scale: f32,
+        size: slint::LogicalSize,
+        moves: u32,
+    }
+
+    impl OnDesk {
+        fn pixels(&self) -> (f32, f32) {
+            (self.size.width * self.scale, self.size.height * self.scale)
+        }
+    }
+
+    impl Desk {
+        fn new(screens: &[Screen], put: &Kept, made: u64) -> Self {
+            let desk = Desk(Rc::new(RefCell::new(OnDesk {
+                screens: screens.to_vec(),
+                made: NOW.get() + Duration::from_millis(made),
+                x: 100.0,
+                y: 100.0,
+                scale: screens[0].scale,
+                size: put.size,
+                moves: 0,
+            })));
+            desk.move_to(put.x, put.y);
+            desk.0.borrow_mut().moves = 0;
+            desk
+        }
+        fn now(&self) -> (f32, f32, f32, f32) {
+            let d = self.0.borrow();
+            (d.x, d.y, d.scale, d.size.width)
+        }
+    }
+
+    impl OnDesktop for Desk {
+        fn place(&self) -> Option<(f32, f32, f32)> {
+            let d = self.0.borrow();
+            (NOW.get() >= d.made).then_some((d.x, d.y, d.scale))
+        }
+        fn scaling_screens(&self) -> Vec<Screen> {
+            self.0.borrow().screens.clone()
+        }
+        fn outer_size(&self) -> (f32, f32) {
+            self.0.borrow().pixels()
+        }
+        fn inner_size(&self) -> Option<(u32, u32)> {
+            let (w, h) = self.0.borrow().pixels();
+            Some((w as u32, h as u32))
+        }
+        fn size(&self) -> slint::LogicalSize {
+            self.0.borrow().size
+        }
+        fn move_to(&self, x: f32, y: f32) {
+            let mut d = self.0.borrow_mut();
+            (d.x, d.y) = (x, y);
+            d.moves += 1;
+            let (w, h) = d.pixels();
+            let at = Area { x, y, w, h };
+            let on = |m: &Screen| at.covers(&Area { x: m.x, y: m.y, w: m.w, h: m.h });
+            let most = d.screens.iter().copied().max_by(|a, b| on(a).total_cmp(&on(b))).unwrap();
+            d.scale = most.scale;
+        }
+        fn set_size(&self, size: slint::LogicalSize) {
+            self.0.borrow_mut().size = size;
+        }
+    }
+
+    /// Settings over a main window on `screen`, its left edge `left` pixels from that
+    /// screen's.
+    fn settings_on(screen: &Screen, left: f32) -> Kept {
+        let size = slint::LogicalSize::new(920.0, 588.0);
+        let (x, y) = (screen.x + left, screen.y + 100.0);
+        let middle = (x + size.width * screen.scale / 2.0, y + size.height * screen.scale / 2.0);
+        Kept { x, y, middle, size }
+    }
+
+    #[test]
+    fn a_window_beside_a_screen_of_another_scale_gets_its_own_scale_and_place() {
+        pretend();
+        // A window is made on the main screen, 2.5 times as big. Moved against the right side
+        // of the second it hangs over the third, with more of it there.
+        let all = [
+            Screen { x: 0.0, y: 0.0, w: 3840.0, h: 2160.0, scale: 2.5 },
+            Screen { x: 3840.0, y: 0.0, w: 1920.0, h: 1080.0, scale: 1.0 },
+            Screen { x: 5760.0, y: 0.0, w: 3840.0, h: 2160.0, scale: 2.5 },
+        ];
+        let put = settings_on(&all[1], 1920.0 - 920.0);
+        let right = (put.x, put.y, 1.0, 920.0);
+        // Made at once, or late, by a slow machine.
+        for made in [0, 5, 600] {
+            let desk = Desk::new(&all, &put, made);
+            assert_eq!(desk.now(), (put.x, put.y, 2.5, 920.0), "as Windows leaves it");
+            settle_when_made(desk.clone(), put, 100);
+            pass(made + 200);
+            assert_eq!(desk.now(), right, "made after {made} ms");
+        }
+        // In the wrong place, or of the wrong size, on the right screen.
+        let desk = Desk::new(&all, &put, 0);
+        desk.move_to(all[1].x, 50.0);
+        desk.0.borrow_mut().size = slint::LogicalSize::new(460.0, 294.0);
+        settle_when_made(desk.clone(), put, 100);
+        pass(200);
+        assert_eq!(desk.now(), right);
+        // One already right is never touched.
+        desk.0.borrow_mut().moves = 0;
+        settle_when_made(desk.clone(), put, 100);
+        pass(300);
+        assert_eq!((desk.now(), desk.0.borrow().moves), (right, 0));
+        // Moved by hand meanwhile: left there.
+        settle_when_made(desk.clone(), put, 100);
+        pass(50);
+        desk.move_to(put.x - 300.0, put.y);
+        pass(300);
+        assert_eq!(desk.now(), (put.x - 300.0, put.y, 1.0, 920.0));
+    }
 }

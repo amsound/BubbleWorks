@@ -394,7 +394,11 @@ export component CartSetupWindow inherits Window {
     // 652 dp with the settings shown or hidden (board "Cart Setup round 5"): hiding them
     // gives the waveform the room.
     preferred-height: 652px;
-    min-height: 652px;
+    // Less only on a screen that cannot hold 652 and the title bar: the waveform gives up
+    // the difference. Everything else, with Sections on, and the waveform's own least (64)
+    // come to 615, so never under 616 (src/app.rs, open_setup).
+    in property <length> least-height: 652px;
+    min-height: root.least-height;
     property <length> label-width: 84px;
     background: CS.base;
     default-font-family: Theme.ui-font;
@@ -535,7 +539,7 @@ export component CartSetupWindow inherits Window {
     callback wave-scroll(length, length, bool, bool);
     callback wave-resized();
     // Keys not taken by a text field: "space", "i", "o", "p", "left", "right",
-    // "zoom-in", "zoom-out", "return" (OK) and ⌘. (Cancel); shift held.
+    // "zoom-in", "zoom-out", "return" (OK) and ⌘. (Cancel) and Ctrl+W ("close"); shift held.
     callback key(string, bool);
 
     public function open-popup() {
@@ -572,6 +576,12 @@ export component CartSetupWindow inherits Window {
             }
             if zoom-mod && e.text == "." {
                 root.key("cancel", false);
+                return accept;
+            }
+            // Ctrl+W, as in Bubble's other windows (⌘W does not get here on a Mac). Not with
+            // Alt: that is AltGr, which types.
+            if zoom-mod && !e.modifiers.alt && !e.modifiers.shift && (e.text == "w" || e.text == "W") {
+                root.key("close", false);
                 return accept;
             }
             if e.modifiers.meta || e.modifiers.control || e.modifiers.alt {

@@ -30,14 +30,12 @@ export struct QuickEdit {
     color: int,
     hex: string,
     gain: float,
-    outputs: [string],
-    output: int,
     // The chosen output by its name alone ("Output A"), for the closed drop-down.
     output-name: string,
-    fades: [string],
-    fade: int,
-    groups: [string],
-    group: int,
+    fade-name: string,
+    // What the tile's group is, also if that cannot be chosen (a Stop Group button that
+    // has lost its group).
+    group-name: string,
     // The learned hotkeys and MIDI notes; empty when there are none.
     hotkey: string,
     midi: string,
@@ -539,7 +537,7 @@ export component QuickEditPanel inherits Panel {
         }
 
         if qe.show-group: CsDrop {
-            value: qe.groups[qe.group];
+            value: qe.group-name;
             accessible-label: "Group";
             open(x, y) => {
                 root.choice-menu("group", x, y);
@@ -673,7 +671,7 @@ export component QuickEditPanel inherits Panel {
         if !qe.control: CsDrop {
             prefix: Theme.mac ? "Fade Out" : "Fade out";
             prefix-strong: true;
-            value: qe.fades[qe.fade];
+            value: qe.fade-name;
             accessible-label: Theme.mac ? "Fade Out" : "Fade out";
             open(x, y) => {
                 root.choice-menu("fade", x, y);

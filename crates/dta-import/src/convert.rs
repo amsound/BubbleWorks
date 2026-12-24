@@ -945,6 +945,7 @@ impl Converter<'_> {
                 path: ref_path.to_string(),
             }),
             fingerprint: None,
+            pasted: false,
             meta: None,
             extra: Extra::new(),
         }

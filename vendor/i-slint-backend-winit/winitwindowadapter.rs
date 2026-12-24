@@ -797,8 +797,20 @@ impl WinitWindowAdapter {
     pub(crate) fn suspend(&self) -> Result<(), PlatformError> {
         let mut winit_window_or_none = self.winit_window_or_none.borrow_mut();
         match *winit_window_or_none {
-            WinitWindowOrNone::HasWindow { ref window, .. } => {
+            WinitWindowOrNone::HasWindow {
+                ref window,
+                #[cfg(all(muda, target_os = "macos"))]
+                ref muda_adapter,
+                ..
+            } => {
                 self.renderer().suspend()?;
+
+                // Bubble: the menu bar goes with the window (B-147). macOS would show it until
+                // the new window has its own, with items that point to what is freed below.
+                #[cfg(all(muda, target_os = "macos"))]
+                if let Some(menu_bar) = muda_adapter.borrow().as_ref() {
+                    menu_bar.take_down();
+                }
 
                 let last_window_rc = window.clone();
 
@@ -983,7 +995,11 @@ impl WinitWindowAdapter {
         // Bubble: the rebuilt window starts from a fresh OpenGL context, not the one kept
         // for every window (B-114), in case that context is the trouble. Only once its
         // graphics were let go: a failed attempt, retried, forgets nothing.
-        #[cfg(all(enable_femtovg_renderer, supports_opengl, target_os = "windows"))]
+        #[cfg(all(
+            enable_femtovg_renderer,
+            supports_opengl,
+            any(target_os = "windows", target_os = "macos")
+        ))]
         crate::renderer::femtovg::forget_kept_context();
         self.pending_redraw.set(false);
         self.winit_window_or_none.borrow().set_visible(true);
@@ -1065,6 +1081,22 @@ impl WinitWindowAdapter {
         Ok(())
     }
 
+    /// Bubble: gives the native menu bar its theme again (Windows; nothing elsewhere), as
+    /// `set_color_scheme` does, so that `MENU_BAR_THEME` takes effect at once.
+    pub(crate) fn refresh_menu_bar_theme(&self) {
+        #[cfg(all(target_os = "windows", muda))]
+        if let WinitWindowOrNone::HasWindow {
+            window: winit_window,
+            muda_adapter: maybe_muda_adapter,
+            ..
+        } = &*self.winit_window_or_none.borrow()
+            && let Some(muda_adapter) = maybe_muda_adapter.borrow().as_ref()
+        {
+            let scheme = WindowInner::from_pub(self.window()).context().color_scheme(None);
+            muda_adapter.set_menubar_theme(winit_window, scheme);
+        }
+    }
+
     /// Bubble: redraws the window's native menu bar (Windows; nothing elsewhere).
     fn repaint_menu_bar(&self) {
         #[cfg(target_os = "windows")]
@@ -1118,7 +1150,7 @@ impl WinitWindowAdapter {
         let mut maybe_muda_adapter = maybe_muda_adapter.borrow_mut();
         let Some(muda_adapter) = maybe_muda_adapter.as_mut() else { return };
         let menubar = self.menubar();
-        muda_adapter.rebuild_menu(winit_window, menubar.as_ref(), MudaType::Menubar);
+        muda_adapter.rebuild_menu(Some(winit_window), menubar.as_ref(), MudaType::Menubar);
     }
 
     #[cfg(muda)]
@@ -1434,9 +1466,17 @@ impl WinitWindowAdapter {
             if let WinitWindowOrNone::HasWindow { muda_adapter, .. } =
                 &*self.winit_window_or_none.borrow()
             {
-                if muda_adapter.borrow().is_none()
+                // Bubble: only when the app has no menu bar yet. A tool window put its own
+                // default bar in place of the main window's; Bubble set that one back a
+                // moment later, and each time macOS added its own items (Start Dictation,
+                // Emoji & Symbols) to the Edit menu once more.
+                if is_active
+                    && muda_adapter.borrow().is_none()
                     && self.muda_enable_default_menu_bar
                     && self.menubar().is_none()
+                    && objc2::MainThreadMarker::new().is_some_and(|mtm| {
+                        objc2_app_kit::NSApplication::sharedApplication(mtm).mainMenu().is_none()
+                    })
                 {
                     *muda_adapter.borrow_mut() =
                         Some(crate::muda::MudaAdapter::setup_default_menu_bar()?);

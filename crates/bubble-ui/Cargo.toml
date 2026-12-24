@@ -47,7 +47,7 @@ dispatch2 = "0.3"
 block2 = "0.6"
 # San Francisco's Text design as a static font (fonts.rs).
 allsorts = { version = "0.15", default-features = false, features = ["flate2_rust"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAlert", "NSApplication", "NSAppearance", "NSButton", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSText", "NSTextField", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAlert", "NSApplication", "NSAppearance", "NSButton", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSEvent", "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSScreen", "NSText", "NSTextField", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSGeometry", "NSString", "NSURL", "NSUserDefaults"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -57,7 +57,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # femtovg's hinted glyphs (off by default in Slint's build): text snaps to the pixel grid.
 femtovg = { version = "0.27", default-features = false, features = ["swash"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 slint-build = "=1.18.1"
@@ -65,6 +65,19 @@ resvg.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile.workspace = true
+
+# The test of the Mac's menu bar stands in for a window that has a native one.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+i-slint-core = { version = "=1.18.1", default-features = false }
+i-slint-backend-winit = { version = "=1.18.1", default-features = false, features = ["menu-bar-alone"] }
+# For a window made up by the test, never shown.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSGraphics"] }
+
+# Runs on the main thread, in a process of its own (windows on a Mac).
+[[test]]
+name = "mac_windows"
+harness = false
 
 # Model checking of the hand-written concurrency (`RUSTFLAGS="--cfg loom"`, see the loom
 # tests): only built when that flag is set, so ordinary builds never fetch or compile it.

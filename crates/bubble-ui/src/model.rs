@@ -5,12 +5,13 @@
 use bubble_control::{CartState as Cs, display_label};
 use bubble_core::Snapshot;
 use bubble_core::app::Core;
-use bubble_core::view::{Level, group_label, key_and_midi_names, tile_text};
-use bubble_project::{Cart, Display, HAlign, StopScope, VAlign};
+use bubble_core::alerts::{Action, Alert, Level};
+use bubble_core::view::{group_label, key_and_midi_names, tile_text};
+use bubble_project::{Cart, Control, Display, HAlign, Project, StopScope, VAlign};
 use slint::{Color, ModelRc, SharedString, VecModel};
 use uuid::Uuid;
 
-use crate::{CartState, LabelStyle, PageTab, QuickEdit, StatusItem, Tile, TileLive};
+use crate::{AlertRow, CartState, LabelStyle, PageTab, QuickEdit, Tile, TileLive};
 
 pub const DEFAULT_CART_COLOR: [u8; 3] = [0x3A, 0x6E, 0xA5];
 /// Quick edit's colours: eight, on one line (30 px, 5 px apart).
@@ -413,26 +414,28 @@ pub fn page_tabs(snap: &Snapshot) -> Vec<PageTab> {
         .collect()
 }
 
-/// The status line, plus `info` (audio being prepared) first.
-pub fn status(core: &Core, snap: &Snapshot, info: Option<String>) -> Vec<StatusItem> {
-    let info = info.map(|text| StatusItem {
-        text: text.into(),
-        info: true,
-        ..Default::default()
-    });
-    info.into_iter()
-        .chain(core.status_items(snap).into_iter().map(|i| StatusItem {
-            text: i.text.into(),
-            error: i.level == Level::Error,
-            info: false,
-        }))
-        .collect()
+/// The worst alert there is, for its button: 0 none, 1 yellow, 2 red.
+pub fn alert_level(core: &Core) -> i32 {
+    let level = |a: &Alert| if a.level() == Level::Error { 2 } else { 1 };
+    core.alerts().map(level).max().unwrap_or(0)
 }
 
-fn strings(v: Vec<String>) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        v.into_iter().map(SharedString::from).collect::<Vec<_>>(),
-    ))
+/// The rows of the alerts' list.
+pub fn alert_rows(core: &Core) -> Vec<AlertRow> {
+    core.alerts()
+        .map(|a| AlertRow {
+            id: a.id as i32,
+            time: a.time.as_str().into(),
+            text: a.text.as_str().into(),
+            red: a.level() == Level::Error,
+            can_dismiss: a.kind.can_dismiss(),
+            action: match a.action {
+                None => 0,
+                Some(Action::AudioSettings) => 1,
+                Some(Action::Relink | Action::Locate(_)) => 2,
+            },
+        })
+        .collect()
 }
 
 /// A label on one line: its lines joined with " | " ("Audio Track | line 2"). Only
@@ -493,6 +496,20 @@ pub fn no_group() -> String {
     .to_string()
 }
 
+/// The groups quick edit offers for a tile: none, or one of the session's. A Stop Group button is there for a group, so none is not a choice for it.
+pub fn group_choices(cart: &Cart, project: &Project) -> Vec<(Option<Uuid>, String)> {
+    let none = (cart.control != Some(Control::StopGroup)).then(|| (None, no_group()));
+    let groups = project.groups.iter().enumerate();
+    none.into_iter().chain(groups.map(|(i, g)| (Some(g.id), g.display_name(i)))).collect()
+}
+
+/// The name of a tile's group, or that it has none: also for a Stop Group button that has
+/// lost its group.
+pub fn group_name(cart: &Cart, project: &Project) -> String {
+    let i = cart.group.and_then(|g| project.groups.iter().position(|x| x.id == g));
+    i.map_or(no_group(), |i| project.groups[i].display_name(i))
+}
+
 pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
     let control = cart.control;
     let button = snap
@@ -501,22 +518,7 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
         .map(|(p, r, c)| snap.project.cell_number(p, r, c))
         .unwrap_or(0);
     let rgb = parse_rgb(cart.color.as_deref()).unwrap_or(DEFAULT_CART_COLOR);
-    let (keys, midi) = key_and_midi_names(cart, &snap.project);
-    let outputs = core.output_labels(&cart.output);
-    let (fades, _, fade) = fade_choices(cart, snap.project.settings.default_fade_out_ms);
-    let mut groups = vec![no_group()];
-    groups.extend(
-        snap.project
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| g.display_name(i)),
-    );
-    let group = cart
-        .group
-        .and_then(|g| snap.project.groups.iter().position(|x| x.id == g))
-        .map_or(0, |i| i + 1);
-    QuickEdit {
+    let mut q = QuickEdit {
         title: match control {
             Some(k) => format!("{} - Button {button}", k.name()),
             None => format!("Button {button}"),
@@ -534,27 +536,56 @@ pub fn quick_edit(core: &Core, snap: &Snapshot, cart: &Cart) -> QuickEdit {
             .map_or(-1, |i| i as i32),
         hex: cart.color.clone().unwrap_or_default().into(),
         gain: cart.gain_db,
-        output: bubble_project::output_index(&cart.output).unwrap_or(0) as i32,
-        outputs: strings(outputs),
         output_name: format!(
             "Output {}",
             bubble_project::output_letter(bubble_project::output_index(&cart.output).unwrap_or(0))
         )
         .into(),
-        fades: strings(fades),
-        fade: fade as i32,
-        groups: strings(groups),
-        group: group as i32,
-        hotkey: keys.join("  ").into(),
-        midi: midi.join("  ").into(),
-        learning: snap.learning.is_some_and(|l| l.cart == cart.id),
-        output_warn: bubble_project::output_index(&cart.output)
-            .is_some_and(|i| !core.output_set_up(i)),
         cart_color: self::rgb(rgb),
         looping: cart.looping,
         next: cart.play_next.is_some(),
         stop_all: cart.on_play.stop != StopScope::None,
-        can_paste: core.clipboard.is_some(),
+        can_paste: core.can_paste_tile(),
+        ..Default::default()
+    };
+    QeAround::of(core, snap, cart).show_in(&mut q);
+    q
+}
+
+/// What quick edit shows of a tile that is not in the tile: it changes with the session or
+/// the outputs while the tile stays the same.
+#[derive(Clone, PartialEq, Default)]
+pub struct QeAround {
+    hotkey: String,
+    midi: String,
+    learning: bool,
+    group: String,
+    fade: String,
+    output_warn: bool,
+}
+
+impl QeAround {
+    pub fn of(core: &Core, snap: &Snapshot, cart: &Cart) -> Self {
+        let (keys, midi) = key_and_midi_names(cart, &snap.project);
+        let (mut fades, _, fade) = fade_choices(cart, snap.project.settings.default_fade_out_ms);
+        QeAround {
+            hotkey: keys.join("  "),
+            midi: midi.join("  "),
+            learning: snap.learning.is_some_and(|l| l.cart == cart.id),
+            group: group_name(cart, &snap.project),
+            fade: fades.swap_remove(fade),
+            output_warn: bubble_project::output_index(&cart.output)
+                .is_some_and(|i| !core.output_set_up(i)),
+        }
+    }
+
+    pub fn show_in(self, q: &mut QuickEdit) {
+        q.hotkey = self.hotkey.into();
+        q.midi = self.midi.into();
+        q.learning = self.learning;
+        q.group_name = self.group.into();
+        q.fade_name = self.fade.into();
+        q.output_warn = self.output_warn;
     }
 }
 

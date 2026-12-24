@@ -164,7 +164,6 @@ pub fn parse_accel(a: &str) -> Option<(bool, bool, bool, KeyCode)> {
     use KeyCode as K;
     let key = match *key {
         "Comma" => K::Comma,
-        "Period" => K::Period,
         k if k.len() == 1 => match k.as_bytes()[0].to_ascii_uppercase() {
             b'A' => K::KeyA,
             b'B' => K::KeyB,
@@ -232,10 +231,6 @@ mod tests {
         assert_eq!(
             parse_accel("CmdOrCtrl+Shift+S"),
             Some((true, true, false, KeyCode::KeyS))
-        );
-        assert_eq!(
-            parse_accel("CmdOrCtrl+Period"),
-            Some((true, false, false, KeyCode::Period))
         );
         assert!(parse_accel("Hyper+S").is_none());
     }

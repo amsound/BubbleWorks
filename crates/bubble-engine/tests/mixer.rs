@@ -1712,3 +1712,37 @@ fn sending_the_same_limiter_settings_again_does_not_let_the_limiter_go() {
     let out = render_ch(&mut m, 1, 2);
     assert!((out[0] - before).abs() < 0.01, "jumped from {before} to {}", out[0]);
 }
+
+#[test]
+fn a_voice_told_its_page_and_group_is_stopped_with_those_also_after_a_seek() {
+    let (mut h, mut m) = engine(8);
+    no_limiter(&mut h);
+    let buf = dc(0.1, 100_000);
+    for (cart, page) in [(1, 1), (2, 2), (3, 2)] {
+        play(&mut h, cart, &buf, PlayParams { page, group: cart, ..Default::default() });
+    }
+    render(&mut m, 200);
+    // Told, moved within its file and stopped before the engine runs again.
+    h.send(EngineCommand::SetPage { cart: CartKey(1), page: 3 }).unwrap();
+    h.send(EngineCommand::SetGroup { cart: CartKey(2), group: 4 }).unwrap();
+    for cart in [1, 2] {
+        h.send(EngineCommand::Seek { cart: CartKey(cart), frame: 50_000 }).unwrap();
+    }
+    for target in [StopTarget::Page(1), StopTarget::Group(2)] {
+        h.send(EngineCommand::Kill { target }).unwrap();
+    }
+    render(&mut m, 1000);
+    let playing = |h: &EngineHandle| {
+        let mut carts = Vec::new();
+        h.status().for_each_voice(|v| carts.push(v.cart.0));
+        carts.sort();
+        carts
+    };
+    assert_eq!(playing(&h), [1, 2, 3]);
+    h.send(EngineCommand::Kill { target: StopTarget::Page(3) }).unwrap();
+    render(&mut m, 1000);
+    assert_eq!(playing(&h), [2, 3]);
+    h.send(EngineCommand::Kill { target: StopTarget::Group(4) }).unwrap();
+    render(&mut m, 1000);
+    assert_eq!(playing(&h), [3]);
+}

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use bubble_engine::loader::{PrepareOptions, SourceInfo, engine_frame, prepare, scan_overview};
 use bubble_engine::markers::{self, FileSections};
 use bubble_engine::{Overview, Playable};
+use bubble_project::Fingerprint;
 use bubble_project::fingerprint::Match;
 use bubble_project::resolve::Via;
 use bubble_project::{Project, Resolution, Resolver};
@@ -44,6 +45,9 @@ pub enum AssetState {
         source: SourceInfo,
         /// The file differs from the fingerprint stored in the project.
         changed: bool,
+        /// What the file is, if the project does not say so (it differs, or there is no
+        /// fingerprint).
+        is: Option<Fingerprint>,
     },
     Missing {
         tried: Vec<PathBuf>,
@@ -91,6 +95,8 @@ struct Job {
     starts: Vec<u64>,
     generation: u64,
     changed: bool,
+    /// The project has no fingerprint of the file.
+    unknown: bool,
     /// Memory the job may use beyond what is free: the asset's own current audio, which
     /// a re-prepare replaces (otherwise it had to fit on top of itself).
     room: u64,
@@ -102,6 +108,7 @@ struct Done {
     generation: u64,
     seq: u64,
     changed: bool,
+    is: Option<Fingerprint>,
     /// The file could not be found; the places tried.
     missing: Option<Vec<PathBuf>>,
     result: Result<(Arc<Playable>, SourceInfo), String>,
@@ -274,6 +281,7 @@ impl AssetCache {
                                             generation: job.generation,
                                             seq: job.seq,
                                             changed: false,
+                                            is: None,
                                             missing: Some(tried),
                                             result: Err(String::new()),
                                             markers: None,
@@ -286,6 +294,9 @@ impl AssetCache {
                                 }
                             }
                         }
+                        let is = (job.changed || job.unknown)
+                            .then(|| bubble_project::fingerprint::fingerprint_file(&job.path).ok())
+                            .flatten();
                         let free = limit.saturating_sub(used.load(Ordering::Relaxed)) + job.room;
                         // A decoder that panics on a damaged file fails that file, and this
                         // thread lives on for the rest.
@@ -310,6 +321,7 @@ impl AssetCache {
                                 generation: job.generation,
                                 seq: job.seq,
                                 changed: job.changed,
+                                is,
                                 missing: None,
                                 result,
                                 markers,
@@ -511,6 +523,21 @@ impl AssetCache {
         self.recount();
     }
 
+    /// Forgets assets that have another file by now: [`Self::sync`] arms them again.
+    pub fn forget(&mut self, assets: &[Uuid]) {
+        let mut old = Vec::new();
+        for id in assets {
+            old.push((self.states.remove(id), self.overviews.remove(id)));
+            self.overview_used.remove(id);
+        }
+        if !old.is_empty() {
+            // As in [`Self::rearm_all`].
+            let _ = thread::Builder::new()
+                .name("bubble-free-audio".into())
+                .spawn(move || drop(old));
+        }
+    }
+
     /// Arms assets the cache does not know yet and forgets ones no longer in the
     /// project (used after undo/redo and paste). The files are looked up by the loader
     /// threads, not here: this runs under the session's lock, and a trigger must not
@@ -559,41 +586,114 @@ impl AssetCache {
     /// (Re)arms one asset whose file is already known, as just looked at by the caller
     /// off the lock (`changed`: it differs from the fingerprint the project holds).
     pub fn arm_found(&mut self, project: &Project, asset: Uuid, path: PathBuf, changed: bool) {
-        if self.rate == 0 {
+        self.arm_files(project, vec![(asset, path, changed)]);
+    }
+
+    /// [`Self::arm_found`] for many at once: this runs under the session's lock, so the
+    /// carts are gone through once for all of them.
+    pub fn arm_files(&mut self, project: &Project, files: Vec<(Uuid, PathBuf, bool)>) {
+        if self.rate == 0 || files.is_empty() {
             return;
         }
-        self.overviews.remove(&asset);
-        self.overview_used.remove(&asset);
-        let Some(a) = project.asset(asset) else {
-            self.states.remove(&asset);
-            self.seqs.remove(&asset);
-            self.recount();
+        let assets: HashMap<Uuid, _> = project.assets.iter().map(|a| (a.id, a)).collect();
+        let starts = self.starts(project);
+        let many = files.len() > 1;
+        let mut old = Vec::new();
+        for (asset, path, changed) in files {
+            old.push((self.states.remove(&asset), self.overviews.remove(&asset)));
+            self.overview_used.remove(&asset);
+            let Some(a) = assets.get(&asset) else {
+                self.seqs.remove(&asset);
+                continue;
+            };
+            let matched = if changed { Match::Changed } else { Match::Exact };
+            let found = Resolution::Found {
+                path,
+                matched,
+                via: Via::StoredPath,
+            };
+            self.arm_resolved(a, found, self.rate, &starts);
+        }
+        if many {
+            // As in [`Self::rearm_all`].
+            let _ = thread::Builder::new()
+                .name("bubble-free-audio".into())
+                .spawn(move || drop(old));
+        }
+        self.recount();
+    }
+
+    /// The files of these assets have been copied to these paths: a ready one is played from
+    /// there from now on, and stays ready meanwhile. Any other is armed there.
+    pub fn follow(&mut self, project: &Project, files: HashMap<Uuid, PathBuf>) {
+        // The carts are gone through once for all of them, as in [`Self::arm_files`].
+        let mut starts = self.starts(project);
+        let mut arm = Vec::new();
+        for (asset, path) in files {
+            if matches!(self.states.get(&asset), Some(AssetState::Ready { .. })) {
+                self.follow_one(asset, path, &mut starts);
+            } else {
+                arm.push((asset, path, false));
+            }
+        }
+        self.arm_files(project, arm);
+    }
+
+    fn follow_one(&mut self, asset: Uuid, path: PathBuf, starts: &mut HashMap<Uuid, Vec<u64>>) {
+        let Some(AssetState::Ready {
+            path: at,
+            audio,
+            changed,
+            is,
+            ..
+        }) = self.states.get_mut(&asset)
+        else {
             return;
         };
-        let starts = self.starts(project);
-        let matched = if changed { Match::Changed } else { Match::Exact };
-        let found = Resolution::Found {
+        at.clone_from(&path);
+        *changed = false;
+        *is = None;
+        if !audio.is_streamed() {
+            return;
+        }
+        // The rest of a long file is read as it plays, from where it was prepared.
+        let room = audio.bytes();
+        let starts = starts.remove(&asset).unwrap_or_default();
+        self.reheading.insert(asset);
+        self.rehead_failed.remove(&asset);
+        self.rehead_sent.insert(asset, starts.clone());
+        let _ = self.jobs.send(Job {
+            asset,
             path,
-            matched,
-            via: Via::StoredPath,
-        };
-        self.arm_resolved(a, found, self.rate, &starts);
-        self.recount();
+            locate: None,
+            seq: self.seqs.get(&asset).copied().unwrap_or(0),
+            rate: self.rate,
+            starts,
+            generation: self.generation,
+            changed: false,
+            unknown: false,
+            room,
+        });
     }
 
     /// Arms an asset again where it was found before, without looking at the disk;
     /// one not found before is looked up as [`Self::arm`] does.
     pub fn rearm_known(&mut self, project: &Project, project_dir: Option<&Path>, asset: Uuid) {
-        let known = match self.states.get(&asset) {
+        match self.known_at(asset) {
+            Some((path, changed)) => self.arm_found(project, asset, path, changed),
+            None => self.arm(project, project_dir, asset),
+        }
+    }
+
+    /// Where an asset's file was found, to arm it again without looking at the disk, and
+    /// whether it was another than the session knows.
+    fn known_at(&self, asset: Uuid) -> Option<(PathBuf, bool)> {
+        match self.states.get(&asset) {
             Some(AssetState::Ready { path, changed, .. }) => Some((path.clone(), *changed)),
             Some(AssetState::Loading { path } | AssetState::Error { path, .. }) => {
                 Some((path.clone(), false))
             }
             _ => None,
-        };
-        match known {
-            Some((path, changed)) => self.arm_found(project, asset, path, changed),
-            None => self.arm(project, project_dir, asset),
         }
     }
 
@@ -637,6 +737,7 @@ impl AssetCache {
             starts: starts.get(&a.id).cloned().unwrap_or_default(),
             generation: self.generation,
             changed: false,
+            unknown: a.fingerprint.is_none(),
             room: 0,
         });
     }
@@ -668,6 +769,7 @@ impl AssetCache {
                     starts: starts.get(&a.id).cloned().unwrap_or_default(),
                     generation: self.generation,
                     changed: matched == Match::Changed,
+                    unknown: a.fingerprint.is_none(),
                     room: 0,
                 });
             }
@@ -730,6 +832,7 @@ impl AssetCache {
                 audio,
                 source,
                 changed,
+                ..
             } = state
             else {
                 continue;
@@ -763,6 +866,7 @@ impl AssetCache {
                     starts,
                     generation: self.generation,
                     changed: *changed,
+                    unknown: false,
                     room: audio.bytes(),
                 });
             }
@@ -808,6 +912,7 @@ impl AssetCache {
                         audio,
                         source,
                         changed: d.changed,
+                        is: d.is,
                     }
                 }
                 Err(message) => {

@@ -17,7 +17,7 @@ use slint::ComponentHandle;
 use super::{App, log_info, window, with};
 
 /// What the operator is told when the main window can't be drawn, even after the
-/// graphics were rebuilt (shown when nothing is playing; the status line says so meanwhile).
+/// graphics were rebuilt (shown when nothing is playing; the alerts say so meanwhile).
 const SHORT: &str = "The display failed (details when nothing is playing)";
 const FULL: &str = "The display stopped drawing and could not be recovered. Audio, hot keys \
 and MIDI are not affected. Restart BubbleWorks when convenient. If it happens again, start \
@@ -119,7 +119,7 @@ fn on_trouble(window: &slint::Window, what: DrawTrouble) {
 }
 
 impl App {
-    fn display_trouble(&mut self, which: usize, what: DrawTrouble) {
+    pub(super) fn display_trouble(&mut self, which: usize, what: DrawTrouble) {
         let main = MAIN.get() == which;
         match what {
             DrawTrouble::Recreated if main => {
@@ -142,6 +142,8 @@ impl App {
                         .store(window::hwnd(ui.window()), Ordering::Relaxed);
                     window::round_corners(ui.window());
                     window::set_icon(ui.window());
+                    // Its title bar in Bubble's appearance again (the menu bar keeps its).
+                    window::theme_title_bar_of(ui.window());
                     window::set_enabled(ui.window(), true);
                     ui.set_blocked(false);
                     // The hot key hook only acts while a Bubble window is in front.
@@ -197,7 +199,8 @@ impl App {
                     if rest.is_empty() {
                         self.core.prompts.held = None;
                     } else {
-                        if short == SHORT {
+                        *short = short.lines().filter(|l| *l != SHORT).collect::<Vec<_>>().join("\n");
+                        if short.is_empty() {
                             *short = "A problem was found (details when nothing is playing)".into();
                         }
                         *full = rest;

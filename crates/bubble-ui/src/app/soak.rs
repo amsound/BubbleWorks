@@ -19,16 +19,27 @@
 
 use super::*;
 use std::rc::Weak;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Sender;
 
 use bubble_control::LogKind;
+use bubble_core::app::HELD_LINE;
 use bubble_project::{BindingSource, Curve};
 
 /// Lines in the log that look like a failure, and "interface stalled" lines, counted as
 /// they are written (see [`tap`]); the soak's own failures are added to the first.
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 static STALLS: AtomicU64 = AtomicU64::new(0);
+/// The problems kept for a quiet moment since the last look: counted as they were logged, and
+/// not again when they come up (see [`problems`]).
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Times the main window stopped drawing while a tile played.
+static STILL: AtomicU64 = AtomicU64::new(0);
+
+/// How long the main window may draw nothing while a tile plays: its countdown changes at
+/// least once a second.
+const STILL_AFTER: Duration = Duration::from_secs(5);
 
 /// How often the health line is written.
 const HEALTH_EVERY: Duration = Duration::from_secs(300);
@@ -51,6 +62,14 @@ fn tap(msg: &str) {
     // Slow lock holds name the action (cart and page names, paths), which may contain
     // any word: counted by the health line's own figures, not as errors.
     if msg.starts_with("soak") || msg.starts_with("session lock held") {
+        return;
+    }
+    // Whatever its words: several may be joined by the time they come up.
+    if let Some(problem) = msg.strip_prefix(HELD_LINE) {
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut held) = HELD.lock() {
+            held.push(problem.into());
+        }
         return;
     }
     let l = msg.to_ascii_lowercase();
@@ -121,6 +140,7 @@ enum Win {
 const WINS: [Win; 5] = [Win::QuickEdit, Win::SpeedBars, Win::Log, Win::Settings, Win::Session];
 
 struct Soak {
+    picture: Picture,
     app: Weak<RefCell<App>>,
     rng: Rng,
     start: Instant,
@@ -159,6 +179,11 @@ fn hms(d: Duration) -> String {
 /// An unexpected failure: counted, and logged (the first few).
 fn fail(s: &mut Soak, what: &str) {
     ERRORS.fetch_add(1, Ordering::Relaxed);
+    note(s, what);
+}
+
+/// Logs a failure (the first few) that is counted already.
+fn note(s: &mut Soak, what: &str) {
     if s.fails_logged < FAILS_LOGGED {
         s.fails_logged += 1;
         log_info(&format!("soak: {what}"));
@@ -167,7 +192,7 @@ fn fail(s: &mut Soak, what: &str) {
 
 // ---- health ----
 
-/// What Windows says about this process.
+/// What the system says about this process.
 #[derive(Clone, Copy, Default)]
 struct Os {
     working_set: u64,
@@ -226,22 +251,48 @@ fn os_figures() -> Os {
     os
 }
 
-/// Only Windows is measured; the figures read 0 elsewhere.
-#[cfg(not(windows))]
+/// A Mac: resident memory as `ws` and the footprint Activity Monitor shows as `private`;
+/// the other figures are Windows' own and read 0.
+#[cfg(target_os = "macos")]
+fn os_figures() -> Os {
+    let mut os = Os::default();
+    // SAFETY: a zeroed struct of the kind asked for, for this process.
+    unsafe {
+        let mut u: libc::rusage_info_v4 = std::mem::zeroed();
+        if libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut u).cast()) == 0 {
+            os.working_set = u.ri_resident_size;
+            os.private = u.ri_phys_footprint;
+        }
+    }
+    os
+}
+
+/// Not measured elsewhere; the figures read 0.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn os_figures() -> Os {
     Os::default()
 }
 
+/// The dropouts counted this run (as the alerts say them), and by kind.
+type Audio = (u64, bubble_core::app::dropouts::AudioHealth);
+
+fn audio_of(a: &App) -> Audio {
+    (a.core.dropouts, a.core.audio_health)
+}
+
 /// The health line: Windows' figures for this process, and the counts.
-fn health_line(elapsed: Duration, c: Counts, dropouts: u64) -> String {
+fn health_line(elapsed: Duration, c: Counts, audio: Audio) -> String {
+    let (dropouts, h) = audio;
     let os = os_figures();
     // Windows and graphics contexts alive now: a closed window's not given back climbs.
     let live = i_slint_backend_winit::live::counts();
     let mb = |b: u64| (b + (1 << 19)) >> 20;
     format!(
         "soak health: {} elapsed, ws {} MB, private {} MB, handles {}, gdi {}, user {}, threads {}; \
-         actions {}, starts {}, saves {}, setup opens {}, undo {}, errors {}, stalls {}, dropouts {}, \
-         ends {}, hotkeys {}; windows {}, gl surfaces {}, gl contexts made {}",
+         actions {}, starts {}, saves {}, setup opens {}, undo {}, errors {}, stalls {}, picture stopped {}, \
+         dropouts {}, \
+         device starved {}, device stalled {}, overloads {}, xruns {}, disk late {}, late callbacks {}, \
+         slowest handover margin {}, ends {}, hotkeys {}; windows {}, gl surfaces {}, gl contexts made {}",
         hms(elapsed),
         mb(os.working_set),
         mb(os.private),
@@ -256,7 +307,20 @@ fn health_line(elapsed: Duration, c: Counts, dropouts: u64) -> String {
         c.undo,
         ERRORS.load(Ordering::Relaxed),
         STALLS.load(Ordering::Relaxed),
+        if super::REPORTS_FRAMES.load(Ordering::Relaxed) {
+            STILL.load(Ordering::Relaxed).to_string()
+        } else {
+            "not measured".into()
+        },
         dropouts,
+        h.device_starved,
+        h.stalled,
+        h.overloads,
+        h.xruns,
+        h.disk_late,
+        h.late_callbacks,
+        h.slowest_margin
+            .map_or("none".to_string(), |m| format!("{} ms", m.as_millis())),
         c.ends,
         c.keys,
         live.0,
@@ -275,15 +339,6 @@ pub(super) fn start(a: &mut App) {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0x5EED_B0BB);
-    // The machine stays awake (and the screen on) for as long as Bubble runs.
-    #[cfg(windows)]
-    // SAFETY: sets this thread's execution state; it holds while the thread lives.
-    unsafe {
-        use windows_sys::Win32::System::Power::{
-            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
-        };
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-    }
     let snap = a.core.snapshot();
     let carts: usize = snap.project.pages.iter().map(|p| p.cells.len()).sum();
     let key_bindings = snap
@@ -347,8 +402,9 @@ pub(super) fn start(a: &mut App) {
         fails_logged: 0,
         rejects_logged: 0,
         rng,
+        picture: Picture { frames: 0, since: now, told: false, clock: 0.0 },
     };
-    log_info(&health_line(Duration::ZERO, s.c, a.core.dropouts));
+    log_info(&health_line(Duration::ZERO, s.c, audio_of(a)));
     if carts == 0 {
         fail(&mut s, "the session has no carts (is it open?); nothing to do");
         s.end = now;
@@ -377,9 +433,9 @@ fn tick(s: Shared) {
             let s = s.borrow();
             (s.start.elapsed(), s.c)
         };
-        let dropouts = app.try_borrow().map_or(0, |a| a.core.dropouts);
+        let audio = app.try_borrow().map_or_else(|_| Audio::default(), |a| audio_of(&a));
         let _ = std::thread::Builder::new().name("soak-health".into()).spawn(move || {
-            bubble_core::log::info(&health_line(elapsed, c, dropouts));
+            bubble_core::log::info(&health_line(elapsed, c, audio));
         });
     }
     let shared = s.clone();
@@ -388,6 +444,44 @@ fn tick(s: Shared) {
         step(a, i, &mut s);
     });
     schedule(s);
+}
+
+/// The main window's drawing, as last looked at.
+struct Picture {
+    frames: u64,
+    /// When it last drew, or last had nothing moving to draw.
+    since: Instant,
+    told: bool,
+    /// The moving tiles' times added up: unchanged, none of them moves.
+    clock: f32,
+}
+
+/// A window whose picture has stopped while the show runs on: nothing else in the health
+/// line shows it (a Mac soak ran for two hours with its tiles frozen and every count at 0).
+fn watch_picture(s: &mut Soak, playing: usize, now: Instant) {
+    if !super::REPORTS_FRAMES.load(Ordering::Relaxed) {
+        return;
+    }
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let p = &mut s.picture;
+    if frames != p.frames {
+        if p.told {
+            let secs = now.duration_since(p.since).as_secs();
+            log_info(&format!("soak: the picture moves again after {secs} s"));
+        }
+        *p = Picture { frames, since: now, told: false, clock: p.clock };
+    } else if p.told {
+        // Still stopped: counted once.
+    } else if playing == 0 {
+        p.since = now;
+    } else if now.duration_since(p.since) >= STILL_AFTER {
+        p.told = true;
+        STILL.fetch_add(1, Ordering::Relaxed);
+        fail(s, &format!(
+            "the picture has stopped: no frame for {} s with {playing} tile(s) playing",
+            STILL_AFTER.as_secs()
+        ));
+    }
 }
 
 /// What to do now, once per tick.
@@ -406,6 +500,22 @@ fn step(a: &mut App, i: &mut Vec<Intent>, s: &mut Soak) {
         .filter(|(_, r)| matches!(r.state, Cs::Playing | Cs::Stopping))
         .map(|(id, _)| *id)
         .collect();
+
+    // Only the page shown has countdowns, and only a tile whose time moves changes there: not
+    // one in its play delay, held, or nearly stopped.
+    let (mut moving, mut clock) = (0, 0.0);
+    if let Some(p) = snap.project.pages.get(snap.page) {
+        for r in p.cells.iter().filter_map(|cell| snap.runtime.get(&cell.cart.id)) {
+            if r.state == Cs::Playing && r.speed > 0.3 {
+                moving += 1;
+                clock += r.elapsed_s;
+            }
+        }
+    }
+    if std::mem::replace(&mut s.picture.clock, clock) == clock {
+        moving = 0;
+    }
+    watch_picture(s, moving, now);
 
     // Things that follow on from the last action come first.
     if s.undo_next > 0 {
@@ -534,15 +644,33 @@ fn scan_log(a: &mut App, s: &mut Soak) {
     }
 }
 
-/// A problem the app would show as an alert is counted and cleared (an alert would stand
-/// in the way for the rest of the night).
+/// A problem the app would show as an alert is counted, if it is not yet, and cleared (an
+/// alert would stand in the way for the rest of the night).
 fn take_prompts(a: &mut App, s: &mut Soak) {
+    for (counted, what) in problems(a) {
+        if counted { note(s, &what) } else { fail(s, &what) }
+    }
+}
+
+/// Takes the problems the app would show, each with whether [`tap`] has counted it. One kept
+/// for a quiet moment comes up as an ordinary one if that moment came first.
+fn problems(a: &mut App) -> Vec<(bool, String)> {
+    let held = HELD.lock().map(|mut h| std::mem::take(&mut *h)).unwrap_or_default();
+    // Counted if nothing is left without those noted. One held before the soak began to
+    // listen (last time's crash report) was not.
+    let counted = |said: &str| {
+        let rest = held.iter().fold(said.to_string(), |rest, h| rest.replacen(h.as_str(), "", 1));
+        rest.trim().is_empty()
+    };
+    let mut all = Vec::new();
     if let Some(e) = a.core.prompts.error.take() {
-        fail(s, &format!("problem shown: {}", e.replace('\n', " / ")));
+        all.push((counted(&e), format!("problem shown: {}", e.replace('\n', " / "))));
     }
-    if let Some((short, _)) = a.core.prompts.held.take() {
-        fail(s, &format!("problem held back: {short}"));
+    if let Some((short, full)) = a.core.prompts.held.take() {
+        // A line for each of those held; the log has one for all of it.
+        all.push((counted(&full), format!("problem held back: {}", short.replace('\n', " / "))));
     }
+    all
 }
 
 // ---- the actions ----
@@ -866,12 +994,11 @@ fn do_act(
         }
         Act::Appearance => {
             s.dark = !s.dark;
-            match a.ui.upgrade() {
-                Some(ui) => {
-                    ui.global::<Theme>().set_appearance(if s.dark { 2 } else { 1 });
-                    true
-                }
-                None => false,
+            if a.ui.upgrade().is_some() {
+                a.show_appearance(if s.dark { Appearance::Dark } else { Appearance::Light });
+                true
+            } else {
+                false
             }
         }
     };
@@ -909,7 +1036,7 @@ fn edit_cart(s: &mut Soak, snap: &Snapshot, at: CartAt, i: &mut Vec<Intent>) -> 
     if c == *old {
         return false;
     }
-    i.push(Intent::ReplaceCart(c));
+    i.push(Intent::ReplaceCart(Box::new(old.clone()), Box::new(c)));
     true
 }
 
@@ -1048,8 +1175,8 @@ fn close_window(a: &mut App, i: &mut Vec<Intent>, s: &mut Soak, w: Win, snap: &S
 
 fn finish(app: &Rc<RefCell<App>>, s: &Shared) {
     // Everything closed and stopped, as a tidy end of the night.
-    let dropouts = {
-        let mut dropouts = 0;
+    let audio = {
+        let mut audio = Audio::default();
         let shared = s.clone();
         act(app, move |a, i| {
             let mut s = shared.borrow_mut();
@@ -1065,15 +1192,15 @@ fn finish(app: &Rc<RefCell<App>>, s: &Shared) {
             i.push(Intent::StopAll(false));
         });
         if let Ok(a) = app.try_borrow() {
-            dropouts = a.core.dropouts;
+            audio = audio_of(&a);
         }
-        dropouts
+        audio
     };
     let (elapsed, c) = {
         let s = s.borrow();
         (s.start.elapsed(), s.c)
     };
-    let line = health_line(elapsed, c, dropouts);
+    let line = health_line(elapsed, c, audio);
     let done = format!("soak: finished after {} ({} actions)", hms(elapsed), c.actions);
     log_info(&line);
     log_info(&done);
@@ -1085,4 +1212,48 @@ fn finish(app: &Rc<RefCell<App>>, s: &Shared) {
         let _ = std::fs::write(dir.join("soak-final.txt"), format!("{line}\n{done}\n"));
     }
     let _ = slint::quit_event_loop();
+}
+
+#[test]
+fn each_problem_counts_once_however_it_comes_up() {
+    if !crate::own_process::is_here() {
+        return;
+    }
+    let (mut a, _ui, _dir) = super::setup_tests::app();
+    bubble_core::log::set_tap(tap);
+    problems(&mut a);
+    // What the soak counts for what `f` brings up.
+    let counts = |a: &mut App, f: &dyn Fn(&mut App)| {
+        let before = ERRORS.load(Ordering::Relaxed);
+        f(a);
+        let later = problems(a).iter().filter(|(counted, _)| !counted).count() as u64;
+        assert!(a.core.prompts.error.is_none() && a.core.prompts.held.is_none());
+        ERRORS.load(Ordering::Relaxed) - before + later
+    };
+    let one = |a: &mut App| a.core.hold_error("One", "One could not be copied".into());
+    // Without any word that reads as a failure.
+    let two = |a: &mut App| a.core.hold_error("Two", "Two is online-only".into());
+    one(&mut a);
+    two(&mut a);
+    let said: Vec<String> = problems(&mut a).into_iter().map(|p| p.1).collect();
+    assert_eq!(said, ["problem held back: One / Two"], "one line in the log");
+    let asked = |a: &mut App| a.core.prompts.error = Some("Three could not be opened".into());
+    assert_eq!(counts(&mut a, &one), 1);
+    assert_eq!(counts(&mut a, &two), 1);
+    assert_eq!(counts(&mut a, &|a| (one(a), two(a)).0), 2, "joined");
+    // A quiet moment came before the soak looked.
+    assert_eq!(counts(&mut a, &|a| (one(a), a.core.release_held()).0), 1, "come up");
+    assert_eq!(counts(&mut a, &|a| (one(a), a.core.release_held(), two(a)).0), 2);
+    // One held before the soak listened, by itself and with one held since.
+    let early = |a: &mut App| {
+        a.core.prompts.held = Some(("Quit".into(), "Quit unexpectedly".into()));
+    };
+    assert_eq!(counts(&mut a, &early), 1, "missed");
+    assert_eq!(counts(&mut a, &|a| (early(a), a.core.release_held()).0), 1, "missed");
+    assert_eq!(counts(&mut a, &|a| (early(a), one(a)).0), 2, "one missed");
+    // One that was asked for, by itself and with one held.
+    assert_eq!(counts(&mut a, &asked), 1);
+    assert_eq!(counts(&mut a, &|a| (asked(a), two(a)).0), 2);
+    let alike = |a: &mut App| a.core.prompts.error = Some("Two is online-only, and more".into());
+    assert_eq!(counts(&mut a, &|a| (alike(a), two(a)).0), 2, "one missed");
 }

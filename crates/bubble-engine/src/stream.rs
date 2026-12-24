@@ -51,6 +51,58 @@ struct Shared {
     ack: AtomicU64,
     /// The reader ran out of file for an epoch: (epoch, samples written in all).
     eof: AtomicU64,
+    /// When the voice first needed the disk after its head, and how much the ring held
+    /// then: [`pack_handover`]; 0 until then. One store per play, by the voice.
+    handover: AtomicU64,
+    /// Times the voice ran out of data (one per run of silence), and when the latest
+    /// began ([`crate::clock`] ms). Written by the voice.
+    underruns: AtomicU64,
+    underrun_ms: AtomicU64,
+}
+
+/// Bits of the frames held at the handover (the rest is the time in ms).
+const HANDOVER_FRAME_BITS: u32 = 24;
+
+fn pack_handover(ms: u64, frames: usize) -> u64 {
+    let frames = (frames as u64).min((1 << HANDOVER_FRAME_BITS) - 1);
+    (ms.max(1) << HANDOVER_FRAME_BITS) | frames
+}
+
+fn unpack_handover(v: u64) -> (u64, usize) {
+    (
+        v >> HANDOVER_FRAME_BITS,
+        (v & ((1 << HANDOVER_FRAME_BITS) - 1)) as usize,
+    )
+}
+
+/// What the reader says about one play of a streamed file, for the log (B-112).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamReport {
+    /// The file's name.
+    pub file: String,
+    pub kind: StreamEvent,
+    /// From the Play (the stream being opened) to the event.
+    pub since_play: Duration,
+    /// Audio the ring held when the voice left its head (zero for an underrun).
+    pub margin: Duration,
+    /// From the Play to the reader's first data, and to a full ring (or the file's
+    /// end), if it got there before the event was seen.
+    pub first_data: Option<Duration>,
+    pub full: Option<Duration>,
+    /// When the event happened ([`crate::clock`] ms).
+    pub at_ms: u64,
+}
+
+/// What a [`StreamReport`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// The voice moved from the head in memory to the disk stream.
+    Handover,
+    /// The voice ran out of data for the first time in this play: silence was heard.
+    Underrun,
+    /// A play that ran out more than once has ended: how many times in all (`at_ms` and
+    /// `since_play` are the last time's).
+    Ended { underruns: u64 },
 }
 
 /// Result of asking a stream for a frame.
@@ -84,6 +136,9 @@ pub struct VoiceStream {
     /// ring is empty because the reader has only just started there, which is the
     /// jump's own wait, not the reader falling behind.
     first_fill: bool,
+    /// The voice starts in a head and has not yet needed the disk: the first fetch is
+    /// the handover, measured once.
+    handover_due: bool,
     /// Engine frame of the next frame in the ring (once synced).
     ring_pos: usize,
     /// Samples taken from the ring in all.
@@ -135,6 +190,30 @@ impl VoiceStream {
         self.shared
             .request
             .store(pack(self.epoch, pos as u64), Ordering::Release);
+    }
+
+    /// The voice ran out of data (the start of a run of silence): noted for the reader's
+    /// report. Real-time safe.
+    pub(crate) fn note_underrun(&self) {
+        self.shared
+            .underrun_ms
+            .store(crate::clock::now_ms(), Ordering::Relaxed);
+        self.shared.underruns.fetch_add(1, Ordering::Release);
+    }
+
+    /// The first time the voice needs the disk after its head: how much the ring holds
+    /// from `pos` on. One store. Real-time safe.
+    fn note_handover(&mut self, pos: usize) {
+        self.handover_due = false;
+        let held = if self.pending || pos < self.ring_pos {
+            0
+        } else {
+            (self.ring.slots() / self.ch).saturating_sub(pos - self.ring_pos)
+        };
+        self.shared.handover.store(
+            pack_handover(crate::clock::now_ms(), held),
+            Ordering::Relaxed,
+        );
     }
 
     /// Time the reader may need to start somewhere new (about 60 ms).
@@ -208,6 +287,9 @@ impl VoiceStream {
             return Fetch::Ok;
         }
         self.sync();
+        if self.handover_due {
+            self.note_handover(pos);
+        }
         if self.pending {
             if may_request && self.req_pos > pos {
                 self.request(pos, pos);
@@ -267,11 +349,21 @@ struct ReaderStream {
     path: PathBuf,
     rate: u32,
     ch: usize,
+    /// The length of the audio: nothing is read from here on.
+    frames: u64,
     decoder: Option<StreamDecoder>,
     epoch: u16,
     written: u64,
     done: bool,
     scratch: Vec<f32>,
+    /// For the report: the file's name, when the stream was opened, first had data and
+    /// first had a full ring ([`crate::clock`] ms, 0 for not yet), and what was reported.
+    name: String,
+    opened_ms: u64,
+    first_data_ms: u64,
+    full_ms: u64,
+    handover_seen: bool,
+    underruns_seen: u64,
 }
 
 impl ReaderStream {
@@ -281,10 +373,77 @@ impl ReaderStream {
     }
 
     fn finish(&mut self) {
+        self.note_full();
         self.done = true;
         self.shared
             .eof
             .store(pack(self.epoch, self.written), Ordering::Release);
+    }
+
+    /// The ring is full (or the file ended) for the first time since data came.
+    fn note_full(&mut self) {
+        if self.full_ms == 0 && self.first_data_ms != 0 {
+            self.full_ms = crate::clock::now_ms();
+        }
+    }
+
+    /// Reports a handover or an underrun the voice has noted since last looked.
+    /// The first underrun of a play is reported at once; the rest of the play's are
+    /// summed up when it ends (`gone`: its voice has let the stream go), so a reader
+    /// falling just behind cannot flood the log.
+    fn check_reports(&mut self, stats: &ReaderStats, gone: bool) {
+        let since = |ms: u64| Duration::from_millis(ms.saturating_sub(self.opened_ms));
+        let upto = |ms: u64, at: u64| (ms != 0 && ms <= at).then(|| since(ms));
+        let mut found = Vec::new();
+        let h = self.shared.handover.load(Ordering::Relaxed);
+        if !self.handover_seen && h != 0 {
+            self.handover_seen = true;
+            let (at, frames) = unpack_handover(h);
+            found.push(StreamReport {
+                file: self.name.clone(),
+                kind: StreamEvent::Handover,
+                since_play: since(at),
+                margin: Duration::from_secs_f64(frames as f64 / self.rate.max(1) as f64),
+                first_data: upto(self.first_data_ms, at),
+                full: upto(self.full_ms, at),
+                at_ms: at,
+            });
+        }
+        let n = self.shared.underruns.load(Ordering::Acquire);
+        if n > self.underruns_seen && self.underruns_seen == 0 {
+            self.underruns_seen = 1;
+            let at = self.shared.underrun_ms.load(Ordering::Relaxed);
+            found.push(StreamReport {
+                file: self.name.clone(),
+                kind: StreamEvent::Underrun,
+                since_play: since(at),
+                margin: Duration::ZERO,
+                first_data: upto(self.first_data_ms, at),
+                full: upto(self.full_ms, at),
+                at_ms: at,
+            });
+        }
+        if gone && n > 1 {
+            let at = self.shared.underrun_ms.load(Ordering::Relaxed);
+            found.push(StreamReport {
+                file: self.name.clone(),
+                kind: StreamEvent::Ended { underruns: n },
+                since_play: since(at),
+                margin: Duration::ZERO,
+                first_data: upto(self.first_data_ms, at),
+                full: upto(self.full_ms, at),
+                at_ms: at,
+            });
+        }
+        if !found.is_empty() {
+            let mut q = stats.reports.lock().unwrap_or_else(|e| e.into_inner());
+            for r in found {
+                if q.len() >= MAX_REPORTS {
+                    q.pop_front();
+                }
+                q.push_back(r);
+            }
+        }
     }
 
     /// One step of work, timed. Returns whether anything was done.
@@ -320,6 +479,15 @@ impl ReaderStream {
         if epoch != self.epoch {
             self.epoch = epoch;
             self.done = false;
+            // The head held the rest of the file (a converted one's runs a little past its
+            // end). A decoder refuses to go there, which is no failure to read the file.
+            if pos >= self.frames {
+                self.shared
+                    .ack
+                    .store(pack(epoch, self.written), Ordering::Release);
+                self.finish();
+                return true;
+            }
             let ok = (|| {
                 if self.decoder.is_none() {
                     self.decoder = Some(StreamDecoder::open(&self.path, self.rate)?);
@@ -347,6 +515,7 @@ impl ReaderStream {
         }
         let free = self.ring.slots() / self.ch;
         if free < MIN_FILL {
+            self.note_full();
             return false;
         }
         let want = free.min(MAX_FILL);
@@ -367,6 +536,9 @@ impl ReaderStream {
             // Fits: `want` frames were free and only this thread writes.
             let _ = self.ring.push_entire_slice(&self.scratch[..got * self.ch]);
             self.written += (got * self.ch) as u64;
+            if self.first_data_ms == 0 {
+                self.first_data_ms = crate::clock::now_ms();
+            }
         }
         if got < want {
             self.finish();
@@ -391,7 +563,12 @@ struct ReaderStats {
     /// The slowest step since last asked: how long, what ("opening and seeking",
     /// "reading") and which file. For telling why a read came late.
     slowest: std::sync::Mutex<Option<(Duration, &'static str, String)>>,
+    /// Handovers and underruns not yet taken, oldest first.
+    reports: std::sync::Mutex<std::collections::VecDeque<StreamReport>>,
 }
+
+/// Most reports kept untaken (the oldest go first).
+const MAX_REPORTS: usize = 64;
 
 impl ReaderStats {
     fn report(&self, path: &std::path::Path) {
@@ -408,6 +585,7 @@ pub struct Streamer {
 
 impl Streamer {
     pub fn new() -> Self {
+        crate::clock::origin();
         let (tx, rx) = channel::<ReaderStream>();
         let stats = Arc::new(ReaderStats::default());
         let st = stats.clone();
@@ -434,18 +612,33 @@ impl Streamer {
             request: AtomicU64::new(pack(1, from as u64)),
             ack: AtomicU64::new(0),
             eof: AtomicU64::new(0),
+            handover: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            underrun_ms: AtomicU64::new(0),
         });
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ahead = from > start + cap_frames / 64;
         let reader = ReaderStream {
             ring: producer,
             shared: shared.clone(),
             path,
             rate: audio.sample_rate(),
             ch,
+            frames: audio.frames() as u64,
             decoder: None,
             epoch: 0,
             written: 0,
             done: false,
             scratch: Vec::with_capacity(MAX_FILL * ch),
+            name,
+            opened_ms: crate::clock::now_ms(),
+            first_data_ms: 0,
+            full_ms: 0,
+            handover_seen: false,
+            underruns_seen: 0,
         };
         self.stats.sent.fetch_add(1, Ordering::AcqRel);
         self.tx.send(reader).ok()?;
@@ -456,8 +649,9 @@ impl Streamer {
             epoch: 1,
             req_pos: from,
             pending: true,
-            ahead: from > start + cap_frames / 64,
+            ahead,
             first_fill: false,
+            handover_due: ahead,
             ring_pos: 0,
             read: 0,
             cap_frames,
@@ -486,6 +680,16 @@ impl Streamer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+    }
+
+    /// Handovers and underruns of streamed plays since last asked, oldest first.
+    pub fn take_reports(&self) -> Vec<StreamReport> {
+        self.stats
+            .reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
     }
 
     /// Stops (or resumes) reading, to test underruns.
@@ -572,7 +776,13 @@ fn reader_loop(rx: Receiver<ReaderStream>, stats: Arc<ReaderStats>) {
         stats
             .received
             .fetch_add((streams.len() - before) as u64, Ordering::AcqRel);
-        streams.retain(|s| !s.ring.is_abandoned());
+        // What the voices noted. A stream whose voice has ended is looked at after it is
+        // known to be gone, so what its voice noted last is not lost with it.
+        streams.retain_mut(|s| {
+            let gone = s.ring.is_abandoned();
+            s.check_reports(&stats, gone);
+            !gone
+        });
         if stats.paused.load(Ordering::Relaxed) {
             idle = true;
             if streams.is_empty() {

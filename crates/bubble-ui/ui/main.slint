@@ -2,17 +2,18 @@
 // menus. State comes from Rust (`src/app.rs`); input goes back as
 // callbacks, and Rust decides what it does.
 
-import { Palette, Spinner, ProgressIndicator, Button } from "std-widgets.slint";
+import { Palette, ProgressIndicator, Button } from "std-widgets.slint";
 import { Theme, TextCommand, FlatButton, Panel, PopupRow, SysButton } from "theme.slint";
 import { TileView, Tile, TileLive, LabelStyle, CartState } from "tile.slint";
-import { BottomBar, PageTab, StatusItem } from "bar.slint";
+import { BottomBar, PageTab } from "bar.slint";
+import { AlertList, AlertRow } from "alerts.slint";
 import { QuickEditPanel, QuickEdit } from "quickedit.slint";
 import { CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar } from "cartsetup.slint";
 import { SettingsWindow, OutputRow, PortRow, GroupRow, PageRow, StatusLine, OutputUse } from "settings.slint";
 import { SpeedBarWindow, SpeedInfo } from "speedbar.slint";
 import { PlayoutLogWindow, LogRow } from "playoutlog.slint";
 
-export { Theme, TextCommand, Tile, TileLive, LabelStyle, CartState, PageTab, StatusItem, QuickEdit, PopupRow, CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar, SettingsWindow, OutputRow, PortRow, GroupRow, PageRow, SpeedBarWindow, SpeedInfo, PlayoutLogWindow, LogRow, StatusLine, OutputUse }
+export { Theme, TextCommand, Tile, TileLive, LabelStyle, CartState, PageTab, AlertRow, QuickEdit, PopupRow, CartSetupWindow, SetupInfo, WaveMark, WaveRegion, MeterBar, SettingsWindow, OutputRow, PortRow, GroupRow, PageRow, SpeedBarWindow, SpeedInfo, PlayoutLogWindow, LogRow, StatusLine, OutputUse }
 
 // A menu entry; a separator has the separator title (see `src/menu.rs`).
 export struct MenuEntryData {
@@ -61,8 +62,6 @@ export struct LoadInfo {
 export struct BusyRow {
     text: string,
     detail: string,
-    // Audio is being copied in (download icon); otherwise a spinner.
-    copy: bool,
     // 0…1, or -1 when unknown (a moving bar).
     progress: float,
     // It can be stopped.
@@ -103,8 +102,6 @@ export component MainWindow inherits Window {
     // Fewer pages than the most a session can have (12): the + is shown in Edit mode.
     in property <bool> can-add-page: true;
     in property <int> current-page;
-    in property <[StatusItem]> status;
-    in property <bool> status-clickable;
     in property <int> renaming: -1;
     in property <string> rename-text;
     in property <int> end-rename;
@@ -159,6 +156,11 @@ export component MainWindow inherits Window {
     in property <length> popup-y;
     // Flipped to repaint the whole window (stale areas after a restore).
     in property <int> redraw-nonce;
+    // The worst alert there is (0 none, 1 yellow, 2 red): its button is in the page bar.
+    in property <int> alert-level;
+    in property <[AlertRow]> alert-rows;
+    // Their list is open. Closed from here or from Rust.
+    in-out property <bool> alerts-open;
 
     // ---- input to Rust ----
     callback menu-activated(int);
@@ -169,6 +171,10 @@ export component MainWindow inherits Window {
     callback cell-double(int);
     // Shift-drag (move) or Option/Alt-drag (copy) from one cell to another.
     callback cell-drop(int, int, bool);
+    callback alerts-clicked();
+    // A row's X and its button, by the row's id.
+    callback alert-dismissed(int);
+    callback alert-action(int);
     callback toggle-mode();
     callback cancel-job();
     callback select-page(int);
@@ -179,7 +185,6 @@ export component MainWindow inherits Window {
     callback add-page();
     callback stop-page();
     callback stop-all();
-    callback status-clicked();
     callback popup-chosen(int);
     callback qe-close();
     callback qe-label(string);
@@ -193,9 +198,9 @@ export component MainWindow inherits Window {
     // ---- layout ----
     property <length> gap: 6px;
     property <length> pad: 6px;
-    property <length> wall-top: bar-top ? bar-height + pad : pad;
+    out property <length> wall-top: bar-top ? bar-height + pad : pad;
     property <length> wall-w: self.width - 2 * pad;
-    property <length> wall-h: self.height - bar-height - 2 * pad;
+    out property <length> wall-h: self.height - bar-height - 2 * pad;
     property <length> tile-w: max(40px, (wall-w - (cols - 1) * gap) / max(cols, 1));
     property <length> tile-h: max(30px, (wall-h - (rows - 1) * gap) / max(rows, 1));
 
@@ -234,6 +239,20 @@ export component MainWindow inherits Window {
     // The page tab at a point in the window (-1: none), for file drops.
     public pure function tab-at(x: length, y: length) -> int {
         bar.tab-at(x - bar.x, y - bar.y)
+    }
+    // The page bar's button at a point in the window (see `BottomBar.button-at`).
+    public pure function bar-button-at(x: length, y: length) -> int {
+        bar.button-at(x - bar.x, y - bar.y)
+    }
+    // Whether a point in the window is on the open list of alerts: files dropped there go
+    // nowhere, least of all to the tile hidden under it.
+    public pure function on-alert-list(x: length, y: length) -> bool {
+        alert-list.visible && x >= alert-list.x && x < alert-list.x + alert-list.width
+            && y >= alert-list.y && y < alert-list.y + alert-list.height
+    }
+    // The same, or on their button: a press anywhere else closes the list.
+    public pure function on-alerts(x: length, y: length) -> bool {
+        on-alert-list(x, y) || bar-button-at(x, y) == 4
     }
     public pure function cell-x(i: int) -> length {
         root.pixel(pad + mod(i, max(cols, 1)) * (tile-w + gap))
@@ -524,24 +543,7 @@ export component MainWindow inherits Window {
                 spacing: 8px;
                 HorizontalLayout {
                     spacing: 10px;
-                    height: Theme.mac ? 22px : 32px;
-                    if !row.copy && Theme.mac: Spinner {
-                        width: 14px;
-                        height: 14px;
-                        y: (parent.height - self.height) / 2;
-                        indeterminate: true;
-                    }
-                    if row.copy && Theme.mac: Path {
-                        width: 14px;
-                        height: 14px;
-                        y: (parent.height - self.height) / 2;
-                        viewbox-width: 16;
-                        viewbox-height: 16;
-                        commands: "M8 2v7.5M5 6.5l3 3 3-3M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2";
-                        stroke: #8fb0ff;
-                        stroke-width: 1.6px;
-                        fill: transparent;
-                    }
+                    height: 32px;
                     Text {
                         text: row.text;
                         font-weight: i == 0 ? 600 : 400;
@@ -600,8 +602,11 @@ export component MainWindow inherits Window {
         can-add-page: root.can-add-page;
         current: root.current-page;
         edit-mode: root.edit-mode;
-        status: root.status;
-        status-clickable: root.status-clickable;
+        alert-level: root.alert-level;
+        alerts-open: root.alerts-open;
+        alerts-clicked => {
+            root.alerts-clicked();
+        }
         renaming: root.renaming;
         rename-text: root.rename-text;
         end-rename: root.end-rename;
@@ -644,9 +649,6 @@ export component MainWindow inherits Window {
         }
         stop-all => {
             root.stop-all();
-        }
-        status-clicked => {
-            root.status-clicked();
         }
     }
 
@@ -799,7 +801,7 @@ export component MainWindow inherits Window {
                     // press too, so it is made here). A stop goes first and waits for
                     // nothing; quick edit then closes, its edits already applied.
                     if e.button == PointerEventButton.left && !(Theme.mac && e.modifiers.control) {
-                        let b = bar.button-at(self.mouse-x - bar.x, self.mouse-y - bar.y);
+                        let b = root.bar-button-at(self.mouse-x, self.mouse-y);
                         if b == 2 {
                             root.stop-page();
                             root.qe-close();
@@ -813,6 +815,11 @@ export component MainWindow inherits Window {
                         if b == 1 {
                             root.qe-close();
                             root.toggle-mode();
+                            return;
+                        }
+                        if b == 4 {
+                            root.qe-close();
+                            root.alerts-clicked();
                             return;
                         }
                     }
@@ -873,6 +880,26 @@ export component MainWindow inherits Window {
             action(a) => {
                 root.qe-action(a);
             }
+        }
+    }
+
+    // ---- the list of alerts, over everything that stays in use while it is open ----
+    // Its arrow ends just short of the bar.
+    alert-list := AlertList {
+        rows: root.alert-rows;
+        open: root.alerts-open && root.alert-rows.length > 0 && !root.load.modal;
+        below: root.bar-top;
+        scale: root.scale;
+        width: min(440px, root.width - 16px);
+        room: root.pixel(root.height - root.bar-height - 12px - 8px);
+        x: root.pixel(clamp(bar.x + bar.alert-middle - self.width / 2, 8px, root.width - self.width - 8px));
+        y: root.pixel(root.bar-top ? root.bar-height + 12px : bar.y - 12px - self.height);
+        arrow-x: bar.x + bar.alert-middle - self.x;
+        dismiss(id) => {
+            root.alert-dismissed(id);
+        }
+        act(id) => {
+            root.alert-action(id);
         }
     }
 

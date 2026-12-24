@@ -15,6 +15,10 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig};
 
+use std::sync::atomic::AtomicU64;
+
+use crate::callback_watch::{CallbackWatch, Heard, SAME_EVENT_MS, Verdict, claim_event, heard};
+use crate::events::{DropoutEvent, DropoutKind};
 use crate::engine::{Engine, EngineConfig, EngineHandle};
 use crate::mixer::Mixer;
 use crate::status::EngineStatus;
@@ -172,11 +176,56 @@ pub enum StreamProblem {
     Fatal(String),
     /// Recoverable glitch (underrun, route change).
     Warning(String),
+    /// macOS: something else changed the device's rate (to this, if known), and the
+    /// stream plays on, macOS converting.
+    RateChanged(Option<u32>),
+}
+
+/// A stream as Bubble holds it. On a Mac its own error callback starts it again after a
+/// rate change, so it is shared with that.
+#[cfg(target_os = "macos")]
+type HeldStream = Arc<cpal::Stream>;
+#[cfg(not(target_os = "macos"))]
+type HeldStream = cpal::Stream;
+
+/// macOS: where a stream's error callback finds the stream, once it is made.
+#[cfg(target_os = "macos")]
+type StreamSlot = Arc<std::sync::OnceLock<std::sync::Weak<cpal::Stream>>>;
+
+/// macOS: the wait between tries at starting a stream again after a rate change.
+#[cfg(target_os = "macos")]
+const RESTART_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// macOS: starts a stream again, in up to three tries: the device may still be busy
+/// changing. Called on a thread of cpal's own, so the wait holds nothing up.
+#[cfg(target_os = "macos")]
+fn start_again(
+    mut play: impl FnMut() -> Result<(), String>,
+    wait: std::time::Duration,
+) -> Result<(), String> {
+    for _ in 0..2 {
+        if play().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(wait);
+    }
+    play()
+}
+
+/// macOS: what to report of a rate change, once the stream was started again (or not).
+#[cfg(target_os = "macos")]
+fn after_rate_change(resumed: Result<(), String>, rate: Option<u32>) -> StreamProblem {
+    match resumed {
+        Ok(()) => StreamProblem::RateChanged(rate),
+        Err(e) => StreamProblem::Fatal(format!(
+            "the device's rate changed and it did not start again: {e}"
+        )),
+    }
 }
 
 /// A running output stream with its engine. Dropping it stops audio.
 pub struct AudioOutput {
-    _stream: Option<cpal::Stream>,
+    _stream: Option<HeldStream>,
     /// The test device's clock (see [`test_device`]), in place of a stream.
     _test: Option<TestClock>,
     pub device_name: String,
@@ -188,8 +237,8 @@ pub struct AudioOutput {
     pub buffer: BufferSize,
     pub sample_format: String,
     /// Windows: the device's rate, or its mix rate if only that is off (Windows converts
-    /// Bubble's audio when this differs from `sample_rate`). `None` elsewhere: macOS sets the device
-    /// to the stream's rate itself.
+    /// Bubble's audio when this differs from `sample_rate`). macOS: the device's rate,
+    /// kept up to date when something else changes it ([`StreamProblem::RateChanged`]).
     pub device_rate: Option<u32>,
     /// Windows: what happened when the device's rate was set to Bubble's (for the log).
     pub rate_note: Option<String>,
@@ -427,7 +476,7 @@ fn build<T>(
     mut mixer: Mixer,
     status: Arc<EngineStatus>,
     problems: mpsc::Sender<StreamProblem>,
-) -> Result<cpal::Stream, DeviceError>
+) -> Result<HeldStream, DeviceError>
 where
     T: SizedSample + FromSample<f32> + 'static,
 {
@@ -438,6 +487,22 @@ where
     // After a panic the mixer's state cannot be trusted: silence, until this output is
     // reopened (the problem reported makes that happen).
     let mut failed = false;
+    // Whether the device ran short, from the callbacks' timing (B-112).
+    let mut watch = CallbackWatch::new(config.sample_rate);
+    let origin = crate::clock::origin();
+    // What this device's streams share: one count per event, and whether any plays.
+    // A device without an id shares with nothing (an empty key would join it to every
+    // other device without one).
+    let key = device
+        .id()
+        .map(|i| i.to_string())
+        .unwrap_or_else(|_| format!("<no id: engine {:p}>", Arc::as_ptr(&status)));
+    let shared = device_shared(&key);
+    #[cfg(target_os = "macos")]
+    let overloads = Overloads {
+        started_ms: crate::clock::now_ms(),
+        device: shared.clone(),
+    };
     let data_cb = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
         if failed {
             data.fill(T::EQUILIBRIUM);
@@ -445,6 +510,11 @@ where
         }
         let t0 = Instant::now();
         let ts = info.timestamp();
+        let arrival_ns = t0.saturating_duration_since(origin).as_nanos() as u64;
+        let frames = (data.len() / channels.max(1)) as u32;
+        let playback_ns = ts.playback.as_nanos() as u64;
+        let verdict = watch.observe(arrival_ns, frames, Some(playback_ns));
+        note_timing(&status, &shared, &mut watch, verdict, arrival_ns);
         if let Some(d) = ts.playback.checked_duration_since(ts.callback) {
             status
                 .output_latency_us
@@ -482,10 +552,52 @@ where
             .max_process_ns
             .fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
     };
+    #[cfg(target_os = "macos")]
+    let slot = StreamSlot::default();
+    #[cfg(target_os = "macos")]
+    let (own, uid) = (slot.clone(), device.id().ok().map(|i| i.id().to_string()));
     let err_cb = move |e: cpal::Error| {
         use cpal::ErrorKind::*;
         let problem = match e.kind() {
+            // macOS: another app (or Audio MIDI Setup, or a headset going into a call)
+            // changed the device's rate. cpal has stopped the stream; the output unit
+            // converts from Bubble's rate to any other, so it is started again here, at
+            // once, and carts play on (B-125). Reopening would cut them, and would set
+            // the rate back, against whatever changed it.
+            #[cfg(target_os = "macos")]
+            StreamInvalidated => {
+                // Looked up at each try: none yet is still being opened (and started once
+                // it is), none any more was closed meanwhile; neither is for here.
+                let resumed = start_again(
+                    || match own.get().and_then(|w| w.upgrade()) {
+                        Some(s) => s.play().map_err(|e| e.to_string()),
+                        None => Ok(()),
+                    },
+                    RESTART_WAIT,
+                );
+                let rate = uid
+                    .as_deref()
+                    .and_then(crate::device_rate::device_rates)
+                    .map(|(r, _)| r);
+                after_rate_change(resumed, rate)
+            }
+            // macOS: CoreAudio's overload notice (B-123), judged before it counts.
+            #[cfg(target_os = "macos")]
             Xrun => {
+                overloads.note(&err_status);
+                return;
+            }
+            #[cfg(not(target_os = "macos"))]
+            Xrun => {
+                err_status.notices.push(DropoutEvent {
+                    kind: DropoutKind::Xrun,
+                    at_ms: crate::clock::now_ms(),
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
                 err_status.xruns.fetch_add(1, Relaxed);
                 StreamProblem::Warning(e.to_string())
             }
@@ -494,9 +606,176 @@ where
         };
         let _ = problems.send(problem);
     };
-    device
+    let stream = device
         .build_output_stream(*config, data_cb, err_cb, None)
-        .map_err(backend)
+        .map_err(backend)?;
+    #[cfg(target_os = "macos")]
+    let stream = {
+        let stream = Arc::new(stream);
+        let _ = slot.set(Arc::downgrade(&stream));
+        stream
+    };
+    Ok(stream)
+}
+
+/// What the streams of the process on one device share.
+#[derive(Default)]
+struct DeviceShared {
+    /// The device's last counted dropout ([`crate::clock`] ms): an overload notice heard
+    /// by several streams, and the timeline skip it leaves, count once.
+    last_event_ms: AtomicU64,
+    /// macOS: until when a stream on the device was last seen playing ([`crate::clock`]
+    /// ms), for judging overload notices, which say nothing of which stream.
+    #[cfg(target_os = "macos")]
+    playing_until_ms: AtomicU64,
+}
+
+#[cfg(target_os = "macos")]
+/// A stream counts as playing this long after its callback last saw a voice: covers a
+/// notice that comes a little after the overload it reports.
+const PLAYING_GRACE_MS: u64 = 100;
+
+#[cfg(target_os = "macos")]
+impl DeviceShared {
+    fn playing(&self, now_ms: u64) -> bool {
+        self.playing_until_ms.load(Relaxed) >= now_ms
+    }
+}
+
+/// The shared state of a device (by id), for every stream on it in this process.
+fn device_shared(id: &str) -> Arc<DeviceShared> {
+    use std::sync::{Mutex, Weak};
+    static DEVICES: Mutex<Vec<(String, Weak<DeviceShared>)>> = Mutex::new(Vec::new());
+    let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    devices.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(d) = devices
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, w)| w.upgrade())
+    {
+        return d;
+    }
+    let d = Arc::new(DeviceShared::default());
+    devices.push((id.to_string(), Arc::downgrade(&d)));
+    d
+}
+
+/// A stream's view of CoreAudio's overload notices (`kAudioDeviceProcessorOverload`,
+/// which cpal reports as `Xrun`). The notices carry nothing but "an IO cycle on this
+/// device overloaded": they reach every stream of the process on the device at once,
+/// and one comes as a matter of course just after a stream starts, while it is silent.
+#[cfg(target_os = "macos")]
+struct Overloads {
+    /// When the stream was made ([`crate::clock`] ms).
+    started_ms: u64,
+    device: Arc<DeviceShared>,
+}
+
+#[cfg(target_os = "macos")]
+impl Overloads {
+    fn note(&self, status: &EngineStatus) {
+        use crate::callback_watch::{Overload, judge_overload};
+        let now = crate::clock::now_ms();
+        match judge_overload(
+            now,
+            self.started_ms,
+            &self.device.last_event_ms,
+            self.device.playing(now),
+        ) {
+            Overload::Repeat => {}
+            Overload::StartUp | Overload::Silent => {
+                status.overload_at_ms.store(now, Relaxed);
+                status.overloads_quiet.fetch_add(1, Relaxed);
+            }
+            Overload::Counted => {
+                status.notices.push(DropoutEvent {
+                    kind: DropoutKind::Overload,
+                    at_ms: now,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                status.overloads.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// Puts what the callback timing says into the status: a relaxed store per callback
+/// while a voice plays, otherwise atomics only when something happened. Real-time safe.
+fn note_timing(
+    status: &EngineStatus,
+    device: &DeviceShared,
+    watch: &mut CallbackWatch,
+    verdict: Verdict,
+    arrival_ns: u64,
+) {
+    let at_ms = (arrival_ns / 1_000_000).max(1);
+    let playing = status.active_voices.load(Relaxed) > 0;
+    #[cfg(target_os = "macos")]
+    if playing {
+        device
+            .playing_until_ms
+            .store(at_ms + PLAYING_GRACE_MS, Relaxed);
+    }
+    if let Some(noise) = watch.take_window_noise() {
+        status.skip_noise_us.fetch_max(noise / 1000, Relaxed);
+    }
+    let counted = |ev: DropoutEvent, count: &AtomicU64| {
+        // One count per event on the device (macOS: its overload notice may have come
+        // first, through another stream).
+        if claim_event(&device.last_event_ms, at_ms, SAME_EVENT_MS) {
+            status.events.push(ev);
+            count.fetch_add(1, Relaxed);
+        }
+    };
+    match heard(verdict, playing) {
+        Heard::Nothing => {}
+        Heard::Late { interval_ns } => {
+            status.late_callbacks.fetch_add(1, Relaxed);
+            status.late_worst_us.fetch_max(interval_ns / 1000, Relaxed);
+        }
+        Heard::Jumped { skip_ns } => {
+            status.position_jumps.fetch_add(1, Relaxed);
+            status.jump_worst_us.fetch_max(skip_ns / 1000, Relaxed);
+        }
+        Heard::StarvedSilent => {
+            status.device_starved_silent.fetch_add(1, Relaxed);
+        }
+        Heard::Pause => {
+            status.device_pauses.fetch_add(1, Relaxed);
+        }
+        Heard::Starved {
+            interval_ns,
+            frames,
+            skip_ns,
+        } => counted(
+            DropoutEvent {
+                kind: DropoutKind::Starved,
+                at_ms,
+                a: interval_ns / 1000,
+                b: skip_ns / 1000,
+                c: frames,
+                d: watch.buffer_frames(),
+                e: watch.usual_frames(),
+            },
+            &status.device_starved,
+        ),
+        Heard::Stall { gap_ns } => counted(
+            DropoutEvent {
+                kind: DropoutKind::Stall,
+                at_ms,
+                a: gap_ns / 1000,
+                b: 0,
+                c: 0,
+                d: 0,
+                e: 0,
+            },
+            &status.device_stalls,
+        ),
+    }
 }
 
 /// Reinterprets the slice as `f32` when `T` is `f32` (no copy needed).
@@ -506,5 +785,41 @@ fn cast_f32<T: 'static>(data: &mut [T]) -> Option<&mut [f32]> {
         Some(unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len()) })
     } else {
         None
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_is_started_again_in_up_to_three_tries() {
+        let run = |works_on: u32| {
+            let mut n = 0;
+            let r = start_again(
+                || {
+                    n += 1;
+                    if n >= works_on { Ok(()) } else { Err(format!("try {n}")) }
+                },
+                std::time::Duration::ZERO,
+            );
+            (r, n)
+        };
+        assert_eq!(run(1), (Ok(()), 1));
+        assert_eq!(run(3), (Ok(()), 3));
+        assert_eq!(run(9), (Err("try 3".into()), 3));
+    }
+
+    #[test]
+    fn a_rate_change_only_stops_a_stream_that_does_not_start_again() {
+        assert!(matches!(
+            after_rate_change(Ok(()), Some(44_100)),
+            StreamProblem::RateChanged(Some(44_100))
+        ));
+        assert!(matches!(after_rate_change(Ok(()), None), StreamProblem::RateChanged(None)));
+        assert!(matches!(
+            after_rate_change(Err("no".into()), Some(44_100)),
+            StreamProblem::Fatal(m) if m.contains("no")
+        ));
     }
 }

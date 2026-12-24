@@ -8,8 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use bubble_core::Intent;
-use bubble_core::Snapshot;
+use bubble_core::{Intent, SettingEdit, Snapshot};
 use bubble_core::app::Core;
 use bubble_core::menu::{self, Cmd};
 use bubble_core::outputs;
@@ -78,7 +77,11 @@ fn status(core: &Core, details: bool) -> (String, bool, Vec<StatusLine>) {
         .collect();
     let (used, limit) = c.audio_memory();
     drop(c);
-    let xruns: u64 = diags.iter().map(|d| d.xruns).sum();
+    // The device ran dry while playing: as the system reported it, or the callback timing.
+    let xruns: u64 = diags
+        .iter()
+        .map(|d| d.xruns + d.overloads + d.device_starved + d.device_stalls)
+        .sum();
     let late: u64 = diags.iter().map(|d| d.stream_underruns).sum();
     let lost: u64 = diags.iter().map(|d| d.stream_underrun_frames).sum();
     let count = |n: u64| {
@@ -247,8 +250,7 @@ pub fn appearance_text(a: Appearance) -> String {
     menu::APPEARANCES
         .iter()
         .find(|(_, x)| *x == a)
-        .map_or("Follow System", |(n, _)| n)
-        .to_string()
+        .map_or(menu::t("Follow System"), |(n, _)| menu::t(n))
 }
 
 fn mouse_text(m: MouseMode) -> String {
@@ -458,8 +460,8 @@ impl Settings {
         let mut list = vec![(
             String::new(),
             match default {
-                Some(d) => format!("System Default ({})", d.name),
-                None => "System Default".into(),
+                Some(d) => format!("{} ({})", menu::t("System Default"), d.name),
+                None => menu::t("System Default"),
             },
             default.map_or(2, |d| d.max_channels.max(1)),
         )];
@@ -671,7 +673,7 @@ impl Settings {
         match field {
             "appearance" => {
                 for (n, a) in menu::APPEARANCES {
-                    add(Pick::Appearance(a), n.into(), true, p.appearance == a);
+                    add(Pick::Appearance(a), menu::t(n), true, p.appearance == a);
                 }
             }
             "bar" => {
@@ -1674,23 +1676,19 @@ impl SessionSettings {
             }
             _ => {}
         }
-        let mut st = snap.project.settings.clone();
-        match pick {
+        intents.push(Intent::Setting(match pick {
             SessionPick::MoveFrom(_)
             | SessionPick::MoveGroup(_)
             | SessionPick::MoveTo(_)
             | SessionPick::GroupFrom(_)
-            | SessionPick::GroupTo(_) => {}
-            SessionPick::AudioFiles(w) => st.convert_to_wav = w,
-            SessionPick::Fade(ms) => st.default_fade_out_ms = ms,
-            SessionPick::Retrigger(r) => st.default_retrigger = r,
-            SessionPick::Duplicates(d) => st.duplicate_binding_policy = d,
-            SessionPick::Scope(s) => st.binding_scope = s,
-            SessionPick::Typeface(f) => st.display.font = f,
-        }
-        if st != snap.project.settings {
-            intents.push(Intent::Settings(st));
-        }
+            | SessionPick::GroupTo(_) => return,
+            SessionPick::AudioFiles(w) => SettingEdit::ConvertToWav(w),
+            SessionPick::Fade(ms) => SettingEdit::DefaultFadeOut(ms),
+            SessionPick::Retrigger(r) => SettingEdit::DefaultRetrigger(r),
+            SessionPick::Duplicates(d) => SettingEdit::Duplicates(d),
+            SessionPick::Scope(s) => SettingEdit::BindingScope(s),
+            SessionPick::Typeface(f) => SettingEdit::Typeface(f),
+        }));
     }
 
     pub fn edited(
@@ -1703,59 +1701,54 @@ impl SessionSettings {
     ) {
         match field {
             "group" => {
-                let mut groups = snap.project.groups.clone();
-                if let Some(g) = groups.get_mut(row) {
-                    g.name = text.to_string();
+                if let Some(g) = snap.project.groups.get(row) {
                     if let Some(s) = self.shown_groups.get_mut(row) {
                         s.name = text.into();
                     }
-                    intents.push(Intent::SetGroups(groups));
+                    intents.push(Intent::RenameGroup(g.id, text.to_string()));
                 }
             }
             // A number as typed; anything else is left until it is one.
             "step-from" | "step-to" => {
                 if let Ok(n) = text.trim().parse::<u32>() {
-                    let mut s = snap.project.settings.clone();
-                    if field == "step-from" {
-                        s.step_to_next.from = n;
+                    intents.push(Intent::Setting(if field == "step-from" {
+                        self.shown_step_range.0 = n;
+                        SettingEdit::StepFrom(n)
                     } else {
-                        s.step_to_next.to = n;
-                    }
-                    self.shown_step_range = (s.step_to_next.from, s.step_to_next.to);
-                    intents.push(Intent::Settings(s));
+                        self.shown_step_range.1 = n;
+                        SettingEdit::StepTo(n)
+                    }));
                 }
             }
             "page" => {
                 if let Some(s) = self.shown_pages.get_mut(row) {
                     s.name = text.into();
                 }
-                intents.push(Intent::RenamePage(row, text.to_string()));
+                if let Some(p) = snap.project.pages.get(row) {
+                    intents.push(Intent::RenamePage(p.id, text.to_string()));
+                }
             }
             _ => {}
         }
     }
 
-    pub fn slider(&mut self, field: &str, v: f32, snap: &Snapshot, intents: &mut Vec<Intent>) {
+    pub fn slider(&mut self, field: &str, v: f32, intents: &mut Vec<Intent>) {
         let v = ((v * 20.0).round() / 20.0).clamp(0.5, 3.0);
-        let mut st = snap.project.settings.clone();
-        match field {
+        intents.push(Intent::Setting(match field {
             "label-size" => {
-                st.display.label_size = v;
                 self.shown_label = Some(v);
+                SettingEdit::LabelSize(v)
             }
             "small-size" => {
-                st.display.small_size = v;
                 self.shown_small = Some(v);
+                SettingEdit::SmallSize(v)
             }
             _ => return,
-        }
-        if st != snap.project.settings {
-            intents.push(Intent::Settings(st));
-        }
+        }));
     }
 
-    pub fn reset(&mut self, field: &str, snap: &Snapshot, intents: &mut Vec<Intent>) {
-        self.slider(field, 1.0, snap, intents);
+    pub fn reset(&mut self, field: &str, intents: &mut Vec<Intent>) {
+        self.slider(field, 1.0, intents);
         // The knob moves back too.
         match field {
             "label-size" => self.win.set_label_size(1.0),
@@ -1764,23 +1757,18 @@ impl SessionSettings {
         }
     }
 
-    pub fn chose(&mut self, field: &str, i: i32, snap: &Snapshot, intents: &mut Vec<Intent>) {
+    pub fn chose(&mut self, field: &str, i: i32, intents: &mut Vec<Intent>) {
         use bubble_project::{HAlign, VAlign};
-        let mut st = snap.project.settings.clone();
-        match field {
+        let i = i.clamp(0, 2) as usize;
+        intents.push(Intent::Setting(match field {
             "h-align" => {
-                st.display.h_align =
-                    [HAlign::Left, HAlign::Center, HAlign::Right][i.clamp(0, 2) as usize]
+                SettingEdit::HAlign([HAlign::Left, HAlign::Center, HAlign::Right][i])
             }
             "v-align" => {
-                st.display.v_align =
-                    [VAlign::Top, VAlign::Center, VAlign::Bottom][i.clamp(0, 2) as usize]
+                SettingEdit::VAlign([VAlign::Top, VAlign::Center, VAlign::Bottom][i])
             }
             _ => return,
-        }
-        if st != snap.project.settings {
-            intents.push(Intent::Settings(st));
-        }
+        }));
     }
 
     /// Step to next's section (D-77): its settings, whether the range can be used,
@@ -1831,29 +1819,21 @@ impl SessionSettings {
     /// Buttons that are intents; Delete Page… asks first, so the app handles it.
     pub fn action(&mut self, what: &str, row: usize, snap: &Snapshot, intents: &mut Vec<Intent>) {
         use bubble_control::StepTrigger;
-        let step = |f: &dyn Fn(&mut bubble_project::StepToNext)| {
-            let mut s = snap.project.settings.clone();
-            f(&mut s.step_to_next);
-            Intent::Settings(s)
-        };
+        let step = &snap.project.settings.step_to_next;
         let learning = self.win.get_step_learning();
         // A new Learn or Clear takes away the last refusal.
         if what.starts_with("step-learn-") || what.starts_with("step-clear-") {
             self.win.set_step_refused("".into());
         }
         match what {
-            "step-on" => intents.push(step(&|s| s.enabled = !s.enabled)),
-            "step-loop" => intents.push(step(&|s| s.looping = !s.looping)),
+            "step-on" => intents.push(Intent::Setting(SettingEdit::StepOn(!step.enabled))),
+            "step-loop" => intents.push(Intent::Setting(SettingEdit::StepLoop(!step.looping))),
             "step-scope" => {
                 // A first range: every tile of every page.
                 let last: u32 = snap.project.pages.iter().map(|p| p.rows as u32 * p.cols as u32).sum();
-                intents.push(step(&|s| {
-                    s.scope = if row == 1 { bubble_project::StepScope::Range } else { bubble_project::StepScope::ActivePage };
-                    if row == 1 && s.from == 0 && s.to == 0 {
-                        s.from = 1;
-                        s.to = last;
-                    }
-                }));
+                use bubble_project::StepScope;
+                let scope = if row == 1 { StepScope::Range } else { StepScope::ActivePage };
+                intents.push(Intent::Setting(SettingEdit::StepScope(scope, last)));
             }
             "step-learn-play" => intents.push(Intent::LearnStep((learning != 0).then_some(StepTrigger::Play))),
             "step-learn-reset" => intents.push(Intent::LearnStep((learning != 1).then_some(StepTrigger::Reset))),
@@ -1914,10 +1894,8 @@ impl SessionSettings {
             }
             "add-group" => intents.push(Intent::AddGroup),
             "remove-group" => {
-                let mut groups = snap.project.groups.clone();
-                if row < groups.len() {
-                    groups.remove(row);
-                    intents.push(Intent::SetGroups(groups));
+                if let Some(g) = snap.project.groups.get(row) {
+                    intents.push(Intent::RemoveGroup(g.id));
                 }
             }
             "add-page" => intents.push(Intent::AddPage),
@@ -1938,7 +1916,8 @@ impl SessionSettings {
                         _ => (pg.rows, step(pg.cols, false, max_c)),
                     };
                     if (r, c) != (pg.rows, pg.cols) && menu::grid_fits(snap, row, r, c) {
-                        intents.push(Intent::ResizePage(row, r, c));
+                        let (r, c) = ((r != pg.rows).then_some(r), (c != pg.cols).then_some(c));
+                        intents.push(Intent::ResizePage(pg.id, r, c));
                     }
                 }
             }

@@ -10,7 +10,11 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
-    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    // Read when the script runs, not baked in when it was compiled: a build script compiled
+    // in another checkout of the code would otherwise stamp that checkout's commit.
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let root = Path::new(&dir).join("../..");
+    let root = root.as_path();
     let git = |args: &[&str]| {
         Command::new("git")
             .args(args)

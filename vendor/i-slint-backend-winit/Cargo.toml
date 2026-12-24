@@ -42,6 +42,8 @@ accessibility = [
     "i-slint-core/accessibility-text",
 ]
 default = []
+# Bubble: `MenuBarAlone`, for Bubble's test of the Mac's menu bar only.
+menu-bar-alone = []
 raw-window-handle-06 = ["i-slint-core/raw-window-handle-06"]
 renderer-femtovg = [
     "i-slint-renderer-femtovg/opengl",
@@ -381,6 +383,9 @@ version = "0.6.3"
 version = "0.3.2"
 features = [
     "std",
+    # Bubble: NSApplication and NSMenu, to see whether the app has a menu bar.
+    "NSApplication",
+    "NSMenu",
     "NSColor",
     "NSView",
     "NSWindow",

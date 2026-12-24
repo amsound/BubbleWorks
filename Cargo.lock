@@ -820,11 +820,11 @@ dependencies = [
 
 [[package]]
 name = "bubble-build"
-version = "0.3.2"
+version = "0.4.0"
 
 [[package]]
 name = "bubble-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bubble-engine",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "bubble-control"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "bubble-engine",
  "bubble-project",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "bubble-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "bubble-control",
  "bubble-engine",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "bubble-engine"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "assert_no_alloc",
  "cpal",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "bubble-icon"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "resvg 0.45.1",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "bubble-project"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -903,12 +903,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "uuid",
 ]
 
 [[package]]
 name = "bubble-ui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "allsorts",
  "arboard",
@@ -922,6 +923,7 @@ dependencies = [
  "dispatch2",
  "femtovg",
  "i-slint-backend-winit",
+ "i-slint-core",
  "jiff",
  "libc",
  "loom",
@@ -936,6 +938,7 @@ dependencies = [
  "rfd",
  "slint",
  "slint-build",
+ "tempfile",
  "uuid",
  "windows-sys 0.59.0",
 ]
@@ -1728,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "dta-import"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bubble-project",
@@ -6407,6 +6410,15 @@ name = "unicode-linebreak"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

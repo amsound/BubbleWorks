@@ -5,6 +5,8 @@
 //! the run finished), then Bubble quits.
 
 use super::*;
+#[path = "audit_places.rs"]
+pub(crate) mod audit_places;
 use std::rc::Weak;
 use std::fmt::Write as _;
 
@@ -42,6 +44,8 @@ enum Step {
     QuickEditAt(usize),
     /// The window's appearance: 1 light, 2 dark (not saved to the preferences).
     Appearance(i32),
+    /// The appearance shown as Settings > Appearance shows it (not saved).
+    Choose(bubble_core::prefs::Appearance),
     CloseQuickEdit,
     /// Edit mode on or off (not toggled).
     EditMode(bool),
@@ -78,6 +82,8 @@ enum Step {
     SetupClick(f32, f32),
     /// Text typed into whatever has the keyboard in Cart Setup.
     SetupType(&'static str),
+    /// Part of the check of where windows open (`audit_places.rs`).
+    Places(audit_places::PlacesStep),
 }
 
 fn script() -> Vec<Step> {
@@ -103,6 +109,10 @@ fn script() -> Vec<Step> {
         }
         v.push(Wait(500));
         return v;
+    }
+    // BUBBLE_AUDIT_SCRIPT=places: where the windows open (`audit_places.rs`).
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("places") {
+        return audit_places::script();
     }
     // BUBBLE_AUDIT_SCRIPT=quickedit: quick edit on the third cart (green, looping, so a
     // chosen swatch and Loop on show), dark then light: quick-edit-dark.png and
@@ -180,6 +190,19 @@ fn script() -> Vec<Step> {
         steps.extend([Appearance(1), OpenSettingsAt(2), Wait(800), Shot("settings-2-audio-light")]);
         steps.extend([OpenSettingsAt(3), Wait(600), Shot("settings-3-controllers-light")]);
         steps.extend([CloseSettings, Wait(300)]);
+        return steps;
+    }
+    // BUBBLE_AUDIT_SCRIPT=theme: the Playout Log and Settings open over the main window
+    // while the appearance is switched as Settings does it (not saved): dark, light, dark, then the
+    // system's, 6 s each, for whole-screen captures of the native parts (title bars, the
+    // menu bar) taken from outside (B-122). Each choice is written to the log.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("theme") {
+        use bubble_core::prefs::Appearance as A;
+        let mut steps = vec![Wait(4000), OpenLog, Wait(1000), OpenSettingsAt(0), Wait(5000)];
+        for a in [A::Dark, A::Light, A::Dark, A::System] {
+            steps.extend([Choose(a), Wait(6000)]);
+        }
+        steps.extend([CloseSettings, CloseLog, Wait(500)]);
         return steps;
     }
     // BUBBLE_AUDIT_SCRIPT=windows: one kind of window opened and closed again and again
@@ -347,6 +370,20 @@ fn script() -> Vec<Step> {
         }
         steps.extend([StopAll, Wait(1500), Shot("log-stopped")]);
         return steps;
+    }
+    // BUBBLE_AUDIT_SCRIPT=chips: page 1 with hotkey, MIDI, group, output and speed chips
+    // on its tiles (B-113), dark then light: chips-dark.png, chips-light.png.
+    if std::env::var("BUBBLE_AUDIT_SCRIPT").as_deref() == Ok("chips") {
+        return vec![
+            Wait(4000),
+            Appearance(2),
+            EditMode(false),
+            Wait(800),
+            Shot("chips-dark"),
+            Appearance(1),
+            Wait(800),
+            Shot("chips-light"),
+        ];
     }
     // BUBBLE_AUDIT_SCRIPT=pagebar: the main window with the page bar dark and light, Edit
     // off and on: pagebar-dark-off.png, pagebar-dark-edit.png, pagebar-light-edit.png,
@@ -544,6 +581,8 @@ struct Audit {
     phases: Vec<String>,
     shots: Vec<String>,
     notes: Vec<String>,
+    /// The Mac's menu bar as first seen for the main window.
+    menu_bar: Option<crate::window::NativeMenuBar>,
 }
 
 thread_local! {
@@ -754,9 +793,15 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
             }
         }),
         Step::Appearance(n) => act(&app, move |a, _| {
-            if let Some(ui) = a.ui.upgrade() {
-                ui.global::<Theme>().set_appearance(n);
-            }
+            a.show_appearance(match n {
+                1 => Appearance::Light,
+                2 => Appearance::Dark,
+                _ => Appearance::System,
+            });
+        }),
+        Step::Choose(choice) => act(&app, move |a, _| {
+            log_info(&format!("audit: appearance {choice:?} chosen"));
+            a.show_appearance(choice);
         }),
         Step::CloseQuickEdit => act(&app, |a, _| {
             a.close_quick_edit();
@@ -801,11 +846,7 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
         }),
         Step::OpenSession => act(&app, |a, _| a.open_settings(Some(1))),
         Step::OpenLog => act(&app, |a, _| a.open_playout_log()),
-        Step::CloseLog => act(&app, |a, _| {
-            if let Some(l) = a.playout_log.take() {
-                let _ = l.win.hide();
-            }
-        }),
+        Step::CloseLog => act(&app, |a, _| a.close_playout_log()),
         Step::OpenSpeedBar => act(&app, |a, _| {
             if let Some(id) = a.ids.iter().flatten().next().copied() {
                 a.open_speed_bar(id);
@@ -857,6 +898,14 @@ fn run_step(me: Weak<RefCell<App>>, steps: Rc<Vec<Step>>, i: usize) {
                 }
             }
         }
+        Step::Places(audit_places::PlacesStep::Ready(what)) => {
+            // The same step again until the window is there and still.
+            if !audit_places::ready(&app, what) {
+                slint::Timer::single_shot(audit_places::LOOK_EVERY, move || run_step(me, steps, i));
+                return;
+            }
+        }
+        Step::Places(what) => act(&app, move |a, _| audit_places::run(a, what)),
         Step::Reopen => act(&app, |_, i| {
             if let Some(p) = std::env::var_os("BUBBLE_AUDIT_SESSION") {
                 i.push(Intent::Open(p.into()));
@@ -893,7 +942,57 @@ fn shot(app: &Rc<RefCell<App>>, name: &'static str) {
         } else {
             au.notes.push(format!("{name}: no screenshot"));
         }
+        look_at_menu_bar(au, name);
     });
+}
+
+/// Notes what is wrong with the Mac's menu bar now: it is outside Bubble's windows, so no
+/// picture shows it.
+fn look_at_menu_bar(au: &mut Audit, name: &str) {
+    match crate::window::native_menu_bar() {
+        Some(bar) => {
+            for fault in menu_bar_faults(&bar, au.menu_bar.as_ref()) {
+                au.notes.push(format!("{name}: menu bar: {fault}"));
+            }
+            if au.menu_bar.is_none() && bar.titles.len() > 2 {
+                au.menu_bar = Some(bar);
+            }
+        }
+        None if cfg!(target_os = "macos") => {
+            au.notes.push(format!("{name}: no menu bar"));
+        }
+        None => {}
+    }
+}
+
+/// What is wrong with the Mac's menu bar. `before` is the bar as first seen with all its
+/// menus; every window keeps that one. Until then a bar with only the app menu and Window
+/// is no fault here; `finish` notes it if no other ever came.
+fn menu_bar_faults(
+    bar: &crate::window::NativeMenuBar,
+    before: Option<&crate::window::NativeMenuBar>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    // macOS draws the first menu's name bold, whichever it is.
+    if !bar.app_menu_first {
+        out.push(format!("the app menu is not first: {:?}", bar.titles));
+    }
+    if bar.titles.last().is_none_or(|t| t != "Window") {
+        out.push(format!("Window is not last: {:?}", bar.titles));
+    }
+    if !bar.empty.is_empty() {
+        out.push(format!("empty menus: {:?}", bar.empty));
+    }
+    if let Some(b) = before {
+        if bar.titles != b.titles {
+            out.push(format!("menus changed from {:?} to {:?}", b.titles, bar.titles));
+        }
+        // Replaced, it is drawn again, in normal weight for a moment or for good (B-137).
+        if bar.app_item != b.app_item {
+            out.push("the app menu was replaced".into());
+        }
+    }
+    out
 }
 
 /// Writes `results.json` and quits.
@@ -908,7 +1007,12 @@ fn finish(app: &Rc<RefCell<App>>) {
             (ui.window().scale_factor(), (s.width, s.height))
         })
         .unwrap_or((1.0, (0, 0)));
-    let audit = AUDIT.with(|a| a.borrow_mut().take()).unwrap_or_default();
+    let mut audit = AUDIT.with(|a| a.borrow_mut().take()).unwrap_or_default();
+    // Some scripts take no pictures: looked at once here whatever ran.
+    look_at_menu_bar(&mut audit, "end");
+    if cfg!(target_os = "macos") && audit.menu_bar.is_none() {
+        audit.notes.push("menu bar: never seen with Bubble's own menus".into());
+    }
     let mut latency = String::new();
     for kind in ["page", "edit", "play", "progress style", "quick edit"] {
         let v: Vec<String> = audit
@@ -942,7 +1046,7 @@ fn finish(app: &Rc<RefCell<App>>) {
         size.1,
         audit.phases.join(",\n    "),
         list(&audit.shots),
-        list(&audit.notes),
+        list(&[audit.notes, audit_places::missing()].concat()),
     );
     // The log of this run, beside the results.
     if let Some(log) = bubble_core::log::dir() {
@@ -970,4 +1074,35 @@ fn json(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_bar_faults;
+    use crate::window::NativeMenuBar;
+
+    fn bar(titles: &[&str]) -> NativeMenuBar {
+        NativeMenuBar {
+            titles: titles.iter().map(|t| t.to_string()).collect(),
+            app_item: 1,
+            app_menu_first: titles[0] == "BubbleWorks",
+            empty: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn menu_bar_faults_are_noticed() {
+        let good = bar(&["BubbleWorks", "File", "Edit", "Window"]);
+        let short = bar(&["BubbleWorks", "Window"]);
+        assert!(menu_bar_faults(&good, None).is_empty());
+        assert!(menu_bar_faults(&good, Some(&good)).is_empty());
+        assert!(menu_bar_faults(&short, None).is_empty());
+        assert_eq!(menu_bar_faults(&short, Some(&good)).len(), 1);
+        let moved = bar(&["Window", "BubbleWorks", "File", "Edit"]);
+        assert_eq!(menu_bar_faults(&moved, Some(&good)).len(), 3);
+        let mut replaced = good.clone();
+        replaced.app_item = 2;
+        replaced.empty.push("Edit".into());
+        assert_eq!(menu_bar_faults(&replaced, Some(&good)).len(), 2);
+    }
 }

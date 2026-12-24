@@ -1,0 +1,250 @@
+// The list of alerts, above the page bar (below it with the bar at the top), its arrow at
+// the bar's alert button: a row each, with an X where it can be dismissed, when it came,
+// how much it matters, what it is, and the button for what can be done about it.
+// It never takes the keyboard, and everything under it but itself goes on working.
+
+import { Theme, Panel, SvgIcon, ThemeIcons } from "theme.slint";
+import { CS } from "cs.slint";
+
+export struct AlertRow {
+    id: int,
+    // "21:14".
+    time: string,
+    text: string,
+    // Needs something done now (red); otherwise worth knowing (yellow).
+    red: bool,
+    can-dismiss: bool,
+    // The button: 0 none, 1 Audio settings…, 2 Locate file….
+    action: int,
+}
+
+// A press that tells which row it began on: rows may come and go while it is held, and
+// then the one under it is another.
+component RowPress inherits TouchArea {
+    in property <int> id;
+    property <int> from;
+    callback done(int);
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down {
+            root.from = root.id;
+        }
+    }
+    clicked => {
+        root.done(root.from);
+    }
+}
+
+component Row inherits Rectangle {
+    in property <AlertRow> alert;
+    in property <bool> last;
+    callback dismiss(int);
+    callback act(int);
+
+    // As tall as its words: none are ever cut off.
+    height: max(40px, ceil((words.preferred-height + 16px) / 1phx) * 1phx);
+    accessible-role: list-item;
+    accessible-label: root.alert.text;
+
+    if root.alert.can-dismiss: Rectangle {
+        // As large as a finger; the X in the middle.
+        x: 8px;
+        y: round((root.height - self.height) / 2 / 1phx) * 1phx;
+        width: 40px;
+        height: 40px;
+        accessible-role: button;
+        accessible-label: "Dismiss";
+        accessible-action-default => {
+            root.dismiss(root.alert.id);
+        }
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 4px;
+            background: x-press.pressed ? CS.press(CS.ctl) : x-press.has-hover ? CS.hover(CS.ctl) : transparent;
+        }
+        SvgIcon {
+            files: ThemeIcons.dismiss;
+            dp: 16px;
+            colour: x-press.has-hover ? Theme.text : Theme.weak-text;
+        }
+        x-press := RowPress {
+            id: root.alert.id;
+            done(id) => {
+                root.dismiss(id);
+            }
+        }
+    }
+    Text {
+        x: 52px;
+        width: 44px;
+        height: root.height;
+        text: root.alert.time;
+        color: Theme.weak-text;
+        font-size: 14px;
+        vertical-alignment: center;
+    }
+    SvgIcon {
+        x: 100px;
+        y: round((root.height - self.height) / 2 / 1phx) * 1phx;
+        files: root.alert.red ? ThemeIcons.alert-red : ThemeIcons.alert-yellow;
+        dp: 16px;
+        colour: root.alert.red ? Theme.alert-red : Theme.alert-yellow;
+    }
+    words := Text {
+        x: 124px;
+        width: root.width - self.x - 12px - (root.alert.action > 0 ? 128px + 12px : 0px);
+        height: root.height;
+        text: root.alert.text;
+        color: Theme.text;
+        font-size: 14px;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+    if root.alert.action > 0: Rectangle {
+        x: root.width - 12px - self.width;
+        y: round((root.height - self.height) / 2 / 1phx) * 1phx;
+        width: 128px;
+        height: 32px;
+        border-radius: 4px;
+        border-width: 1phx;
+        border-color: CS.ctl-line;
+        background: press.pressed ? CS.press(CS.ctl) : press.has-hover ? CS.hover(CS.ctl) : CS.ctl;
+        accessible-role: button;
+        accessible-label: name.text;
+        accessible-action-default => {
+            root.act(root.alert.id);
+        }
+        name := Text {
+            text: root.alert.action == 1
+                ? (Theme.mac ? "Audio Settings…" : "Audio settings…")
+                : (Theme.mac ? "Locate File…" : "Locate file…");
+            color: CS.text;
+            font-size: 14px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        press := RowPress {
+            id: root.alert.id;
+            done(id) => {
+                root.act(id);
+            }
+        }
+    }
+    if !root.last: Rectangle {
+        x: 12px;
+        y: root.height - self.height;
+        width: root.width - 24px;
+        height: 1phx;
+        background: Theme.card-border;
+    }
+}
+
+export component AlertList inherits Panel {
+    in property <[AlertRow]> rows;
+    in property <bool> open;
+    // It hangs below the bar, rather than standing above it.
+    in property <bool> below;
+    // The room there is for it.
+    in property <length> room;
+    // Where the arrow points, from the list's left edge.
+    in property <length> arrow-x;
+    in property <float> scale: 1;
+    callback dismiss(int);
+    callback act(int);
+
+    visible: root.open;
+    // A quick fade in, as quick edit's.
+    opacity: root.open ? 1 : 0;
+    animate opacity {
+        duration: root.open ? 140ms : 0ms;
+        easing: ease-out;
+    }
+
+    property <length> pad: 8px;
+    height: min(root.room, list.preferred-height + 2 * root.pad);
+    background: Theme.popover;
+    // As quick edit's: it has to read against saturated tiles.
+    border-color: Theme.popover-edge;
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Alerts";
+
+    // Nothing under the list is pressed, or scrolled, through it.
+    TouchArea {
+        scroll-event(e) => {
+            accept
+        }
+    }
+
+    // Not the standard widget: its place and its bars differ between Windows and a Mac.
+    view := Flickable {
+        x: 0;
+        y: root.pad;
+        width: root.width;
+        height: root.height - 2 * root.pad;
+        interactive: root.spare < 0;
+        content-width: self.width;
+        content-height: list.preferred-height;
+        list := VerticalLayout {
+            width: root.width;
+            for r[i] in root.rows: Row {
+                alert: r;
+                last: i == root.rows.length - 1;
+                dismiss(id) => {
+                    root.dismiss(id);
+                }
+                act(id) => {
+                    root.act(id);
+                }
+            }
+        }
+    }
+    // With more rows than fit: how far down it is.
+    if root.spare < 0: Rectangle {
+        property <length> bar: max(24px, view.height * (view.height / list.preferred-height));
+        x: root.width - 7px;
+        y: round((root.pad + (view.height - self.bar) * clamp(view.content-y / root.spare, 0, 1)) / 1phx) * 1phx;
+        width: 3px;
+        height: round(self.bar / 1phx) * 1phx;
+        border-radius: 1.5px;
+        background: Theme.weak-text;
+    }
+    // Opened, it shows its first rows; with fewer rows it does not stay scrolled past them.
+    changed open => {
+        view.content-y = 0;
+    }
+    property <length> spare: min(0px, root.height - 2 * root.pad - list.preferred-height);
+    changed spare => {
+        view.content-y = max(view.content-y, root.spare);
+    }
+
+    // The arrow, as quick edit's (see there): its fill opens the edge, its stroke meets it.
+    property <float> edge: max(1, round(root.scale)) / root.scale;
+    property <float> line: root.below ? 12 + root.edge / 2 : 4 - root.edge / 2;
+    property <length> arrow-left: round((clamp(root.arrow-x, 24px, root.width - 24px) - 13px) / 1phx) * 1phx;
+    Path {
+        x: root.arrow-left;
+        y: root.below ? -12px : root.height - 4px;
+        width: 26px;
+        height: 16px;
+        viewbox-width: 26;
+        viewbox-height: 16;
+        commands: root.below
+            ? "M2 " + root.line + "l8.8 -8.8q1.2 -1.2 2.4 0l8.8 8.8V16H2Z"
+            : "M2 " + root.line + "l8.8 8.8q1.2 1.2 2.4 0l8.8 -8.8V0H2Z";
+        fill: Theme.popover;
+    }
+    Path {
+        x: root.arrow-left;
+        y: root.below ? -12px : root.height - 4px;
+        width: 26px;
+        height: 16px;
+        viewbox-width: 26;
+        viewbox-height: 16;
+        commands: root.below
+            ? "M0 " + root.line + "h2l8.8 -8.8q1.2 -1.2 2.4 0l8.8 8.8h2"
+            : "M0 " + root.line + "h2l8.8 8.8q1.2 1.2 2.4 0l8.8 -8.8h2";
+        stroke: Theme.popover-edge;
+        stroke-width: root.edge * 1px;
+    }
+}

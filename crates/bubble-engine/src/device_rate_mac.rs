@@ -9,6 +9,9 @@
 //!
 //! The same calls as the Windows module: `device_rates` gives (device rate, mix rate),
 //! which on a Mac are the same, and `set_device_rate` returns them after the change.
+//!
+//! Also here, with the other Core Audio calls: `own_notice_thread`, without which none of
+//! Core Audio's change notices (default output, device gone, rate, overload) reach Bubble.
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};

@@ -13820,6 +13820,19 @@ https://github.com/axelf4/unicode-linebreak
 [LICENSE]  Same text as arrayvec 0.7.8 (LICENSE-APACHE), above.
 
 ------------------------------------------------------------------------------
+unicode-normalization 0.1.26  ((MIT OR Apache-2.0) AND Unicode-3.0)
+https://github.com/unicode-rs/unicode-normalization
+------------------------------------------------------------------------------
+
+[COPYRIGHT]  Same text as cgl 0.3.2 (COPYING), above.
+
+[LICENSE-APACHE]  Same text as arrayvec 0.7.8 (LICENSE-APACHE), above.
+
+[LICENSE-MIT]  Same text as heck 0.4.1 (LICENSE-MIT), above.
+
+[LICENSE-UNICODE]  Same text as unicode-ident 1.0.27 (LICENSE-UNICODE), above.
+
+------------------------------------------------------------------------------
 unicode-script 0.5.8  (MIT OR Apache-2.0)
 https://github.com/unicode-rs/unicode-script
 ------------------------------------------------------------------------------

@@ -753,6 +753,10 @@ pub struct AssetRef {
     pub absolute_hint: Option<AbsoluteHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,
+    /// Pasted from another session and not yet copied into this one's folder: only the
+    /// very file that was copied will do, not what may be in its place since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pasted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<AssetMeta>,
     #[serde(flatten)]

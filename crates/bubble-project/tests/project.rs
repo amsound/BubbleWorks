@@ -329,3 +329,27 @@ fn settings_moved_to_the_machine_survive_in_extra() {
     let back = serde_json::to_value(&s).unwrap();
     assert_eq!(back["mouse_mode"], "left_play_right_stop");
 }
+
+#[test]
+fn an_autosave_naming_a_file_the_session_lost_opens_with_that_tile_missing_its_file() {
+    let mut p = Project::new("Show");
+    let mut page = Page::new("Page 1", 4, 6);
+    let lost = uuid::Uuid::new_v4();
+    for col in 0..2 {
+        let cart = page.ensure_cart(0, col);
+        cart.label = format!("Tile {col}");
+        cart.asset = Some(lost);
+        cart.group = Some(uuid::Uuid::new_v4());
+    }
+    p.pages = vec![page];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Show.bubble.autosave");
+    std::fs::write(&file, to_json_string(&p)).unwrap();
+    // A session file is never written like that, so it is not taken for a good one.
+    assert!(io::load(&file).is_err());
+    let mut p = io::load_kept(&file).unwrap();
+    assert_eq!(p.carts().map(|(_, c)| c.cart.label.as_str()).collect::<Vec<_>>(), ["Tile 0", "Tile 1"]);
+    assert!(p.carts().all(|(_, c)| c.cart.asset == Some(lost) && c.cart.group.is_none()));
+    assert_eq!(p.assets.len(), 1);
+    assert!(io::save(&mut p, &file).is_ok(), "it cannot be saved");
+}

@@ -1,6 +1,7 @@
 // The page bar, at the bottom of the window or the top (Settings ▸ General), to the
 // settled design in docs/pagebar-spec.md:
-//   [page tabs…] [+] [status, in the flexible space] [Edit] | [Page ✋] [All ✋]
+//   [page tabs…] [+]        [!] [Edit] | [Page ✋] [All ✋]
+// [!] is the alerts' button, there only while there is an alert.
 // The page shown is fused to the cart panel: the panel's colour, touching its edge,
 // with a 3 px bar in the system accent. The other tabs are recessed 6 px, outlined,
 // all one width. A green dot marks a page with something playing. Edit, Page and All
@@ -19,13 +20,6 @@ export struct PageTab {
     words: string,
     // Something on the page is playing (a yellow bar along the top).
     playing: bool,
-}
-
-export struct StatusItem {
-    text: string,
-    error: bool,
-    // Information, not a warning (audio being prepared).
-    info: bool,
 }
 
 component Tab inherits Rectangle {
@@ -47,6 +41,8 @@ component Tab inherits Rectangle {
     callback select();
     callback rename();
     callback menu(length, length);
+    // Pressed (true) and let go: nothing else may move the tabs meanwhile.
+    callback in-hand(bool);
     // Dragging: the pointer's x in the tab and where the press began, and the drop.
     callback drag(length, length);
     callback drop(length);
@@ -166,6 +162,8 @@ component Tab inherits Rectangle {
         triggered => {
             root.holding = false;
             root.held = true;
+            // The menu may take the release.
+            root.in-hand(false);
             root.menu(ta.mouse-x, ta.mouse-y);
         }
     }
@@ -190,6 +188,7 @@ component Tab inherits Rectangle {
                     root.held = true;
                     root.menu(self.mouse-x, self.mouse-y);
                 } else if e.button == PointerEventButton.left {
+                    root.in-hand(true);
                     root.dragging = false;
                     // Only a press that starts on the tab may drag it (a stale press
                     // delivered here after a menu must not).
@@ -202,6 +201,7 @@ component Tab inherits Rectangle {
                     }
                 }
             } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                root.in-hand(false);
                 if root.dragging {
                     root.drop(self.mouse-x);
                 } else if !root.held {
@@ -220,6 +220,7 @@ component Tab inherits Rectangle {
                 root.holding = false;
                 root.held = false;
             } else if e.kind == PointerEventKind.cancel {
+                root.in-hand(false);
                 root.dragging = false;
                 root.holding = false;
                 root.held = false;
@@ -321,13 +322,81 @@ component BarButton inherits Rectangle {
     }
 }
 
+// The alerts' button: a square with the icon of the worst alert there is.
+component AlertButton inherits Rectangle {
+    in property <bool> red;
+    // The list is open.
+    in property <bool> on;
+    callback clicked();
+    callback show-tip(string, length, length);
+    callback hide-tip();
+    property <bool> tip-shown;
+    // The last press was a finger: no tooltip (hover can linger after a tap).
+    property <bool> touched;
+    property <color> fill: red ? Theme.alert-red-fill : Theme.alert-yellow-fill;
+    property <color> ink: red ? Theme.alert-red : Theme.alert-yellow;
+    border-radius: 8px;
+    border-width: 2px;
+    border-color: root.ink;
+    background: ta.pressed ? root.fill.mix(root.ink, 80%) : ta.has-hover || root.on ? root.fill.mix(root.ink, 90%) : root.fill;
+    accessible-role: button;
+    accessible-label: "Alerts";
+    accessible-expandable: true;
+    accessible-expanded: root.on;
+    accessible-action-default => {
+        root.clicked();
+    }
+    SvgIcon {
+        x: round((root.width - self.width) / 2 / 1phx) * 1phx;
+        y: round((root.height - self.height) / 2 / 1phx) * 1phx;
+        files: root.red ? ThemeIcons.alert-red : ThemeIcons.alert-yellow;
+        dp: 20px;
+        colour: root.ink;
+    }
+    Timer {
+        interval: 600ms;
+        running: ta.has-hover && !ta.pressed && !root.touched && !root.tip-shown && !root.on;
+        triggered => {
+            root.tip-shown = true;
+            root.show-tip("Alerts", ta.mouse-x, ta.mouse-y);
+        }
+    }
+    function untip() {
+        if root.tip-shown {
+            root.tip-shown = false;
+            root.hide-tip();
+        }
+    }
+    ta := TouchArea {
+        changed has-hover => {
+            if !self.has-hover {
+                root.untip();
+            }
+        }
+        changed pressed => {
+            if self.pressed {
+                root.untip();
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.touched = e.touch-finger-id != 0;
+            } else if e.kind == PointerEventKind.move && e.touch-finger-id == 0 {
+                root.touched = false;
+            }
+        }
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 export component BottomBar inherits Rectangle {
     in property <[PageTab]> pages;
     // The session has room for another page (at most 12).
     in property <bool> can-add-page: true;
     in property <int> current;
     in property <bool> edit-mode;
-    in property <[StatusItem]> status;
     // The page being renamed (-1: none) and its name when the rename began.
     in property <int> renaming: -1;
     in property <string> rename-text;
@@ -339,11 +408,14 @@ export component BottomBar inherits Rectangle {
     out property <length> rename-y;
     out property <length> rename-w;
     out property <length> rename-h;
-    // Missing files are listed in the status: clicking it opens Relink.
-    in property <bool> status-clickable;
     // 0 small, 1 medium, 2 large (Settings ▸ General ▸ Page Bar Size).
     in property <int> size;
 
+    // The worst alert there is: 0 none, 1 yellow, 2 red.
+    in property <int> alert-level;
+    in property <bool> alerts-open;
+
+    callback alerts-clicked();
     callback toggle-mode();
     callback select-page(int);
     callback start-rename(int);
@@ -353,7 +425,6 @@ export component BottomBar inherits Rectangle {
     callback add-page();
     callback stop-page();
     callback stop-all();
-    callback status-clicked();
     // A button's tooltip, at a point in the bar.
     callback show-tip(string, length, length);
     callback hide-tip();
@@ -393,10 +464,39 @@ export component BottomBar inherits Rectangle {
     property <length> page-x: stop-x - gap - stop-w;
     property <length> divider-x: page-x - gap - 4px - 1px;
     property <length> edit-x: divider-x - 4px - gap - edit-btn.preferred-width;
+    // The alerts' button takes room only while there is an alert. It comes and goes when no
+    // tab is held: tabs that have to shrink or grow for it must not move under a finger.
+    property <int> alert-shown;
+    property <bool> tab-in-hand;
+    function show-alert() {
+        if !root.tab-in-hand {
+            root.alert-shown = root.alert-level;
+        }
+    }
+    init => {
+        root.show-alert();
+    }
+    changed alert-level => {
+        root.show-alert();
+    }
+    // Never kept waiting for long, should a release have been missed.
+    Timer {
+        interval: 5s;
+        running: root.alert-shown != root.alert-level;
+        triggered => {
+            root.alert-shown = root.alert-level;
+        }
+    }
+    // As tall as Edit, and square.
+    property <length> alert-w: snap(btn-h);
+    out property <length> alert-x: snap(edit-x - gap - alert-w);
+    // Its middle, where the list's arrow points.
+    out property <length> alert-middle: alert-x + alert-w / 2;
+    property <length> buttons-x: alert-shown > 0 ? alert-x : edit-x;
     // The tabs from the left; they shrink together when they do not fit.
     property <bool> show-plus: edit-mode && can-add-page;
     property <length> plus-w: show-plus ? tab-h + gap : 0px;
-    property <length> tabs-avail: max(40px, edit-x - gap - side - plus-w);
+    property <length> tabs-avail: max(40px, buttons-x - gap - side - plus-w);
     property <length> tab-w: floor(min(tab-w-full, (tabs-avail - (pages.length - 1) * gap) / max(pages.length, 1)) / unit) * unit;
     property <length> step: tab-w + gap;
     property <length> tabs-end: side + pages.length * step - gap;
@@ -419,9 +519,12 @@ export component BottomBar inherits Rectangle {
         return i;
     }
 
-    // The bar button at a point in the bar: 1 Edit, 2 Page, 3 All (0: none). Quick
-    // edit's cover uses it so a press there acts at once instead of only closing it.
+    // The bar button at a point in the bar: 1 Edit, 2 Page, 3 All, 4 the alerts (0: none).
+    // Quick edit's cover uses it so a press there acts at once instead of only closing it.
     public pure function button-at(x: length, y: length) -> int {
+        if alert-shown > 0 && x >= alert-x && x < alert-x + alert-w && y >= edit-btn.y && y < edit-btn.y + edit-btn.height {
+            return 4;
+        }
         if x >= edit-btn.x && x < edit-btn.x + edit-btn.width && y >= edit-btn.y && y < edit-btn.y + edit-btn.height {
             return 1;
         }
@@ -469,6 +572,10 @@ export component BottomBar inherits Rectangle {
         height: snap(i == root.current ? tab-h + 7px : tab-h);
         if i != root.renaming: Tab {
             page: p;
+            in-hand(on) => {
+                root.tab-in-hand = on;
+                root.show-alert();
+            }
             current: i == root.current;
             overshoot: i != root.current ? 0px
                 : root.at-top ? max(0px, parent.y + parent.height - root.height) : max(0px, -parent.y);
@@ -509,13 +616,32 @@ export component BottomBar inherits Rectangle {
             font-size: root.tab-text;
             min-width: 0;
             property <int> ends: root.end-rename;
+            // The tabs may shrink or grow while the name is typed: for the alerts' button,
+            // or with the window.
+            property <length> left: self.absolute-position.x;
+            property <length> top: self.absolute-position.y;
+            function place() {
+                root.rename-x = self.left;
+                root.rename-y = self.top;
+                root.rename-w = self.width;
+                root.rename-h = self.height;
+            }
+            changed left => {
+                self.place();
+            }
+            changed top => {
+                self.place();
+            }
+            changed width => {
+                self.place();
+            }
+            changed height => {
+                self.place();
+            }
             init => {
                 self.focus();
                 self.select-all();
-                root.rename-x = self.absolute-position.x;
-                root.rename-y = self.absolute-position.y;
-                root.rename-w = self.width;
-                root.rename-h = self.height;
+                self.place();
             }
             changed ends => {
                 if root.renaming == i {
@@ -557,39 +683,22 @@ export component BottomBar inherits Rectangle {
         }
     }
 
-    // Status line, in the flexible space, only when there is something to say.
-    if status.length > 0: Rectangle {
-        x: (edit-mode ? tabs-end + gap + tab-h : tabs-end) + gap;
-        y: btn-y;
-        width: max(0px, edit-x - gap - self.x);
-        height: btn-h;
-        clip: true;
-        HorizontalLayout {
-            alignment: end;
-            spacing: 0;
-            for s[i] in status: HorizontalLayout {
-                if i > 0: Text {
-                    text: "  ·  ";
-                    font-size: 12px;
-                    color: Theme.weak-text;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: s.text;
-                    font-size: 12px;
-                    // Warnings as EDIT's label: #f0a030 dark (9.33:1), #6b3c00 light (5.26:1).
-                    color: s.error ? Theme.error : s.info ? Theme.weak-text : Theme.edit-off-text;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
+    if alert-shown > 0: AlertButton {
+        x: root.alert-x;
+        y: snap(btn-y);
+        width: root.alert-w;
+        height: root.alert-w;
+        red: root.alert-shown == 2;
+        on: root.alerts-open;
+        show-tip(t, x, y) => {
+            // Tied to the button's edge, as Edit's below.
+            root.show-tip(t, self.x + x, root.at-top ? self.y + self.height - 14px : self.y);
         }
-        TouchArea {
-            enabled: root.status-clickable;
-            mouse-cursor: root.status-clickable ? pointer : default;
-            clicked => {
-                root.status-clicked();
-            }
+        hide-tip => {
+            root.hide-tip();
+        }
+        clicked => {
+            root.alerts-clicked();
         }
     }
 

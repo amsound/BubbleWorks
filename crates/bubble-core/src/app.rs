@@ -9,27 +9,32 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bubble_control::{
-    AssetState, AttrSet, CartClip, CartRuntime, ControlError, Controller, InputEvent, MouseButton,
+    Arrived, AssetState, AttrSet, CartClip, CartRuntime, ControlError, Controller, InputEvent, MouseButton,
     PreparedFile, PreparedMoves, PreparedRelink, SaveAsDone, TriggerSource,
 };
 use bubble_engine::device::{AudioOutput, OutputDeviceInfo, list_output_devices};
-use bubble_project::{Action, Cart, ExclusiveGroup, Project, ProjectSettings};
+use bubble_project::{Action, AssetRef, Cart, Project, ProjectSettings};
 use uuid::Uuid;
 
-use crate::autosave::{autosave_path, recovery_dir};
+use crate::autosave::recovery_dir;
 use crate::dialogs::{FileDialogs, Purpose};
 use crate::midi::MidiInputs;
 use crate::prefs::Prefs;
 use crate::writer::{WriteDone, WriteJob, Writer};
 use crate::{cloud, crash};
 
+mod after_save;
 pub mod audio_out;
+pub mod dropouts;
 pub mod midi_link;
 pub mod cleanup;
 pub mod convert;
 pub mod session;
+mod tile_setup;
 
-pub use session::{AfterCreate, Job, JobControl, JobResult, NewSession, saved_text};
+pub use after_save::AfterSave;
+pub use session::{AfterCreate, Incoming, Job, JobControl, JobResult, NewSession, Tile, saved_text};
+pub use tile_setup::TileSetup;
 
 /// A project being read in the background: (path, opened at start-up?, result).
 pub type PendingOpen = (
@@ -51,6 +56,7 @@ enum Prepared {
     Files(Vec<std::io::Result<PreparedFile>>),
     Relink(Result<PreparedRelink, ControlError>),
     Moves(PreparedMoves),
+    Arrived(Arrived),
     // Boxed: by far the largest result, and the others are passed often.
     SaveAs(Box<Result<SaveAsDone, ControlError>>),
     /// A new session's folder (and its file) made on the helper thread.
@@ -74,19 +80,39 @@ struct NewSessionDone {
 /// A disk check running on a helper thread for the intent at the head of the line.
 struct Preparing {
     /// The session it was started for.
-    key: (Uuid, Option<PathBuf>),
+    key: (u64, Option<PathBuf>),
+    /// How many edits that session had then (see [`Controller::edit_count`]).
+    edits: u64,
+    /// How many jobs had been asked for then.
+    jobs: u64,
     since: Instant,
     label: &'static str,
+    /// Nobody asked for it (see [`is_unasked`]).
+    unasked: bool,
+    /// Another session comes of it (see [`changes_session`]).
+    changes: bool,
     /// What was being done and where, for saying so if it is given up on.
     action: &'static str,
     folder: String,
-    rx: std::sync::mpsc::Receiver<(Intent, Prepared)>,
+    /// The intent and what was found; nothing if another session was open when the
+    /// helper looked.
+    rx: std::sync::mpsc::Receiver<(Intent, Option<Prepared>)>,
 }
 
 /// A disk check that has not answered after this long is given up on (a network
 /// folder that is gone): its late answer is ignored and the intents behind it go on.
 const PREPARE_GIVE_UP: Duration = Duration::from_secs(15);
 
+
+/// How often files are made ready again as the session was edited meanwhile.
+const PREPARE_AGAIN: u32 = 3;
+
+/// Said while a change waits to be asked about again (see [`Core::raise_later`]).
+const ASKS_AGAIN: &str =
+    "Edited meanwhile: BubbleWorks asks again when nothing is playing";
+
+/// Why a backup that was removed is not restored.
+const BACKUP_GONE: &str = "It is no longer there.";
 
 /// How long a disk check runs before the interface says it is busy with it.
 const PREPARE_SHOWN_AFTER: Duration = Duration::from_millis(300);
@@ -99,9 +125,94 @@ fn needs_disk(intent: &Intent) -> bool {
             | Intent::Relink(..)
             | Intent::Retarget(..)
             | Intent::Converted(..)
+            | Intent::Arrived(..)
             | Intent::SaveAsWith(..)
             | Intent::CreateSession(..)
             | Intent::RestoreBackup(..)
+    )
+}
+
+/// The places of pages an edit goes by.
+fn page_places(intent: &mut Intent) -> Vec<&mut usize> {
+    use bubble_control::ReassignScope as Scope;
+    match intent {
+        Intent::AssignFiles(p, ..)
+        | Intent::ClearCell(p, ..)
+        | Intent::Paste(p, ..)
+        | Intent::CreateControl(p, ..)
+        | Intent::PastePage(p, _)
+        | Intent::ClearPage(p)
+        | Intent::RemovePage(p)
+        // (Where a page is moved to is a place, whatever page is there.)
+        | Intent::MovePage(p, _)
+        | Intent::ReassignOutputs(.., Scope::Page(p) | Scope::Buttons { page: p, .. }) => vec![p],
+        Intent::MoveCell((a, ..), (b, ..)) => vec![a, b],
+        _ => Vec::new(),
+    }
+}
+
+/// The place of the tile an edit is of: the first of [`page_places`].
+fn tile_place(intent: &mut Intent) -> Option<(&mut usize, &mut u16, &mut u16)> {
+    match intent {
+        Intent::AssignFiles(p, r, c, _) | Intent::ClearCell(p, r, c) | Intent::MoveCell((p, r, c), _) => {
+            Some((p, r, c))
+        }
+        _ => None,
+    }
+}
+
+/// An edit waiting in line, and the session it was made for.
+struct Waiting {
+    session: u64,
+    intent: Intent,
+    /// The pages it is about, for each of [`page_places`]: those before it in line may move
+    /// or delete some. `None` for a place that had no page yet.
+    pages: Vec<Option<Uuid>>,
+    /// The tile it is of, as shown when it was made: those before it in line may move or
+    /// delete that too, or take its row away.
+    tile: Option<session::Tile>,
+}
+
+/// Intents that put another session in place of the open one, or save it as another. Once
+/// one is on its way, leaving the session is agreed: nothing else is asked about it.
+fn changes_session(intent: &Intent) -> bool {
+    matches!(
+        intent,
+        Intent::CreateSession(..)
+            | Intent::RestoreBackup(..)
+            | Intent::Open(..)
+            | Intent::CloseSession
+    )
+}
+
+/// The change to ask about again if the session was edited while `intent` was prepared;
+/// nothing if no session is about to take its place. A new session has its file by now, so
+/// it only has to be opened.
+fn takes_place(intent: &Intent, prepared: &Prepared) -> Option<PendingAction> {
+    match (intent, prepared) {
+        (Intent::RestoreBackup(chosen), Prepared::Restore(Ok(_))) => {
+            Some(PendingAction::Restore(chosen.clone()))
+        }
+        (Intent::CreateSession(..), Prepared::NewSession(Ok(done)))
+            if done.project.is_some() && done.write_error.is_none() =>
+        {
+            Some(PendingAction::Open(done.file.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Intents nobody waits for: files Bubble collects or converts by itself, triggers put
+/// back as Tile setup closed, and a key that waited to be learned.
+fn is_unasked(intent: &Intent) -> bool {
+    matches!(
+        intent,
+        Intent::Retarget(..)
+            | Intent::Converted(..)
+            | Intent::Arrived(..)
+            | Intent::RestoreBindings(..)
+            | Intent::TakeBackFile(..)
+            | Intent::Input(..)
     )
 }
 
@@ -153,11 +264,89 @@ fn test_prepare_delay() {
     }
 }
 
+/// How the log says that a problem is kept for a quiet moment (see [`Core::hold_error`]); the
+/// problem's own words follow.
+pub const HELD_LINE: &str = "to be said once nothing plays: ";
+
+/// One of a tile's speeds (Speed Bar).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpeedField {
+    /// What it starts at.
+    Preset(f32),
+    /// How long x0 takes, in ms.
+    SlowDown(u32),
+    /// How long x1 takes, in ms.
+    SpeedUp(u32),
+}
+
+/// One of the session's settings, to be set to this whatever it is by then: another edit
+/// may still be waiting, which what is shown does not have yet.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingEdit {
+    ConvertToWav(bool),
+    DefaultFadeOut(u32),
+    DefaultRetrigger(bubble_project::Retrigger),
+    Duplicates(bubble_project::DuplicatePolicy),
+    BindingScope(bubble_project::Scope),
+    Typeface(Option<String>),
+    LabelSize(f32),
+    SmallSize(f32),
+    HAlign(bubble_project::HAlign),
+    VAlign(bubble_project::VAlign),
+    /// Step to next on, or off.
+    StepOn(bool),
+    StepLoop(bool),
+    /// With the last tile there is: a first range is every one of them.
+    StepScope(bubble_project::StepScope, u32),
+    StepFrom(u32),
+    StepTo(u32),
+}
+
+impl SettingEdit {
+    fn apply(self, s: &mut ProjectSettings) {
+        let step = &mut s.step_to_next;
+        match self {
+            SettingEdit::ConvertToWav(on) => s.convert_to_wav = on,
+            SettingEdit::DefaultFadeOut(ms) => s.default_fade_out_ms = ms,
+            SettingEdit::DefaultRetrigger(r) => s.default_retrigger = r,
+            SettingEdit::Duplicates(d) => s.duplicate_binding_policy = d,
+            SettingEdit::BindingScope(b) => s.binding_scope = b,
+            SettingEdit::Typeface(f) => s.display.font = f,
+            SettingEdit::LabelSize(v) => s.display.label_size = v,
+            SettingEdit::SmallSize(v) => s.display.small_size = v,
+            SettingEdit::HAlign(a) => s.display.h_align = a,
+            SettingEdit::VAlign(a) => s.display.v_align = a,
+            SettingEdit::StepOn(on) => step.enabled = on,
+            SettingEdit::StepLoop(on) => step.looping = on,
+            SettingEdit::StepScope(scope, last) => {
+                step.scope = scope;
+                if scope == bubble_project::StepScope::Range && step.from == 0 && step.to == 0 {
+                    (step.from, step.to) = (1, last);
+                }
+            }
+            SettingEdit::StepFrom(n) => step.from = n,
+            SettingEdit::StepTo(n) => step.to = n,
+        }
+    }
+}
+
+/// The page a menu, a question or a file panel is about. Not its place: the pages may change
+/// meanwhile. With its session, as a copy of a session has pages with the same ids.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageAt {
+    pub session: u64,
+    pub id: Uuid,
+}
+
+fn place_of_page(c: &Controller, id: Uuid) -> Option<usize> {
+    c.project().pages.iter().position(|p| p.id == id)
+}
+
 /// Changes requested by the UI during a frame, applied after rendering.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // short-lived, a few per frame
 pub enum Intent {
-    RestoreBackup(PathBuf),
+    RestoreBackup(crate::backups::Chosen),
     PointerDown(Uuid, MouseButton),
     /// A left click or tap on a cart in Edit mode (plays and stops).
     EditPress(Uuid),
@@ -168,8 +357,14 @@ pub enum Intent {
     AssignFiles(usize, u16, u16, Vec<PathBuf>),
     ClearCell(usize, u16, u16),
     MoveCell((usize, u16, u16), (usize, u16, u16)),
-    ReplaceCart(Cart),
-    SetGroups(Vec<ExclusiveGroup>),
+    /// A cart edited as a whole: as it was when that began, and as it is to be.
+    ReplaceCart(Box<Cart>, Box<Cart>),
+    /// The same with OK in Tile setup, and the file the tile's points are counted in.
+    ReplaceCartOf(Box<Cart>, Box<Cart>, Option<Box<AssetRef>>),
+    /// Set to this value whatever it is by then: another edit may still be waiting.
+    SetSpeed(Uuid, SpeedField),
+    RenameGroup(Uuid, String),
+    RemoveGroup(Uuid),
     AddGroup,
     SetBindingAction(Uuid, Action),
     LiveSpeed(Uuid, f32),
@@ -183,7 +378,7 @@ pub enum Intent {
     LearnOutro(Uuid),
     /// Remove the triggers of a cart's Outro.
     ClearOutroTrigger(Uuid),
-    Settings(ProjectSettings),
+    Setting(SettingEdit),
     AddPage,
     MovePage(usize, usize),
     ReassignOutputs(Option<String>, String, bubble_control::ReassignScope),
@@ -197,15 +392,21 @@ pub enum Intent {
     Append(Project),
     CreateControl(usize, u16, u16, bubble_project::Control, Option<Uuid>),
     PastePage(usize, bubble_control::PageClip),
+    /// The audio of pasted tiles is in the session's folder.
+    Arrived(Arrived),
     RemovePage(usize),
     /// Clears every cart on a page (one undo step).
     ClearPage(usize),
-    RenamePage(usize, String),
-    ResizePage(usize, u16, u16),
+    /// These two by the page itself: its place may be another by the time they are made.
+    RenamePage(Uuid, String),
+    /// To so many rows, columns or both: the other stays as it is by then.
+    ResizePage(Uuid, Option<u16>, Option<u16>),
     CancelLearn,
     ClearBindings(Uuid, Option<bool>),
     /// A cart's bindings back as they were (Tile setup's Cancel, B-108).
     RestoreBindings(Uuid, Vec<bubble_project::Binding>),
+    /// Tile setup was cancelled as a file it replaced was still being looked at.
+    TakeBackFile(Box<TileSetup>),
     Relink(Uuid, PathBuf),
     Refresh,
     Input(InputEvent),
@@ -215,10 +416,12 @@ pub enum Intent {
     /// added to it is converted to WAV, and what to do once it exists. The folder and
     /// file are made on a helper thread ([`Core::prepare`]).
     CreateSession(PathBuf, String, bool, AfterCreate),
-    SaveAsWith(PathBuf, Vec<(Uuid, PathBuf)>),
-    Retarget(Vec<(Uuid, PathBuf)>),
+    /// (The session each of these three has last is the open one as the work on its files
+    /// began: what was made of a file that is no longer the asset's is not used.)
+    SaveAsWith(PathBuf, Vec<(Uuid, PathBuf)>, Arc<Project>),
+    Retarget(Vec<(Uuid, PathBuf)>, Arc<Project>),
     /// Assets converted to WAV: repoint them and rescale their trims.
-    Converted(Vec<bubble_control::Conversion>),
+    Converted(Vec<bubble_control::Conversion>, Arc<Project>),
     Trigger(Uuid),
     /// Play a cart with unsaved Cart Setup settings.
     LiveGain(Uuid, f32, bool),
@@ -273,11 +476,54 @@ pub enum PendingAction {
     /// File ▸ Close Session: an empty cart wall, as at a first launch.
     Close,
     /// File ▸ Restore from Backup: that version, into the session.
-    Restore(PathBuf),
+    Restore(crate::backups::Chosen),
     /// File ▸ Open…: the Open panel, once leaving the session open is agreed. What is
     /// chosen then opens without asking again.
     Browse,
+    /// A new session, or an import into one, with its panel already answered: edits made
+    /// while that was up were asked about first.
+    Create(Box<NewSession>),
+    /// Unsaved work found at start-up or beside a session: its file, and that session's.
+    Recover(PathBuf, Option<PathBuf>),
 }
+
+impl PendingAction {
+    /// For the log.
+    fn name(&self) -> &'static str {
+        match self {
+            PendingAction::New => "New Session",
+            PendingAction::Open(_) => "Open",
+            PendingAction::Import(_) => "Import",
+            PendingAction::Close => "Close Session",
+            PendingAction::Restore(_) => "Restore from Backup",
+            PendingAction::Browse => "Open\u{2026}",
+            PendingAction::Create(_) => "New Session",
+            PendingAction::Recover(..) => "Restore unsaved changes",
+        }
+    }
+}
+
+/// The person agreed to leave the open session, before the Open panel. It goes with that
+/// one change, in the panel's request and then the import question, and ends with it. It is
+/// for the session as it was: one opened since, or an edit made since, is asked about.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agreement {
+    session: (u64, Option<PathBuf>),
+    edits: u64,
+    /// Edits were on their way in then (see [`Core::work_coming`]).
+    coming: bool,
+}
+
+/// A file to import: into the open session, or into a new one?
+#[derive(Clone, Debug)]
+pub struct ImportChoice {
+    pub file: PathBuf,
+    /// Leaving the session was agreed before the file was chosen.
+    pub(crate) agreed: Option<Agreement>,
+}
+
+/// Files and when each was written.
+type WrittenAt = Vec<(PathBuf, jiff::civil::DateTime)>;
 
 /// Questions and messages for the person using Bubble. The interface shows whichever
 /// are set and answers through the [`Core`] methods named on each field.
@@ -287,24 +533,31 @@ pub struct Prompts {
     pub error: Option<String>,
     /// Autosaves found at start-up: (autosave file, session it belongs to).
     pub recover: Vec<(PathBuf, Option<PathBuf>)>,
+    /// When each of those was written, once a helper thread has looked.
+    recover_times: std::collections::HashMap<PathBuf, jiff::civil::DateTime>,
+    looking_at_times: Option<(Instant, std::sync::mpsc::Receiver<WrittenAt>)>,
     /// A SpotOn file to import: add to the open session ([`Core::import_into_current`])
-    /// or start a new one ([`Core::perform`] with [`PendingAction::Import`]).
-    pub import_choice: Option<PathBuf>,
+    /// or start a new one ([`Core::import_as_new`]).
+    pub import_choice: Option<ImportChoice>,
     /// Output devices whose system volume is below full or muted, when they opened:
     /// (device name, "-12 dB"). Answer with [`Core::set_full_volume`] or by clearing it.
     pub volume_low: Option<Vec<(String, String)>>,
     /// A problem nobody asked about (the cloud-folder warning, last time's crash
-    /// report), held back as a modal until nothing is playing: (short text for the
-    /// status line, full text for the alert). [`Core::release_held`] turns it into
+    /// report) or is waiting for any more (work dropped with its session), held
+    /// back as a modal until nothing is playing: (short text for the alerts in the page
+    /// bar, full text for the alert box). [`Core::release_held`] turns it into
     /// `error` when the interface says it is a quiet moment.
     pub held: Option<(String, String)>,
     /// Files to offer converting to WAV ([`Core::start_conversion`]).
-    pub convert_offer: Option<Vec<(Uuid, PathBuf)>>,
+    pub convert_offer: Option<convert::ToConvert>,
     /// Unsaved changes would be lost: confirm with [`Core::perform`].
     pub confirm_discard: Option<PendingAction>,
     /// Leaving the open session, which has nothing to save: asked first, before any
     /// file panel, whether or not carts are playing (answer with [`Core::perform`]).
     pub confirm_change: Option<PendingAction>,
+    /// Tile setup has edits not kept, and closes with the session: its own question, asked
+    /// before this goes on.
+    pub confirm_setup: Option<AfterSave>,
     /// The New Session form ([`Core::create_session`] when confirmed).
     pub new_session: Option<NewSession>,
 }
@@ -458,17 +711,13 @@ impl AutosaveState {
 
 /// How the session was before one being loaded, to go back to on Cancel.
 pub(crate) struct Revert {
-    project: Project,
+    project: Arc<Project>,
+    /// Its undo and redo, once the other session has taken its place.
+    history: bubble_control::History,
     path: Option<PathBuf>,
     dirty: bool,
     saved_at: Option<std::time::SystemTime>,
     last_project: Option<PathBuf>,
-}
-
-/// What follows a save, once it has succeeded.
-pub enum AfterSave {
-    Perform(PendingAction),
-    Quit,
 }
 
 /// Everything Bubble does that is not drawing. Fields are public so interfaces can show
@@ -481,12 +730,34 @@ pub struct Core {
     peaks: Mutex<HashMap<Uuid, bubble_engine::VoicePeaks>>,
     /// The disk check under way for the intent at the head of the line, if any.
     preparing: Option<Preparing>,
-    /// Intents made after it, in order, each with the session it was made for.
-    waiting: std::collections::VecDeque<(Uuid, Intent)>,
+    /// Intents made after it, in order.
+    waiting: std::collections::VecDeque<Waiting>,
     /// How long a disk check may take before it is given up on, and a pause added to
     /// it (a test aid for a disk that is slow or gone).
     prepare_give_up: Duration,
+    /// See [`PREPARE_AGAIN`].
+    prepared_again: u32,
     prepare_delay: Duration,
+    /// For tests: the next helper waits for the first before it looks, and sends the
+    /// second once it has answered.
+    #[cfg(test)]
+    prepare_gate: Option<(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)>,
+    /// What happens to a pasted file after the next copy job has looked at it.
+    #[cfg(test)]
+    after_look: Option<fn(&Path)>,
+    /// Audio outside the session's folder being looked for (see [`Core::look_outside`]).
+    outside: Option<session::Outside>,
+    /// For tests: the next look for it waits while this is held.
+    #[cfg(test)]
+    outside_hold: tests::Hold,
+    /// The session's files being looked over for ones to convert to WAV.
+    wav_look: Option<convert::WavLook>,
+    /// For tests: how often the session's files were looked up on the interface thread.
+    #[cfg(test)]
+    looked_up: std::sync::atomic::AtomicUsize,
+    /// For tests: the next look for them waits while this is held.
+    #[cfg(test)]
+    wav_hold: tests::Hold,
     /// To go back to if the session being loaded is cancelled.
     pub(crate) revert: Option<Revert>,
     /// Cancelled: on the way back to the session before. The dialog stays until there.
@@ -494,21 +765,18 @@ pub struct Core {
     /// The open session's versions for Restore from Backup, newest first.
     pub backup_versions: Vec<(PathBuf, jiff::civil::DateTime)>,
     backups_of: Option<Uuid>,
-    /// Said on the page bar for a moment after an import.
-    pub import_note: Option<(String, Instant)>,
-    /// Closing waits for this job to finish (said on the status line).
+    /// What the button in the page bar lists.
+    pub(crate) alerts: crate::alerts::AlertList,
+    /// Closing waits for this job to finish (said in the alerts).
     pub closing_after_job: Option<String>,
     /// When a version was last kept for Restore from Backup, and at which edit.
     backup_at: Instant,
     backup_edits: u64,
-    /// Times audio was late or missing this run, and when it last happened.
+    /// Times audio was late or missing this run.
     pub dropouts: u64,
-    pub dropout_at: Option<Instant>,
-    /// A long file that could not be read while playing, and when.
-    pub read_failure: Option<(String, Instant)>,
-    /// When outputs that stopped were last reopened by themselves, which (0 = A), and
-    /// whether carts were playing when they stopped (only then is it shown).
-    pub audio_recovered: Option<(Instant, Vec<usize>, bool)>,
+    /// Dropouts by kind, late callbacks and the slowest handover this run.
+    pub audio_health: dropouts::AudioHealth,
+    dropout_watch: dropouts::DropoutWatch,
     /// The low-volume devices last asked about (`Prompts::volume_low`), so the same
     /// ones are not asked about again each time outputs reopen.
     volume_asked: Vec<String>,
@@ -519,11 +787,51 @@ pub struct Core {
     /// The autosave on its way to the disk, if any: the next waits for it.
     autosave_flight: crate::autosave::InFlight,
     /// What to do once the save being written has succeeded (a failed one does neither,
-    /// so unsaved work is not thrown away).
-    pub after_save: Option<AfterSave>,
-    /// The person has agreed to leave the open session (File ▸ Open…, before its
-    /// panel): the file chosen next opens without asking again.
-    change_agreed: bool,
+    /// so unsaved work is not thrown away), and the session it is for. Set with
+    /// [`Core::follow_save`].
+    after_save: Option<after_save::Following>,
+    /// The sessions' files on their way to the disk, in order, and how many were ever sent.
+    saves: Vec<after_save::SaveSent>,
+    save_count: u64,
+    /// A change whose session was edited again while it was being saved, and that session:
+    /// asked about again at a quiet moment (see [`Core::raise_later`]).
+    ask_again: Option<(u64, AfterSave)>,
+    /// The same for quitting: the interface should ask its question again now.
+    pub quit_again: bool,
+    /// What Tile setup changed in the session, while it is open. Gone once another
+    /// session took the place of its own: the window closes then.
+    pub tile_setup: Option<TileSetup>,
+    /// How often Tile setup was opened, and which of those were cancelled.
+    setups: u64,
+    setups_cancelled: Vec<u64>,
+    /// The one the last file handed on to its tile was chosen in, if in any.
+    setup_landing: Option<Option<u64>>,
+    /// How many times files were asked for, and how many it were when the label of a cart
+    /// was last typed.
+    files_asked: u64,
+    labels_typed: std::collections::HashMap<Uuid, u64>,
+    /// The cart that keeps its label though another file is about to come to it.
+    keeps_label: Option<Uuid>,
+    /// A file someone opened while a question about leaving the session was up: asked
+    /// about once that is dealt with (see [`Core::raise_later`]).
+    later: Option<PathBuf>,
+    /// When a menu choice was last refused because an agreed save was still being written,
+    /// with nothing on screen to show why (see `problems`).
+    refused_saving: Option<Instant>,
+    /// Jobs asked for while another ran, in order (see [`Core::when_free`]).
+    queued: std::collections::VecDeque<session::Queued>,
+    /// How many jobs were asked for, and how many have started.
+    jobs_asked: u64,
+    jobs_started: u64,
+    /// Since when the running job, told to stop, has held up those waiting.
+    job_stopping: Option<Instant>,
+    /// The edits the session had when making a new session's folder began.
+    edits_before: Option<u64>,
+    /// Recovery files dealt with in this run: not offered again.
+    recovered: Vec<PathBuf>,
+    /// "Don't save" was the answer for this session: its autosaves, which go once another
+    /// one has taken its place for good.
+    given_up: Option<(u64, Vec<PathBuf>)>,
     /// The session was saved as part of quitting: the interface should close now.
     pub quit_after_save: bool,
     /// One running stream per output device (output A's device first).
@@ -554,6 +862,8 @@ pub struct Core {
     pub cleanup: cleanup::Cleanup,
     /// Session being read in the background.
     pub opening: Option<PendingOpen>,
+    /// OK was pressed in Tile setup while that was read.
+    kept_while_opening: bool,
     /// Identifies this run's untitled recovery file.
     pub session_id: u64,
     pub started: Instant,
@@ -615,25 +925,56 @@ impl Core {
             preparing: None,
             waiting: Default::default(),
             prepare_give_up: PREPARE_GIVE_UP,
+            prepared_again: 0,
             prepare_delay: Duration::ZERO,
+            #[cfg(test)]
+            prepare_gate: None,
+            #[cfg(test)]
+            after_look: None,
+            outside: None,
+            #[cfg(test)]
+            outside_hold: Default::default(),
+            wav_look: None,
+            #[cfg(test)]
+            looked_up: Default::default(),
+            #[cfg(test)]
+            wav_hold: Default::default(),
             revert: None,
             reverting: false,
             backup_versions: Vec::new(),
             backups_of: None,
-            import_note: None,
+            alerts: Default::default(),
             closing_after_job: None,
             backup_at: Instant::now(),
             backup_edits: 0,
             dropouts: 0,
-            dropout_at: None,
-            read_failure: None,
-            audio_recovered: None,
+            audio_health: Default::default(),
+            dropout_watch: Default::default(),
             volume_asked: Vec::new(),
             writer: Writer::new(repaint.clone()),
             session_end_asked: Arc::default(),
             autosave_flight: Default::default(),
             after_save: None,
-            change_agreed: false,
+            saves: Vec::new(),
+            save_count: 0,
+            ask_again: None,
+            quit_again: false,
+            tile_setup: None,
+            setups: 0,
+            setups_cancelled: Vec::new(),
+            setup_landing: None,
+            files_asked: 0,
+            labels_typed: Default::default(),
+            keeps_label: None,
+            later: None,
+            refused_saving: None,
+            queued: Default::default(),
+            jobs_asked: 0,
+            jobs_started: 0,
+            job_stopping: None,
+            edits_before: None,
+            recovered: Vec::new(),
+            given_up: None,
             quit_after_save: false,
             prefs: Prefs::load(),
             prompts: Prompts::default(),
@@ -649,6 +990,7 @@ impl Core {
             page_clip: None,
             cleanup: Default::default(),
             opening: None,
+            kept_while_opening: false,
             session_id: crate::autosave::new_session_id(),
             started: Instant::now(),
             open_at_start: None,
@@ -840,7 +1182,7 @@ impl Core {
             && !self.cloud_alerted
         {
             self.cloud_alerted = true;
-            // Found by a background check: never over a show. The status line says so
+            // Found by a background check: never over a show. The page bar's alerts say so
             // meanwhile.
             self.hold_error(
                 "Session audio is online-only in a cloud folder (details when nothing is playing)",
@@ -850,10 +1192,16 @@ impl Core {
     }
 
     /// Keeps an unrequested problem for a quiet moment (see [`Prompts::held`]); a second
-    /// one waits behind the first, joined to it.
+    /// one waits behind the first, joined to it. Logged at once: Bubble may close before then.
     pub fn hold_error(&mut self, short: &str, full: String) {
+        crate::log::info(&format!("{HELD_LINE}{full}"));
         match &mut self.prompts.held {
-            Some((_, f)) => {
+            Some((s, f)) => {
+                // A line, and a row in the alerts, each.
+                if !s.lines().any(|l| l == short) {
+                    s.push('\n');
+                    s.push_str(short);
+                }
                 f.push_str("\n\n");
                 f.push_str(&full);
             }
@@ -871,7 +1219,7 @@ impl Core {
         }
     }
 
-    /// Saves preferences; a failure is logged and shown in the status bar until a
+    /// Saves preferences; a failure is logged and shown in the alerts until a
     /// later save succeeds.
     pub fn save_prefs(&mut self) {
         if let Some((path, bytes)) = self.prefs.encoded() {
@@ -917,6 +1265,8 @@ impl Core {
 
     /// Takes the results of finished file writes. Call once per frame.
     pub fn poll_writes(&mut self) {
+        self.save_when_ready();
+        self.remove_given_up();
         for done in self.writer.finished() {
             match done {
                 WriteDone::Session { path, result } => {
@@ -931,22 +1281,13 @@ impl Core {
                             if same {
                                 self.saved_at = Some(std::time::SystemTime::now());
                             }
-                            match self.after_save.take() {
-                                Some(AfterSave::Perform(action)) => {
-                                    let mut intents = Vec::new();
-                                    self.perform(action, &mut intents);
-                                    self.apply(intents);
-                                }
-                                Some(AfterSave::Quit) => self.quit_after_save = true,
-                                None => {}
-                            }
                         }
                         Err(e) => {
                             crate::log::info(&format!("save failed: {e}"));
-                            self.after_save = None;
                             self.prompts.error = Some(e);
                         }
                     }
+                    self.save_done(&path, ok);
                 }
                 WriteDone::Backup => self.backups_of = None,
                 WriteDone::Autosave(result) => {
@@ -1042,10 +1383,13 @@ impl Core {
     /// Waits for files still being written (Bubble is quitting).
     pub fn finish_writes(&self) {
         self.writer.finish();
+        crate::crash::finish_reports(Duration::from_secs(1));
     }
 
     /// The file of each asset on disk, without holding the session's lock meanwhile.
     pub fn asset_files(&self) -> Vec<(Uuid, PathBuf)> {
+        #[cfg(test)]
+        self.looked_up.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (project, dir) = {
             let c = self.lock();
             (c.project().clone(), c.project_dir())
@@ -1053,16 +1397,21 @@ impl Core {
         bubble_control::asset_files_of(&project, dir.as_deref())
     }
 
-    /// The autosaves of the session in the controller.
+    /// The autosaves of the session in the controller. Not one from before a crash that is
+    /// still to be restored: only its own go with a save or "Don't save".
     fn autosave_files(&self, c: &Controller) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        if let Some(p) = c.path() {
-            files.push(autosave_path(p));
-        }
-        if let Some(d) = recovery_dir() {
-            files.push(d.join(format!("Untitled-{}.bubble", self.session_id)));
-        }
+        let mut files = self.earlier_autosaves(c);
+        files.extend(crate::autosave::place(c, self.session_id));
         files
+    }
+
+    /// Those from before it had the file it has now.
+    fn earlier_autosaves(&self, c: &Controller) -> Vec<PathBuf> {
+        let own = crate::autosave::untitled(self.session_id);
+        own.into_iter()
+            .chain(c.kept_at().map(Path::to_path_buf))
+            .chain(c.autosaved_at().map(|(_, a)| a.to_path_buf()))
+            .collect()
     }
 
     /// The session, locked (timed: see [`Held`]).
@@ -1147,6 +1496,7 @@ impl Core {
                             audio,
                             source,
                             changed,
+                            ..
                         }) => Info::Ready(
                             path.clone(),
                             source.sample_rate,
@@ -1219,14 +1569,27 @@ impl Core {
     /// trigger goes through that same lock, and must never wait for the disk. This runs
     /// on a helper thread (see [`Core::apply`]): a slow or network folder must not
     /// freeze the interface either. It takes the lock only for a quick in-memory look.
-    fn prepare(ctrl: &Mutex<Controller>, intent: &Intent) -> Prepared {
-        let lock = || timed(ctrl);
+    /// Nothing if a session other than number `session` was open at one of those looks:
+    /// what it found is not about the session the intent was made for.
+    fn prepare(ctrl: &Mutex<Controller>, session: u64, intent: &Intent) -> Option<Prepared> {
+        let other = std::cell::Cell::new(false);
+        let lock = || {
+            let c = timed(ctrl);
+            if c.session_no() != session {
+                other.set(true);
+            }
+            c
+        };
         // Only the quick facts are taken under the lock.
         let snapshot = || {
             let c = lock();
             (c.project_shared(), c.project_dir())
         };
-        match intent {
+        let kept = || {
+            let c = lock();
+            (c.project_dir(), c.projects_kept())
+        };
+        let prepared = match intent {
             Intent::AssignFiles(_, _, _, files) => {
                 let dir = lock().project_dir();
                 Prepared::Files(
@@ -1240,19 +1603,25 @@ impl Core {
                 let (project, dir) = snapshot();
                 Prepared::Relink(Controller::prepare_relink(&project, dir.as_deref(), *a, file))
             }
-            Intent::Retarget(moves) => {
-                let dir = lock().project_dir();
-                Prepared::Moves(Controller::prepare_moves(dir.as_deref(), moves))
+            Intent::Retarget(moves, of) => {
+                let (dir, kept) = kept();
+                let moves = Controller::prepare_moves(dir.as_deref(), moves);
+                Prepared::Moves(moves.made_of(of.clone()).collecting().put_in(kept, &[]))
             }
-            Intent::Converted(done) => {
-                let dir = lock().project_dir();
-                Prepared::Moves(Controller::prepare_conversions(dir.as_deref(), done))
+            Intent::Converted(done, of) => {
+                let (dir, kept) = kept();
+                let moves = Controller::prepare_conversions(dir.as_deref(), done);
+                Prepared::Moves(moves.made_of(of.clone()).put_in(kept, done))
             }
-            Intent::SaveAsWith(path, moves) => {
+            Intent::Arrived(files) => {
+                let (dir, kept) = kept();
+                Prepared::Arrived(files.clone().put_in(dir.as_deref(), &kept))
+            }
+            Intent::SaveAsWith(path, moves, of) => {
                 // The plan holds its own snapshot: the lock is let go before the files
                 // are checked and the session encoded.
                 let plan = lock().save_as_plan(path);
-                Prepared::SaveAs(Box::new(plan.and_then(|plan| plan.encode(moves))))
+                Prepared::SaveAs(Box::new(plan.and_then(|plan| plan.made_of(of.clone()).encode(moves))))
             }
             Intent::CreateSession(parent, name, wav, then) => {
                 Prepared::NewSession(Core::make_new_session(parent, name, *wav, then))
@@ -1261,8 +1630,15 @@ impl Core {
                 let dir = lock().project_dir();
                 // Read, decoded and its files looked up with the lock let go.
                 Prepared::Restore(
-                    bubble_project::io::load(file)
-                        .map_err(|e| e.to_string())
+                    bubble_project::io::load_kept(file.file())
+                        .map_err(|e| match e {
+                            bubble_project::io::LoadError::Io { source, .. }
+                                if source.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                BACKUP_GONE.into()
+                            }
+                            e => e.to_string(),
+                        })
                         .map(|project| {
                             let found =
                                 bubble_control::assets::resolve_all(&project, dir.as_deref());
@@ -1271,7 +1647,8 @@ impl Core {
                 )
             }
             _ => Prepared::Nothing,
-        }
+        };
+        (!other.get()).then_some(prepared)
     }
 
     /// Makes a new session's folder with its `Audio` folder, and for a session that is
@@ -1310,11 +1687,11 @@ impl Core {
         })
     }
 
-    /// Which session is open: its id and file. A result prepared for one session is not
-    /// applied to another.
-    fn session_key(&self) -> (Uuid, Option<PathBuf>) {
+    /// Which session is open (see [`Controller::session_no`]) and its file. A result
+    /// prepared for one session is not applied to another.
+    fn session_key(&self) -> (u64, Option<PathBuf>) {
         let c = self.lock();
-        (c.project_shared().id, c.path().map(Path::to_path_buf))
+        (c.session_no(), c.path().map(Path::to_path_buf))
     }
 
     /// Starts looking at the disk for an intent on a helper thread; `poll_prepared`
@@ -1332,7 +1709,7 @@ impl Core {
                 "relinking the file",
                 f.parent().map(Path::to_path_buf),
             ),
-            Intent::SaveAsWith(p, _) => (
+            Intent::SaveAsWith(p, ..) => (
                 "Preparing to save…",
                 "Save As",
                 p.parent().map(Path::to_path_buf),
@@ -1345,7 +1722,7 @@ impl Core {
             Intent::RestoreBackup(f) => (
                 "Restoring the backup…",
                 "restoring the backup",
-                f.parent().map(Path::to_path_buf),
+                f.file().parent().map(Path::to_path_buf),
             ),
             _ => ("Checking files…", "updating the audio files", None),
         };
@@ -1360,28 +1737,46 @@ impl Core {
                 then: then.clone(),
                 error: None,
                 convert_to_wav: *wav,
+                agreed: self.create_agreement(then),
             }),
             _ => None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctrl, repaint) = (self.ctrl.clone(), self.repaint.clone());
-        let delay = self.prepare_delay;
+        let (delay, session) = (self.prepare_delay, key.0);
+        let unasked = is_unasked(&intent);
+        let changes = changes_session(&intent);
+        let edits = self.lock().edit_count();
+        #[cfg(test)]
+        let gate = self.prepare_gate.take();
         let spawned = std::thread::Builder::new()
             .name("bubble-prepare".into())
             .spawn(move || {
                 std::thread::sleep(delay);
                 test_prepare_delay();
-                let prepared = Core::prepare(&ctrl, &intent);
+                #[cfg(test)]
+                if let Some((go, _)) = &gate {
+                    let _ = go.recv_timeout(Duration::from_secs(20));
+                }
+                let prepared = Core::prepare(&ctrl, session, &intent);
                 // Nobody is listening if it was given up on: its answer is ignored.
                 let _ = tx.send((intent, prepared));
+                #[cfg(test)]
+                if let Some((_, looked)) = &gate {
+                    let _ = looked.send(());
+                }
                 repaint();
             });
         match spawned {
             Ok(_) => {
                 self.preparing = Some(Preparing {
                     key,
+                    edits,
+                    jobs: self.jobs_asked,
                     since: Instant::now(),
                     label,
+                    unasked,
+                    changes,
                     action,
                     folder,
                     rx,
@@ -1391,7 +1786,7 @@ impl Core {
                 // Not applied: the disk is not looked at on this thread instead.
                 crate::log::info(&format!("could not start a file check ({e}); dropped"));
                 let why = format!("BubbleWorks could not start {action}.");
-                self.dropped(why.clone());
+                self.dropped(session, unasked, why.clone());
                 if let Some(ns) = new_session {
                     self.prompts.new_session = Some(NewSession {
                         error: Some(why),
@@ -1402,14 +1797,43 @@ impl Core {
         }
     }
 
-    /// An intent that will not be applied. A Save As that is dropped also drops what
+    /// An intent for session number `session` that will not be applied. A Save As that is dropped also drops what
     /// was to follow it (quit, open another session), so a later, unrelated save does
     /// not do it. `why` is shown to the user.
-    fn dropped(&mut self, why: String) {
-        // Nothing may follow a save that is missing an edit: not a quit, not opening
-        // another session. The error stays up for the user to read.
-        self.after_save = None;
-        self.prompts.error = Some(why);
+    fn dropped(&mut self, session: u64, unasked: bool, why: String) {
+        self.nothing_follows(session);
+        if self.lock().session_no() == session {
+            // The error stays up for the user to read.
+            self.prompts.error = Some(why);
+        } else if unasked {
+            self.look_over_again();
+        } else {
+            self.hold_dropped(why);
+        }
+    }
+
+    /// Work Bubble does by itself was dropped with its session: nothing to say, but the
+    /// session open now is looked over for the same.
+    fn look_over_again(&mut self) {
+        self.want_collect = true;
+        self.want_wav_check(false);
+    }
+
+    /// As [`Core::dropped`], for work whose session has been replaced.
+    pub(super) fn dropped_with_session(&mut self, session: u64, what: &str) {
+        self.nothing_follows(session);
+        self.hold_dropped(format!("The session changed; {what}."));
+    }
+
+    /// Says that work for a session no longer open was not done. Nobody is waiting for it
+    /// any more and a tile may be playing by now, so it is in the alerts until a
+    /// quiet moment. Said once, however many edits it was.
+    pub(super) fn hold_dropped(&mut self, why: String) {
+        let said = self.prompts.held.as_ref().is_some_and(|(_, full)| full.contains(&why));
+        if !said {
+            let short = why.lines().next().unwrap_or_default().trim_end_matches(['.', ':']);
+            self.hold_error(short, why.clone());
+        }
     }
 
     /// What the interface is waiting on the disk for, once it has taken long enough
@@ -1419,6 +1843,17 @@ impl Core {
             .as_ref()
             .filter(|p| p.since.elapsed() >= PREPARE_SHOWN_AFTER)
             .map(|p| p.label)
+    }
+
+    /// The clipboard's cart for a paste. A cut cart's triggers stay with it until a tile
+    /// has them: a paste may have to wait for a session's folder, and come to nothing.
+    pub fn paste_clip(&self) -> Option<CartClip> {
+        self.clipboard.clone()
+    }
+
+    /// Whether Paste tile has something to paste here (see [`Controller::can_paste`]).
+    pub fn can_paste_tile(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|clip| self.lock().can_paste(clip))
     }
 
     /// Whether files are being looked at on the helper thread (or intents wait for it).
@@ -1436,6 +1871,9 @@ impl Core {
             }
             return;
         };
+        if self.can_come_back(p.key.0) {
+            return;
+        }
         let (intent, prepared) = match p.rx.try_recv() {
             Ok(done) => done,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1444,40 +1882,84 @@ impl Core {
                 }
                 // Stuck on a folder that does not answer: given up on, so the line
                 // moves. Its answer, if it ever comes, is ignored.
+                let (session, unasked) = (p.key.0, p.unasked);
                 let (action, folder) = (p.action, p.folder.clone());
                 crate::log::info(&format!("gave up on {action} in {folder} (no answer)"));
                 self.preparing = None;
-                self.dropped(format!("Couldn't reach {folder}; {action} was not done."));
+                let why = format!("Couldn't reach {folder}; {action} was not done.");
+                self.dropped(session, unasked, why);
                 self.drain_waiting();
                 return;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                let action = p.action;
+                let (session, unasked, action) = (p.key.0, p.unasked, p.action);
                 crate::log::info("a file check ended without a result; dropped");
                 self.preparing = None;
-                self.dropped(format!("BubbleWorks could not finish {action}."));
+                self.dropped(session, unasked, format!("BubbleWorks could not finish {action}."));
                 self.drain_waiting();
                 return;
             }
         };
-        let (key, action) = (p.key.clone(), p.action);
+        let (key, action, edits, jobs) = (p.key.clone(), p.action, p.edits, p.jobs);
         self.preparing = None;
-        if self.session_key() == key {
-            // A backup replaces the session's contents but keeps its id and file, so
-            // the session-changed rule cannot tell: what waited behind it was made for
-            // the session as it was, and is marked as made for one that has gone.
-            let restores = matches!(prepared, Prepared::Restore(Ok(_)));
-            self.apply_intents(vec![(intent, prepared)]);
-            if restores {
-                for w in &mut self.waiting {
-                    w.0 = Uuid::nil();
+        // Files were edited while others were made ready for undo and redo: once more, off
+        // the lock, which triggers need. Not for ever.
+        let done: &[_] = if let Intent::Converted(done, _) = &intent { done } else { &[] };
+        let prepared = match prepared {
+            Some(Prepared::Moves(m))
+                if self.prepared_again < PREPARE_AGAIN
+                    && self.session_key() == key
+                    && !self.lock().still_fits(&m, done) =>
+            {
+                m.free();
+                self.prepared_again += 1;
+                self.start_prepare(intent);
+                return;
+            }
+            p => p,
+        };
+        self.prepared_again = 0;
+        if self.session_key() == key
+            && let Some(again) = prepared.as_ref().and_then(|p| takes_place(&intent, p))
+        {
+            // What was edited while the folder was looked at comes first, and was not
+            // agreed to be lost: asked about again.
+            self.drain_waiting();
+            let edited = {
+                let c = self.lock();
+                c.is_dirty() && c.edit_count() != edits
+            };
+            // Files being copied in too, unless they were already when it was agreed.
+            let dropped = self.jobs_asked != jobs && self.work_coming();
+            if edited || dropped || self.has_unapplied_work() || self.setup_edited() {
+                crate::log::info(&format!("edited meanwhile: {action} is asked about again"));
+                self.ask_again = Some((key.0, AfterSave::Perform(again)));
+                if let Intent::CreateSession(.., AfterCreate::Assign(.., what)) = &intent {
+                    self.not_brought(what);
                 }
+                self.note_session();
+                return;
+            }
+        }
+        if self.session_key() == key {
+            match prepared {
+                Some(prepared) => {
+                    self.edits_before = Some(edits);
+                    self.apply_intents(vec![(intent, prepared)]);
+                    self.edits_before = None;
+                }
+                // Looked while a session was loading that was then cancelled: again.
+                None => self.start_prepare(intent),
             }
         } else {
             // Another session was opened or this one closed meanwhile: its answer is
             // for files of a session that is no longer there.
             crate::log::info("a file check finished after the session changed; dropped");
-            self.dropped(format!("The session changed; {action} was not done."));
+            if is_unasked(&intent) {
+                self.look_over_again();
+            } else {
+                self.dropped_with_session(key.0, &format!("{action} was not done"));
+            }
         }
         self.drain_waiting();
         self.note_session();
@@ -1485,17 +1967,31 @@ impl Core {
 
     /// Applies the waiting intents in order, up to the next one that needs the disk
     /// (which goes to the helper thread, the rest staying behind it). Ones made for a
-    /// session that has since gone are dropped.
+    /// session that has since gone are dropped, once it cannot come back.
     fn drain_waiting(&mut self) {
         while self.preparing.is_none() {
-            let Some((session, intent)) = self.waiting.pop_front() else {
+            let Some(first) = self.waiting.front() else {
+                break;
+            };
+            // Files are not added while unused ones are being moved to the Recycle Bin (one
+            // could be the file being added): it waits for the move.
+            let session = first.session;
+            if self.can_come_back(session)
+                || self.session_key().0 == session
+                    && needs_disk(&first.intent)
+                    && self.cleanup.moving()
+            {
+                break;
+            }
+            let Some(Waiting { mut intent, pages, tile, .. }) = self.waiting.pop_front() else {
                 break;
             };
             if self.session_key().0 != session {
                 crate::log::info("an intent waited while the session changed; dropped");
-                // A key that waited to be learned is not an edit; anything else is.
-                if !matches!(intent, Intent::Input(_)) {
-                    self.dropped("The session changed; an edit was not done.".into());
+                if is_unasked(&intent) {
+                    self.look_over_again();
+                } else {
+                    self.dropped_with_session(session, "an edit was not done");
                 }
                 continue;
             }
@@ -1503,18 +1999,48 @@ impl Core {
             if matches!(intent, Intent::Input(_)) && self.lock().learning().is_none() {
                 continue;
             }
+            if let (Intent::AssignFiles(p, r, c, _), Some(tile)) = (&mut intent, &tile) {
+                // As for files that were copied meanwhile.
+                let Some(now) = self.place_of(tile, false) else { continue };
+                (*p, *r, *c) = now;
+            } else if !self.find_places(&mut intent, &pages, tile.and_then(|t| t.cart)) {
+                crate::log::info("an edit waited while its page or tile went; dropped");
+                continue;
+            }
             if needs_disk(&intent) {
-                // Files are not added while unused ones are being moved to the Recycle
-                // Bin (one could be the file being added): it waits for the move.
-                if self.cleanup.moving() {
-                    self.waiting.push_front((session, intent));
-                    break;
-                }
                 self.start_prepare(intent);
             } else {
                 self.apply_intents(vec![(intent, Prepared::Nothing)]);
             }
         }
+    }
+
+    /// Puts an edit at the end of the line.
+    pub(super) fn wait_in_line(&mut self, mut intent: Intent) {
+        let session = self.session_key().0;
+        let pages = {
+            let c = self.lock();
+            let page = |p: &mut usize| c.project().pages.get(*p).map(|page| page.id);
+            page_places(&mut intent).into_iter().map(page).collect()
+        };
+        let tile = tile_place(&mut intent).map(|(p, r, c)| (*p, *r, *c));
+        let tile = tile.and_then(|(p, r, c)| self.tile_at(p, r, c));
+        self.waiting.push_back(Waiting { session, intent, pages, tile });
+    }
+
+    /// Has an edit that waited go by where its `pages` and its tile are now. False if one has
+    /// gone.
+    fn find_places(&self, intent: &mut Intent, pages: &[Option<Uuid>], tile: Option<Uuid>) -> bool {
+        let c = self.lock();
+        // A tile may have gone to another page, so its own page does not matter.
+        let from = usize::from(tile.is_some());
+        let found = page_places(intent).into_iter().zip(pages).skip(from).all(|(place, page)| {
+            page.is_none_or(|id| place_of_page(&c, id).map(|now| *place = now).is_some())
+        });
+        let (Some(id), Some((p, r, col))) = (tile, tile_place(intent)) else { return found };
+        let Some(now) = c.project().cart_position(id) else { return false };
+        (*p, *r, *col) = now;
+        found
     }
 
     /// Whether edits are still on their way in (a disk check under way or intents
@@ -1523,10 +2049,29 @@ impl Core {
         self.preparing.is_some() || !self.waiting.is_empty()
     }
 
+    /// Whether session number `session` was just replaced by one still loading, so that
+    /// Cancel would bring it back. Work done for it is kept until that is settled.
+    pub(super) fn can_come_back(&self, session: u64) -> bool {
+        self.loading_since.is_some()
+            && self
+                .revert
+                .as_ref()
+                .is_some_and(|r| r.history.session_no() == session)
+    }
+
+    /// Whether the next work in line waits for a load to end or be cancelled.
+    fn waits_for_load(&self) -> bool {
+        match &self.preparing {
+            Some(p) => self.can_come_back(p.key.0),
+            None => self.waiting.front().is_some_and(|w| self.can_come_back(w.session)),
+        }
+    }
+
     /// Runs the waiting work to the end, for tests and for quitting. Real use polls.
+    /// Work that waits for a load is left: nothing here ends the load.
     pub fn settle(&mut self, limit: Duration) {
         let t = Instant::now();
-        while (self.preparing.is_some() || !self.waiting.is_empty()) && t.elapsed() < limit {
+        while self.has_unapplied_work() && !self.waits_for_load() && t.elapsed() < limit {
             // Edits held for a move to the Recycle Bin go on once it is done.
             if self.cleanup.moving() {
                 self.poll_unused(false);
@@ -1553,8 +2098,7 @@ impl Core {
                 self.lock().learning().is_some()
             };
             if learned_key {
-                let session = self.session_key().0;
-                self.waiting.push_back((session, intent));
+                self.wait_in_line(intent);
             } else if is_live(&intent)
                 || (self.preparing.is_none() && self.waiting.is_empty() && !needs_disk(&intent))
             {
@@ -1564,7 +2108,7 @@ impl Core {
                     intent,
                     Intent::CancelLearn | Intent::LearnDefault(..) | Intent::LearnOutro(..)
                 ) {
-                    self.waiting.retain(|(_, i)| !matches!(i, Intent::Input(_)));
+                    self.waiting.retain(|w| !matches!(w.intent, Intent::Input(_)));
                 }
                 ready.push((intent, Prepared::Nothing));
             } else if self.preparing.is_none() && self.waiting.is_empty() && !self.cleanup.moving() {
@@ -1572,8 +2116,8 @@ impl Core {
                 self.apply_intents(std::mem::take(&mut ready));
                 self.start_prepare(intent);
             } else {
-                let session = self.session_key().0;
-                self.waiting.push_back((session, intent));
+                self.apply_intents(std::mem::take(&mut ready));
+                self.wait_in_line(intent);
             }
         }
         self.apply_intents(ready);
@@ -1627,8 +2171,20 @@ impl Core {
                         Prepared::Files(f) => f,
                         _ => Vec::new(),
                     };
-                    let errors: Vec<String> = c
-                        .assign_files_prepared(p, r, col, prepared)
+                    let there = c.project().pages.get(p).and_then(|g| g.cell(r, col));
+                    let keeps = self.keeps_label.take();
+                    let typed = there.filter(|t| keeps == Some(t.cart.id) && !t.cart.label.is_empty());
+                    let typed = typed.map(|t| (t.cart.id, t.cart.label.clone()));
+                    let files = prepared.len();
+                    let results = c.assign_files_prepared(p, r, col, prepared);
+                    if results.is_empty() && files > 0 {
+                        crate::log::info("files for a page or tile that is not there");
+                        self.not_brought_in(false);
+                    }
+                    if let Some((id, label)) = typed {
+                        c.keep_label(id, label);
+                    }
+                    let errors: Vec<String> = results
                         .into_iter()
                         .filter_map(|r| r.err())
                         .collect();
@@ -1655,13 +2211,40 @@ impl Core {
                     c.move_cell(a, b);
                     Ok(())
                 }
-                Intent::ReplaceCart(cart) => {
-                    let id = cart.id;
-                    c.edit_cart(id, |x| *x = cart);
+                Intent::ReplaceCart(was, now) => {
+                    if now.label != was.label {
+                        self.labels_typed.insert(now.id, self.files_asked);
+                    }
+                    c.replace_cart(&was, *now);
                     Ok(())
                 }
-                Intent::SetGroups(g) => {
-                    c.set_groups(g);
+                Intent::ReplaceCartOf(was, now, file) => {
+                    if now.label != was.label {
+                        self.labels_typed.insert(now.id, self.files_asked);
+                    }
+                    c.replace_cart_of(*was, *now, file.as_deref());
+                    Ok(())
+                }
+                Intent::SetSpeed(id, field) => {
+                    c.edit_cart(id, |x| match field {
+                        SpeedField::Preset(v) => x.speed = v,
+                        SpeedField::SlowDown(ms) => x.slowdown_ms = ms,
+                        SpeedField::SpeedUp(ms) => x.speedup_ms = ms,
+                    });
+                    Ok(())
+                }
+                Intent::RenameGroup(id, name) => {
+                    let mut groups = c.project().groups.clone();
+                    if let Some(g) = groups.iter_mut().find(|g| g.id == id) {
+                        g.name = name;
+                    }
+                    c.set_groups(groups);
+                    Ok(())
+                }
+                Intent::RemoveGroup(id) => {
+                    let mut groups = c.project().groups.clone();
+                    groups.retain(|g| g.id != id);
+                    c.set_groups(groups);
                     Ok(())
                 }
                 Intent::AddGroup => {
@@ -1701,9 +2284,15 @@ impl Core {
                     c.clear_bindings(id, None, true);
                     Ok(())
                 }
-                Intent::Settings(s) => {
-                    let wav_on = s.convert_to_wav && !c.project().settings.convert_to_wav;
-                    c.edit_settings(|x| *x = s);
+                Intent::Setting(edit) => {
+                    let was = &c.project().settings;
+                    let mut s = was.clone();
+                    edit.apply(&mut s);
+                    let wav_on = s.convert_to_wav && !was.convert_to_wav;
+                    // Set to what it is: nothing to undo.
+                    if s != *was {
+                        c.edit_settings(|x| *x = s);
+                    }
                     if wav_on {
                         self.want_wav_check(true);
                     }
@@ -1751,7 +2340,9 @@ impl Core {
                 }
                 Intent::Append(p) => c.append_project(p).map(|first| c.set_current_page(first)),
                 Intent::MovePage(a, b) => {
-                    c.move_page(a, b);
+                    // (Fewer pages than when it was asked for: to the end.)
+                    let last = c.project().pages.len().saturating_sub(1);
+                    c.move_page(a, b.min(last));
                     Ok(())
                 }
                 Intent::ClearPage(p) => {
@@ -1759,16 +2350,39 @@ impl Core {
                     Ok(())
                 }
                 Intent::PastePage(p, clip) => {
+                    if c.paste_needs_folder(clip.carts.iter().map(|(.., cart)| cart)) {
+                        drop(c);
+                        self.bring_in(p, 0, 0, Incoming::Page(Box::new(clip)));
+                        continue;
+                    }
+                    let was = c.project_shared();
                     c.paste_page(p, &clip);
+                    self.check_what_came_back(&was, c.project());
+                    let files = c.take_pasted();
+                    drop(c);
+                    self.copy_pasted(files);
+                    continue;
+                }
+                Intent::Arrived(_) => {
+                    if let Prepared::Arrived(files) = prepared {
+                        c.arrive(files);
+                    }
                     Ok(())
                 }
-                Intent::RenamePage(p, n) => {
-                    c.rename_page(p, &n);
+                // Nothing is done, or said, once the page has gone.
+                Intent::RenamePage(id, n) => {
+                    if let Some(p) = place_of_page(&c, id) {
+                        c.rename_page(p, &n);
+                    }
                     Ok(())
                 }
-                Intent::ResizePage(p, r, col) => {
-                    c.resize_page(p, r, col).map_err(|e| e.to_string())
-                }
+                Intent::ResizePage(id, r, col) => place_of_page(&c, id)
+                    .map_or(Ok(()), |p| {
+                        let was = &c.project().pages[p];
+                        let (r, col) = (r.unwrap_or(was.rows), col.unwrap_or(was.cols));
+                        c.resize_page(p, r, col)
+                    })
+                    .map_err(|e| e.to_string()),
                 Intent::CancelLearn => {
                     c.cancel_learn();
                     c.learn_step(None);
@@ -1786,6 +2400,12 @@ impl Core {
                     c.clear_bindings(id, k, false);
                     Ok(())
                 }
+                Intent::TakeBackFile(s) => {
+                    let was = c.project_shared();
+                    s.take_back_file(&mut c);
+                    self.check_what_came_back(&was, c.project());
+                    Ok(())
+                }
                 Intent::RestoreBindings(id, saved) => {
                     c.restore_bindings(id, &saved);
                     Ok(())
@@ -1801,16 +2421,20 @@ impl Core {
                     self.want_wav_check(false);
                     r
                 }
-                Intent::Retarget(_) => {
+                Intent::Retarget(..) => {
+                    let by_hand = c.changed_by_hand();
                     if let Prepared::Moves(m) = prepared {
-                        c.retarget_prepared(m);
+                        c.collected(m);
                     }
+                    c.changed_by_itself(by_hand);
                     Ok(())
                 }
-                Intent::Converted(done) => {
+                Intent::Converted(done, _) => {
+                    let by_hand = c.changed_by_hand();
                     if let Prepared::Moves(m) = prepared {
                         c.apply_conversions_prepared(&done, m);
                     }
+                    c.changed_by_itself(by_hand);
                     Ok(())
                 }
                 Intent::CreateSession(parent, typed, wav, then) => {
@@ -1826,6 +2450,7 @@ impl Core {
                                 // Opened with the lock held only for this swap; the
                                 // file was already written on the helper thread.
                                 let saved = write_error.is_none();
+                                self.tile_setup = None;
                                 self.lock()
                                     .replace_project(*project, saved.then(|| file.clone()));
                                 self.select = Some(None);
@@ -1842,6 +2467,13 @@ impl Core {
                             self.start_after_create(then, file, name, wav);
                         }
                         Prepared::NewSession(Err(why)) => {
+                            // Its panel comes back: edits made from here on are new ones.
+                            let agreed = self.create_agreement(&then);
+                            // Its panel comes back: files to add still can be, but
+                            // nothing leaves the session after a failure.
+                            if matches!(then, AfterCreate::SaveAs) && !self.assign_follows() {
+                                self.save_as_failed();
+                            }
                             // Back to the New Session dialog, name and location kept,
                             // with the reason said as before.
                             self.prompts.error = Some(format!(
@@ -1853,13 +2485,14 @@ impl Core {
                                 then,
                                 error: Some(why),
                                 convert_to_wav: wav,
+                                agreed,
                             });
                         }
                         _ => self.prompts.error = Some("Could not create the session.".into()),
                     }
                     continue;
                 }
-                Intent::SaveAsWith(p, _) => match match prepared {
+                Intent::SaveAsWith(p, ..) => match match prepared {
                     Prepared::SaveAs(r) => match *r {
                         Ok(done) => Ok(c.finish_save_as_encoded(done)),
                         Err(e) => Err(e),
@@ -1867,11 +2500,10 @@ impl Core {
                     _ => Err(ControlError::Invalid("not prepared".into())),
                 } {
                     Ok(bytes) => {
-                        let then_remove = recovery_dir()
-                            .map(|d| d.join(format!("Untitled-{}.bubble", self.session_id)))
-                            .into_iter()
-                            .collect();
+                        let then_remove = self.earlier_autosaves(&c);
+                        let session = c.session_no();
                         drop(c);
+                        self.save_sent(session, &p);
                         self.writer.submit(WriteJob::Session {
                             path: p.clone(),
                             bytes,
@@ -1882,7 +2514,8 @@ impl Core {
                         continue;
                     }
                     Err(e) => {
-                        self.after_save = None;
+                        let session = c.session_no();
+                        self.nothing_follows(session);
                         Err(e.to_string())
                     }
                 },
@@ -1890,25 +2523,30 @@ impl Core {
                     drop(c);
                     match prepared {
                         Prepared::Restore(Ok((project, found))) => {
+                            self.leave_tile_setup();
                             self.remember_for_revert();
                             self.loading_since = Some(Instant::now());
                             let mut c = self.lock();
                             let path = c.path().map(Path::to_path_buf);
                             // Its files were looked up on the helper thread.
                             c.use_resolved(found);
-                            c.replace_project(*project, path);
+                            let old = c.replace_project(*project, path);
                             c.set_dirty();
                             drop(c);
+                            self.remember_history(old);
+                            // As when a session opens: it may be from before audio from
+                            // elsewhere was copied in.
+                            self.want_collect = true;
                             self.select = Some(None);
-                            crate::log::info(&format!("restored {}", file.display()));
+                            crate::log::info(&format!("restored {}", file.file().display()));
                         }
                         Prepared::Restore(Err(e)) => {
                             self.prompts.error =
-                                Some(format!("Could not restore that backup:\n{e}"));
+                                Some(file.not_restored(jiff::Zoned::now().date(), &e));
                         }
                         _ => {
                             self.prompts.error =
-                                Some("Could not restore that backup:\nnot prepared".into());
+                                Some(file.not_restored(jiff::Zoned::now().date(), "not prepared"));
                         }
                     }
                     continue;
@@ -1971,7 +2609,9 @@ impl Core {
                     Ok(())
                 }
                 Intent::Undo => {
+                    let was = c.project_shared();
                     c.undo();
+                    self.check_what_came_back(&was, c.project());
                     Ok(())
                 }
                 Intent::CloseSession => {
@@ -1979,6 +2619,7 @@ impl Core {
                     let files = self.autosave_files(&c);
                     self.writer.submit(WriteJob::Remove(files));
                     c.replace_project(Controller::new_project("Untitled"), None);
+                    self.tile_setup = None;
                     self.select = Some(None);
                     self.saved_at = None;
                     self.prefs.last_project = None;
@@ -1987,14 +2628,26 @@ impl Core {
                     Ok(())
                 }
                 Intent::Redo => {
+                    let was = c.project_shared();
                     c.redo();
+                    self.check_what_came_back(&was, c.project());
                     Ok(())
                 }
                 Intent::Paste(p, r, col, clip) => {
+                    if c.paste_needs_folder([&clip]) {
+                        drop(c);
+                        self.bring_in(p, r, col, Incoming::Tile(Box::new(clip)));
+                        continue;
+                    }
+                    let was = c.project_shared();
                     if let Some(id) = c.paste_cart(p, r, col, &clip) {
                         self.select = Some(Some(id));
                     }
-                    Ok(())
+                    self.check_what_came_back(&was, c.project());
+                    let files = c.take_pasted();
+                    drop(c);
+                    self.copy_pasted(files);
+                    continue;
                 }
                 Intent::PasteAttrs(from, targets, what) => {
                     c.paste_attributes(&from, &targets, what);
@@ -2004,6 +2657,7 @@ impl Core {
                     Ok((path, project)) => {
                         let then_remove = self.autosave_files(&c);
                         let backups = crate::backups::folder(project.id);
+                        let session = c.session_no();
                         // Turned into text with the lock let go (as autosave is): a
                         // large session takes a while, and a trigger must not wait.
                         drop(c);
@@ -2012,7 +2666,7 @@ impl Core {
                             Err(e) => {
                                 // Not saved after all: the session is unsaved again.
                                 self.lock().save_finished(&path, false);
-                                self.after_save = None;
+                                self.nothing_follows(session);
                                 self.prompts.error = Some(e.to_string());
                                 continue;
                             }
@@ -2024,6 +2678,7 @@ impl Core {
                             });
                         }
                         self.backup_at = Instant::now();
+                        self.save_sent(session, &path);
                         self.writer.submit(WriteJob::Session {
                             path,
                             bytes,
@@ -2032,7 +2687,8 @@ impl Core {
                         continue;
                     }
                     Err(e) => {
-                        self.after_save = None;
+                        let session = c.session_no();
+                        self.nothing_follows(session);
                         Err(e.to_string())
                     }
                 },
@@ -2042,6 +2698,7 @@ impl Core {
                 self.prompts.error = Some(e);
             }
         }
+        self.note_tile_setup();
         if reopen_prefs {
             self.save_prefs();
         }
@@ -2072,15 +2729,59 @@ impl Core {
                 c.is_dirty(),
             )
         };
-        // Copied after the lock is let go.
-        let project = Project::clone(&project);
         self.revert = Some(Revert {
             project,
+            history: Default::default(),
             path,
             dirty,
             saved_at: self.saved_at,
             last_project: self.prefs.last_project.clone(),
         });
+    }
+
+    /// Keeps the undo and redo of the session just replaced with it, for Cancel.
+    fn remember_history(&mut self, old: bubble_control::History) {
+        if let Some(r) = &mut self.revert {
+            r.history = old;
+        }
+    }
+
+    /// The states of a session Cancel would bring back, its undo and redo included: their
+    /// files are still in use.
+    pub(crate) fn revert_projects(&self) -> impl Iterator<Item = &Arc<Project>> {
+        self.revert
+            .iter()
+            .flat_map(|r| std::iter::once(&r.project).chain(r.history.projects()))
+    }
+
+    /// The recovery question answered with Restore: the autosave comes in, unsaved, as the
+    /// session it belongs to (none: untitled).
+    /// The file stays until this is saved, or given up: it is all there is of the work.
+    pub fn recover(&mut self, autosave: &Path, session: Option<PathBuf>) {
+        let untitled = session.is_none();
+        match bubble_project::io::load_kept(autosave) {
+            Ok(p) => {
+                let mut c = self.lock();
+                c.replace_project(p, session.clone());
+                c.set_dirty();
+                if let Some(session) = session {
+                    c.set_autosaved_at(Some((session, autosave.to_path_buf())));
+                } else {
+                    c.set_kept_at(autosave.to_path_buf());
+                }
+                drop(c);
+                // As when a session opens: what Bubble did to the one before is done again.
+                self.want_collect = true;
+                self.want_wav_check(true);
+                if untitled {
+                    self.recovered.push(autosave.to_path_buf());
+                }
+                self.tile_setup = None;
+                self.select = Some(None);
+                self.note_session();
+            }
+            Err(e) => self.prompts.error = Some(format!("Could not restore: {e}")),
+        }
     }
 
     /// Whether a session is on its way in: the loading dialog is up, and input waits.
@@ -2096,7 +2797,12 @@ impl Core {
         if self.reverting {
             return;
         }
-        if self.job.as_ref().is_some_and(|j| j.control.in_bytes) {
+        // An import kept for the session before is not what is loading.
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.control.in_bytes && !self.can_come_back(j.session))
+        {
             self.cancel_job();
         } else if self.opening.take().is_some() {
             crate::log::info("cancelled opening a session");
@@ -2105,11 +2811,15 @@ impl Core {
             self.loading_since = Some(Instant::now());
             self.reverting = true;
             let mut c = self.lock();
-            c.replace_project(r.project, r.path);
+            c.put_back(r.project, r.path, r.history);
             if r.dirty {
                 c.set_dirty();
             }
+            let offered = c.autosaved_at().is_some();
             drop(c);
+            if offered {
+                self.find_recoverable();
+            }
             self.note_session();
             self.saved_at = r.saved_at;
             self.select = Some(None);
@@ -2147,6 +2857,7 @@ impl Core {
             let _ = failed.send(Err(format!("The session could not be opened now ({e}). Try again.")));
         }
         self.opening = Some((path, startup, rx));
+        self.kept_while_opening = false;
     }
 
     pub fn poll_open(&mut self) {
@@ -2156,6 +2867,13 @@ impl Core {
         let Ok(result) = rx.try_recv() else { return };
         let (path, startup) = (path.clone(), *startup);
         self.opening = None;
+        // Edited in Tile setup while it was read: not agreed to be lost.
+        if result.is_ok() && (self.kept_while_opening || self.setup_edited()) {
+            crate::log::info("edited meanwhile: opening the session is asked about again");
+            let session = self.lock().session_no();
+            self.ask_again = Some((session, AfterSave::Perform(PendingAction::Open(path))));
+            return;
+        }
         match result {
             Ok((project, found)) => {
                 crate::log::info(&format!(
@@ -2170,12 +2888,16 @@ impl Core {
                 self.loading_since = Some(Instant::now());
                 self.cloud_checked = None;
                 self.cloud_alerted = false;
+                self.leave_tile_setup();
                 self.remember_for_revert();
-                {
+                let old = {
                     let mut c = self.lock();
                     c.use_resolved(found);
-                    c.replace_project(project, Some(path.clone()));
-                }
+                    let old = c.replace_project(project, Some(path.clone()));
+                    c.set_autosaved_at(None);
+                    old
+                };
+                self.remember_history(old);
                 self.note_session();
                 self.select = Some(None);
                 self.saved_at = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -2196,8 +2918,8 @@ impl Core {
 
     pub fn autosave(&mut self) {
         self.poll_writes();
-        // A write that hangs (network or cloud folder, a lock) is said so on the status
-        // line, without an alert in the middle of a show. Saves and autosaves share a
+        // A write that hangs (network or cloud folder, a lock) is said so in the page
+        // bar's alerts, without an alert box in the middle of a show. Saves and autosaves share a
         // writer, so this covers either.
         if let Some((file, newly)) = self.writer.slow(crate::autosave::SLOW_AFTER) {
             if newly {
@@ -2263,10 +2985,7 @@ impl Core {
             return;
         }
         let project = c.project_shared();
-        let target = match c.path() {
-            Some(p) => Some(autosave_path(p)),
-            None => recovery_dir().map(|d| d.join(format!("Untitled-{}.bubble", self.session_id))),
-        };
+        let target = crate::autosave::target(&c, self.session_id);
         drop(c);
         if let Some(path) = target {
             self.autosave_flight.start();
@@ -2280,13 +2999,55 @@ impl Core {
         self.writer.submit(WriteJob::Remove(files));
     }
 
-    /// Looks for unsaved work left by a previous session.
+    /// "Restore unsaved changes?" answered for `prompts.recover[row]`. Restoring takes the
+    /// open session's place, so unsaved work in that is asked about, as for any change.
+    pub fn answer_recover(&mut self, row: usize, restore: bool, snap: &Snapshot) {
+        if row >= self.prompts.recover.len() {
+            return;
+        }
+        let (file, session) = self.prompts.recover.remove(row);
+        if !restore {
+            crate::log::info(&format!("recovery file discarded: {}", file.display()));
+            self.recovered.push(file.clone());
+            self.writer.submit(WriteJob::Remove(vec![file]));
+        } else if self.setup_edited() {
+            self.setup_first(PendingAction::Recover(file, session));
+        } else if self.unsaved(snap) && !(self.is_open(&session) && self.only_own_changes()) {
+            self.ask_to_save(PendingAction::Recover(file, session));
+        } else {
+            self.recover(&file, session);
+        }
+    }
+
+    fn is_open(&self, session: &Option<PathBuf>) -> bool {
+        session.is_some() && self.lock().path() == session.as_deref()
+    }
+
+    /// Every unsaved change of the open session, those on their way in included, is one
+    /// Bubble made by itself as it opened.
+    fn only_own_changes(&self) -> bool {
+        let (by_hand, session) = {
+            let c = self.lock();
+            (c.changed_by_hand(), c.session_no())
+        };
+        !by_hand
+            && self.preparing.as_ref().is_none_or(|p| p.unasked)
+            && self.waiting.iter().all(|w| is_unasked(&w.intent))
+            && self.job.as_ref().is_none_or(|j| j.unasked || j.session != session)
+            && !self.queued_for(session)
+    }
+
+    /// Looks for unsaved work left by a previous session. From here on the open session is
+    /// not autosaved over what is found beside it.
     pub fn find_recoverable(&mut self) {
         let mut found = Vec::new();
         // The lock is let go before the disk is asked anything.
-        let session = self.lock().path().map(|p| p.to_path_buf());
+        let (session, own) = {
+            let c = self.lock();
+            let own = c.autosaved_at().map(|(_, a)| a.to_path_buf());
+            (c.path().map(|p| p.to_path_buf()), own)
+        };
         if let Some(p) = session {
-            let a = autosave_path(&p);
             // Any autosave still there is offered, whether or not it is newer than the
             // session file. A Save removes the autosaves it replaced (and only those:
             // see `WriteJob::RemoveOlder`), so one that is left holds edits the saved
@@ -2294,9 +3055,12 @@ impl Core {
             // land in a file older than the session file. (The one risk is a leftover
             // of a Save that was cut short before it could remove it: the choice then
             // is Restore or Discard, and nothing is lost either way.)
-            if a.is_file() {
-                found.push((a, Some(p)));
+            let crate::autosave::LeftBehind { files, place } = crate::autosave::left_behind(&p);
+            if let Some(place) = place.filter(|_| own.is_none()) {
+                self.lock().set_autosaved_at(Some((p.clone(), place)));
             }
+            let theirs = files.into_iter().filter(|f| Some(f) != own.as_ref());
+            found.extend(theirs.map(|f| (f, Some(p.clone()))));
         }
         if let Some(d) = recovery_dir()
             && let Ok(rd) = std::fs::read_dir(d)
@@ -2312,7 +3076,58 @@ impl Core {
                 }
             }
         }
+        // Nor what was just given up, which is about to go.
+        let going = self.given_up.as_ref().map(|(_, files)| files);
+        found.retain(|(p, _)| {
+            !self.recovered.contains(p) && !going.is_some_and(|files| files.contains(p))
+        });
+        self.look_at_times(found.iter().map(|(p, _)| p.clone()).collect());
         self.prompts.recover = found;
+    }
+
+    /// Reads when `files` were written, for the question about them. Elsewhere: the
+    /// interface never waits for a disk for it.
+    fn look_at_times(&mut self, files: Vec<PathBuf>) {
+        self.prompts.looking_at_times = None;
+        self.prompts.recover_times.clear();
+        if files.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.repaint.clone();
+        let look = move || {
+            let time = |f: PathBuf| crate::backups::written(&f).map(|t| (f, t));
+            let _ = tx.send(files.into_iter().filter_map(time).collect());
+            wake();
+        };
+        if std::thread::Builder::new().name("unsaved-times".into()).spawn(look).is_ok() {
+            self.prompts.looking_at_times = Some((Instant::now(), rx));
+        }
+    }
+
+    /// Every frame: takes the times once they are there.
+    pub fn poll_recover_times(&mut self) {
+        let Some((_, rx)) = &self.prompts.looking_at_times else { return };
+        match rx.try_recv() {
+            Ok(times) => self.prompts.recover_times = times.into_iter().collect(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => {}
+        }
+        self.prompts.looking_at_times = None;
+    }
+
+    /// Whether the question about unsaved work can be asked: it says when that was written,
+    /// but does not wait long for a slow disk to tell.
+    pub fn recover_ready(&self) -> bool {
+        const LONGEST: Duration = Duration::from_secs(1);
+        let looking = self.prompts.looking_at_times.as_ref();
+        looking.is_none_or(|(since, _)| since.elapsed() >= LONGEST)
+    }
+
+    /// When the unsaved work first asked about was written, if that is known.
+    pub fn recover_time(&self) -> Option<jiff::civil::DateTime> {
+        let (file, _) = self.prompts.recover.first()?;
+        self.prompts.recover_times.get(file).copied()
     }
 
     pub fn save_or_save_as(&mut self, snap: &Snapshot, intents: &mut Vec<Intent>) {
@@ -2323,22 +3138,65 @@ impl Core {
         }
     }
 
+    /// The page at this place, to be found again later.
+    pub fn page_at(&self, page: usize) -> Option<PageAt> {
+        let c = self.lock();
+        let id = c.project().pages.get(page)?.id;
+        Some(PageAt { session: c.session_no(), id })
+    }
+
+    /// Where that page is now, if it is still there.
+    pub fn page_now(&self, at: PageAt) -> Option<usize> {
+        let c = self.lock();
+        if c.session_no() == at.session { place_of_page(&c, at.id) } else { None }
+    }
+
+    /// Where a tile of that session is now, if it is still there.
+    fn tile_now(&self, session: u64, id: Uuid) -> Option<(usize, u16, u16)> {
+        let c = self.lock();
+        if c.session_no() == session { c.project().cart_position(id) } else { None }
+    }
+
+    /// Asks for audio files, or one, for a tile of the page at this place.
+    pub fn ask_for_files(&mut self, page: usize, row: u16, col: u16, many: bool) {
+        let tile = {
+            let c = self.lock();
+            c.project().pages.get(page).and_then(|p| p.cell(row, col)).map(|t| t.cart.id)
+        };
+        if let Some(page) = self.page_at(page) {
+            self.files.request(Purpose::Assign { page, row, col, tile, many });
+        }
+    }
+
     /// Turns finished file dialogs into intents.
     pub fn file_results(&mut self, snap: &Snapshot, intents: &mut Vec<Intent>) {
         for (purpose, paths) in self.files.poll() {
             if paths.is_empty() {
-                // Cancelled: an agreed change ends with its panel.
-                if matches!(purpose, Purpose::Open) {
-                    self.change_agreed = false;
-                }
                 continue;
             }
             match purpose {
-                Purpose::Assign { page, row, col, .. } => {
-                    self.assign_into_session(page, row, col, paths)
+                Purpose::Assign { page, row, col, tile, .. } => {
+                    let place = match (tile, self.page_now(page)) {
+                        (Some(id), _) => self.tile_now(page.session, id).map(Some),
+                        // Another tile may be there by now: it keeps its file.
+                        (None, Some(p)) => {
+                            Some(session::free_place(self.lock().project(), p, row, col))
+                        }
+                        (None, None) => None,
+                    };
+                    match place {
+                        Some(Some((p, r, c))) => self.assign_into_session(p, r, c, paths),
+                        Some(None) => self.page_is_full(),
+                        None => {
+                            crate::log::info("files chosen for a page or tile that has gone");
+                            self.not_brought_in(false);
+                        }
+                    }
                 }
                 Purpose::Relink(a) => intents.push(Intent::Relink(a, paths[0].clone())),
-                Purpose::Open => self.open_any(paths[0].clone(), snap, intents),
+                Purpose::Open(agreed) => {
+                    self.open_chosen(paths[0].clone(), agreed, snap, intents)
+                }
                 Purpose::ChooseFolder => self.set_session_location(paths[0].clone()),
             }
         }
@@ -2348,11 +3206,64 @@ impl Core {
     /// backup) is always asked about first: the save question when there are changes,
     /// otherwise "Close …?". Nothing open, or a change already agreed (a file chosen in
     /// the Open panel that followed the question), goes ahead.
+    ///
+    /// A question owns its action until it is answered: another request never takes its
+    /// place, or the button would do something the question did not say. A named file to
+    /// open waits its turn, wherever it was chosen (Explorer, the Finder, a drop, Open
+    /// Recent); the other choices are refused, being easy to make again.
     pub fn request(&mut self, a: PendingAction, snap: &Snapshot, intents: &mut Vec<Intent>) {
-        if std::mem::take(&mut self.change_agreed) {
+        self.request_agreed(a, None, snap, intents);
+    }
+
+    /// As [`request`](Self::request), for a change that may have been agreed already.
+    pub(super) fn request_agreed(
+        &mut self,
+        a: PendingAction,
+        agreed: Option<Agreement>,
+        snap: &Snapshot,
+        intents: &mut Vec<Intent>,
+    ) {
+        if self.change_coming()
+            || (snap.dirty || session_open(snap)) && self.change_under_way()
+        {
+            match a {
+                PendingAction::Open(p) | PendingAction::Import(p) => self.open_later(p),
+                a => {
+                    if self.after_save.is_some() {
+                        self.refused_saving = Some(Instant::now());
+                    }
+                    crate::log::info(&format!(
+                        "{} not done: another change of session is being asked about or made",
+                        a.name()
+                    ));
+                }
+            }
+            return;
+        }
+        self.newer_choice();
+        if matches!(
+            a,
+            PendingAction::New | PendingAction::Open(_) | PendingAction::Import(_)
+        ) {
+            self.forget_later();
+        }
+        let Some(a) = self.setup_first(a) else { return };
+        if self.still_agreed(agreed) {
             self.perform(a, intents);
-        } else if snap.dirty {
-            self.prompts.confirm_discard = Some(a);
+        } else {
+            self.ask_to_leave(a, snap, intents);
+        }
+    }
+
+    /// What Tile setup's question came before goes on. A file opened meanwhile still waits
+    /// its turn.
+    pub fn after_setup(&mut self, a: PendingAction, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        self.ask_to_leave(a, snap, intents);
+    }
+
+    fn ask_to_leave(&mut self, a: PendingAction, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        if self.unsaved(snap) {
+            self.ask_to_save(a);
         } else if session_open(snap) {
             self.prompts.confirm_change = Some(a);
         } else {
@@ -2360,17 +3271,235 @@ impl Core {
         }
     }
 
-    /// Ends an agreed change that did not happen (its file was imported into the
-    /// session instead, or the question that followed was cancelled).
-    pub fn end_change(&mut self) {
-        self.change_agreed = false;
+    /// The agreement to leave the session as it is now.
+    fn agreement(&self) -> Agreement {
+        // One look at the session at a time: each takes its lock.
+        let coming = self.work_coming();
+        let session = self.session_key();
+        let edits = self.lock().edit_count();
+        Agreement {
+            session,
+            edits,
+            coming,
+        }
     }
 
-    /// As [`request`](Self::request), for a change the person has just chosen in a
-    /// question of its own (Import ▸ New session): only unsaved changes are asked about.
-    pub fn request_chosen(&mut self, a: PendingAction, snap: &Snapshot, intents: &mut Vec<Intent>) {
-        if snap.dirty && !std::mem::take(&mut self.change_agreed) {
-            self.prompts.confirm_discard = Some(a);
+    /// The agreement of a new session's panel that comes back after a failure.
+    fn create_agreement(&self, then: &AfterCreate) -> Option<Agreement> {
+        (!matches!(then, AfterCreate::SaveAs)).then(|| self.agreement())
+    }
+
+    /// Whether leaving the open session now would lose an edit.
+    pub(super) fn edits_to_lose(&self) -> bool {
+        let dirty = self.lock().is_dirty();
+        dirty || self.work_coming()
+    }
+
+    fn still_agreed(&self, agreed: Option<Agreement>) -> bool {
+        agreed.is_some_and(|a| {
+            let now = self.agreement();
+            a.session == now.session && a.edits == now.edits && (a.coming || !now.coming)
+        })
+    }
+
+    /// Another session is on its way in already, its folder or file being looked at, or
+    /// an import that opens one when it is done.
+    fn change_coming(&self) -> bool {
+        self.preparing.as_ref().is_some_and(|p| p.changes)
+            || self.waiting.iter().any(|w| changes_session(&w.intent))
+            || self.job.as_ref().is_some_and(|j| j.opens)
+            || self.queued_opens()
+    }
+
+    /// Edits are on their way into the open session: files being checked, or copied by a
+    /// job. Leaving it now would lose them, so they count as unsaved. A job told to stop
+    /// brings none, and may never end (a share that is gone).
+    pub(super) fn work_coming(&self) -> bool {
+        let session = self.lock().session_no();
+        self.has_unapplied_work()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|j| !j.opens && !j.control.cancelled() && j.session == session)
+            || self.queued_for(session)
+    }
+
+    fn unsaved(&self, snap: &Snapshot) -> bool {
+        snap.dirty || self.work_coming()
+    }
+
+    /// Leaving the session is being asked about, or was agreed and is being done: its file
+    /// is being chosen or named, its save is still being written, or the next session is
+    /// coming in.
+    pub fn change_under_way(&self) -> bool {
+        self.leaving() || self.session_loading()
+    }
+
+    /// As [`Core::change_under_way`], but for a session whose audio is still being loaded.
+    pub(super) fn leaving(&self) -> bool {
+        self.prompts.confirm_discard.is_some()
+            || self.prompts.confirm_change.is_some()
+            || self.prompts.confirm_setup.is_some()
+            || self.prompts.import_choice.is_some()
+            || self.prompts.new_session.is_some()
+            || self.files.choosing_session()
+            || self.after_save.is_some()
+            || self.change_coming()
+    }
+
+    /// A file that only waited for the tiles to stop is not asked about again once it, or
+    /// another session, was chosen by hand.
+    pub(super) fn forget_later(&mut self) {
+        if let Some(old) = self.later.take() {
+            crate::log::info(&format!("{} no longer waits: a later choice", old.display()));
+        }
+    }
+
+    /// Keeps a file to open until the change under way is dealt with: the last one, if
+    /// there are several.
+    pub(super) fn open_later(&mut self, path: PathBuf) {
+        let p = &self.prompts;
+        let after_setup = match &p.confirm_setup {
+            Some(AfterSave::Perform(a)) => Some(a),
+            _ => None,
+        };
+        let asked = [p.confirm_discard.as_ref(), p.confirm_change.as_ref(), after_setup]
+            .into_iter()
+            .flatten()
+            .find_map(|a| match a {
+                PendingAction::Open(p) | PendingAction::Import(p) => Some(p),
+                _ => None,
+            })
+            .or(p.import_choice.as_ref().map(|c| &c.file));
+        if asked.is_some_and(|p| same_file(p, &path)) {
+            // Opened twice: the question on screen is about it already.
+            return;
+        }
+        // Or it is the session coming in.
+        let coming = match &self.opening {
+            Some((p, ..)) => Some(p.clone()),
+            None if self.session_loading() => self.lock().path().map(Path::to_path_buf),
+            None => None,
+        };
+        if coming.is_some_and(|p| same_file(&p, &path)) {
+            return;
+        }
+        crate::log::info(&format!(
+            "{} waits: another change of session is being asked about or made",
+            path.display()
+        ));
+        if let Some(old) = self.later.replace(path)
+            && !self.later.as_ref().is_some_and(|p| same_file(p, &old))
+        {
+            crate::log::info(&format!("{} is not opened: a later file was", old.display()));
+        }
+    }
+
+    /// A file that was not answered about is asked about in its turn, unless a later one is.
+    pub fn offer_again(&mut self, then: AfterSave) {
+        if let AfterSave::Perform(PendingAction::Open(p) | PendingAction::Import(p)) = then {
+            let later = self.later.take();
+            self.open_later(p);
+            if let Some(later) = later {
+                self.open_later(later);
+            }
+        }
+    }
+
+    /// Said for a while after a choice was refused for a save, until that save is done;
+    /// and when it was refused.
+    pub(crate) fn saving_note(&self) -> Option<(&'static str, Instant)> {
+        self.refused_saving
+            .filter(|at| self.after_save.is_some() && at.elapsed() < audio_out::PROBLEM_SHOWN)
+            .map(|at| ("Still saving: choose again when it is done", at))
+    }
+
+    /// What the alerts say of a file that waits only for the tiles to stop. Said once, it
+    /// is said until the file is opened, dropped or asked about: it still waits in the
+    /// short gap between two tiles, and the button must not come and go with each.
+    pub(crate) fn later_note(&self, snap: &Snapshot) -> Option<String> {
+        use bubble_control::CartState as S;
+        let playing = snap
+            .runtime
+            .values()
+            .any(|r| matches!(r.state, S::Playing | S::Stopping));
+        if !(playing || self.alerts.waits_to_open()) || self.change_under_way() {
+            return None;
+        }
+        if self.ask_again.is_some() {
+            return Some(ASKS_AGAIN.into());
+        }
+        let path = self.later.as_ref()?;
+        Some(format!(
+            "\u{201c}{}\u{201d} waits to open until nothing is playing",
+            session::file_name(path)
+        ))
+    }
+
+    /// Opens the file that waited, asking as always, once nothing is left of the change it
+    /// waited for and the interface says it is a quiet moment: its question would lock the
+    /// tiles in the middle of a show. The alerts say it waits. Every frame, with a
+    /// snapshot taken after the last intents were applied.
+    pub fn raise_later(&mut self, quiet: bool, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        if !quiet || self.change_under_way() || self.files.in_progress() {
+            return;
+        }
+        if self.ask_again.is_some() {
+            self.raise_again(snap, intents);
+            return;
+        }
+        if self.later.is_none() || self.has_jobs() || self.has_unapplied_work() {
+            return;
+        }
+        if let Some(path) = self.later.take() {
+            if snap.path.as_deref().is_some_and(|p| same_file(p, &path)) {
+                crate::log::info(&format!("{} is open already", path.display()));
+            } else {
+                self.open_any(path, snap, intents);
+            }
+        }
+    }
+
+    /// File ▸ Restore from Backup ▸ a version: asks about it, or says so if it has gone
+    /// since the menu was made. Never another version. From here on its file is kept.
+    pub fn request_restore(&mut self, file: PathBuf, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        let Some(chosen) = crate::backups::Chosen::new(file) else {
+            return;
+        };
+        // One look in Bubble's own folder on this computer, as when the menu's list is made.
+        let why = if !chosen.is_there() {
+            BACKUP_GONE
+        } else if chosen.file().parent() != crate::backups::folder(snap.project.id).as_deref() {
+            "It belongs to a session that is no longer open."
+        } else {
+            self.request(PendingAction::Restore(chosen), snap, intents);
+            return;
+        };
+        crate::log::info(&format!("not restored: {}: {why}", chosen.file().display()));
+        self.prompts.error = Some(chosen.not_restored(jiff::Zoned::now().date(), why));
+    }
+
+    /// The import question answered with a new session: only unsaved changes are asked
+    /// about, unless that was done before the file was chosen.
+    pub fn import_as_new(
+        &mut self,
+        choice: ImportChoice,
+        snap: &Snapshot,
+        intents: &mut Vec<Intent>,
+    ) {
+        let Some(a) = self.setup_first(PendingAction::Import(choice.file)) else { return };
+        if self.unsaved(snap) && !self.still_agreed(choice.agreed) {
+            self.ask_to_save(a);
+        } else {
+            self.perform(a, intents);
+        }
+    }
+
+    /// "Close …?" was agreed. An edit that came in while it was on screen was not.
+    pub fn close_agreed(&mut self, a: PendingAction, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        let Some(a) = self.setup_first(a) else { return };
+        if self.unsaved(snap) {
+            self.ask_to_save(a);
         } else {
             self.perform(a, intents);
         }
@@ -2378,20 +3507,32 @@ impl Core {
 
     pub fn perform(&mut self, a: PendingAction, intents: &mut Vec<Intent>) {
         match a {
-            PendingAction::New => self.begin_new_session(String::new(), AfterCreate::Empty),
+            PendingAction::New => {
+                let agreed = self.agreement();
+                self.begin_new_session(String::new(), AfterCreate::Empty);
+                if let Some(ns) = &mut self.prompts.new_session {
+                    ns.agreed = Some(agreed);
+                }
+            }
+            PendingAction::Create(ns) => intents.push(ns.intent()),
+            PendingAction::Recover(file, session) => self.recover(&file, session),
             PendingAction::Open(p) => intents.push(Intent::Open(p)),
             PendingAction::Import(p) => {
                 let stem = p
                     .file_stem()
                     .map(|s| s.to_string_lossy().trim_start_matches('~').to_string())
                     .unwrap_or_default();
+                let agreed = self.agreement();
                 self.begin_new_session(stem, AfterCreate::Import(p));
+                if let Some(ns) = &mut self.prompts.new_session {
+                    ns.agreed = Some(agreed);
+                }
             }
             PendingAction::Close => intents.push(Intent::CloseSession),
             PendingAction::Restore(p) => intents.push(Intent::RestoreBackup(p)),
             PendingAction::Browse => {
-                self.change_agreed = true;
-                self.files.request(Purpose::Open);
+                let agreed = self.agreement();
+                self.files.request(Purpose::Open(Some(agreed)));
             }
         }
     }
@@ -2401,6 +3542,14 @@ impl Core {
 /// A session is open, or carts are on the wall (an untitled session).
 fn session_open(snap: &Snapshot) -> bool {
     snap.path.is_some() || snap.project.carts().next().is_some()
+}
+
+/// Whether two paths name one file, without asking the disk. Windows does not tell
+/// capitals apart, and Explorer may give them otherwise than the session was opened with.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || cfg!(windows)
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Keeps the larger peak of each channel per cart.
@@ -2418,7 +3567,64 @@ fn merge_peaks(
 
 #[cfg(test)]
 mod tests {
+    mod alerts;
+    mod clean_up;
+    mod collecting;
+    mod converting;
+    mod leaving;
+    mod pasting;
+    mod settings;
+    mod setup;
+
     use super::*;
+    use crate::autosave::autosave_path;
+    use super::session::JobResult;
+    use crate::backups::Chosen;
+
+    /// Keeps a helper thread waiting while it is held, as a disk that does not answer (but
+    /// never for longer than a test may take). Then it goes on, or panics.
+    #[derive(Clone, Default)]
+    pub(super) struct Hold(Arc<std::sync::atomic::AtomicU8>);
+
+    const HELD: u8 = 1;
+    const BREAKS: u8 = 2;
+
+    impl Hold {
+        pub(super) fn held() -> Self {
+            Hold(Arc::new(HELD.into()))
+        }
+
+        pub(super) fn let_go(&self) {
+            self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        pub(super) fn break_it(&self) {
+            self.0.store(BREAKS, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        pub(super) fn wait(&self) {
+            let t = Instant::now();
+            while self.0.load(std::sync::atomic::Ordering::Relaxed) == HELD
+                && t.elapsed() < Duration::from_secs(60)
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let end = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(end != BREAKS, "as the test asked");
+        }
+    }
+
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Keeps what is logged from here on, for [`logged`]: by other tests too.
+    pub(super) fn keep_log() {
+        crate::log::set_tap(|line| LOGGED.lock().unwrap().push(line.into()));
+    }
+
+    /// How many lines with `what` were logged.
+    pub(super) fn logged(what: &str) -> usize {
+        LOGGED.lock().unwrap().iter().filter(|l| l.contains(what)).count()
+    }
 
     /// A core that keeps its preferences and logs in a throwaway folder, with no audio.
     pub(super) fn core() -> (Core, tempfile::TempDir) {
@@ -2434,7 +3640,10 @@ mod tests {
             d
         });
         let _ = home;
-        (Core::new(Arc::new(|| {})), tempfile::tempdir().unwrap())
+        let mut core = Core::new(Arc::new(|| {}));
+        // The folder is shared: not what another test switched and saved there (B-134).
+        core.prefs = Prefs::default();
+        (core, tempfile::tempdir().unwrap())
     }
 
     /// Outputs on the silent test device, opened.
@@ -2744,15 +3953,108 @@ mod tests {
         let (mut core, dir) = core();
         let file = dir.path().join("a.wav");
         std::fs::write(&file, b"x").unwrap();
-        core.after_save = Some(AfterSave::Quit);
+        core.follow_save(AfterSave::Quit);
         core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![file]), Intent::Save]);
         assert_eq!(core.waiting.len(), 1);
         core.lock()
             .replace_project(Controller::new_project("Other"), None);
         core.settle(Duration::from_secs(5));
         assert!(core.after_save.is_none(), "a later save would quit");
-        assert!(core.prompts.error.is_some(), "the user was not told");
+        assert!(core.prompts.held.is_some(), "the user was not told");
         assert!(!core.has_unapplied_work());
+    }
+
+    #[test]
+    fn work_dropped_from_one_session_leaves_what_follows_a_save_of_the_next() {
+        for way in ["edit", "job", "silent folder"] {
+            let (mut core, dir) = core();
+            let file = dir.path().join("a.wav");
+            std::fs::write(&file, b"x").unwrap();
+            if way == "silent folder" {
+                core.prepare_give_up = Duration::from_millis(20);
+                core.prepare_delay = Duration::from_millis(300);
+            }
+            if way == "job" {
+                core.start_job("Working…".into(), |_| {
+                    JobResult::Merged(Box::new(Controller::new_project("Added")))
+                });
+            } else {
+                core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![file])]);
+            }
+            core.lock()
+                .replace_project(Controller::new_project("Other"), None);
+            // The close that follows a save of the session open now.
+            core.follow_save(AfterSave::Quit);
+            finish_opening(&mut core);
+            assert!(!core.has_unapplied_work());
+            assert!(core.after_save.is_some(), "{way}: Bubble would not close");
+        }
+    }
+
+    #[test]
+    fn a_failure_for_a_session_no_longer_open_waits_for_a_quiet_moment() {
+        for way in ["silent folder", "check died", "job"] {
+            let (mut core, dir) = core();
+            let file = dir.path().join("a.wav");
+            std::fs::write(&file, b"x").unwrap();
+            if way == "job" {
+                core.start_job("Working…".into(), |_| {
+                    JobResult::Failed("Could not do it:\nno room".into())
+                });
+            } else {
+                core.prepare_give_up = Duration::from_millis(20);
+                core.prepare_delay = Duration::from_millis(300);
+                core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![file])]);
+            }
+            if way == "check died" {
+                core.preparing.as_mut().unwrap().rx = std::sync::mpsc::channel().1;
+            }
+            core.lock()
+                .replace_project(Controller::new_project("Other"), None);
+            finish_opening(&mut core);
+            assert!(core.prompts.error.is_none(), "{way}: an alert over the tiles");
+            let (short, full) = core.prompts.held.clone().expect("said");
+            let (s, f) = match way {
+                "silent folder" => ("Couldn't reach ", "adding the files was not done."),
+                "check died" => ("BubbleWorks could not finish adding the files", "files."),
+                _ => ("Could not do it", "Could not do it:\nno room"),
+            };
+            assert!(short.starts_with(s) && !short.contains('\n'), "{way}: {short}");
+            assert!(full.ends_with(f), "{way}: {full}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_of_dropped_work_nobody_asked_for() {
+        // Being checked, waiting in line, and given up on.
+        for way in ["checked", "waiting", "silent folder"] {
+            for converted in [false, true] {
+                let (mut core, dir) = core();
+                let file = dir.path().join("a.wav");
+                std::fs::write(&file, b"x").unwrap();
+                let work = if converted {
+                    Intent::Converted(Vec::new(), now(&core))
+                } else {
+                    Intent::Retarget(vec![(Uuid::new_v4(), file.clone())], now(&core))
+                };
+                core.prepare_delay = Duration::from_millis(100);
+                if way == "silent folder" {
+                    core.prepare_give_up = Duration::from_millis(10);
+                }
+                let mut intents = vec![work];
+                if way == "waiting" {
+                    intents.insert(0, Intent::Retarget(Vec::new(), now(&core)));
+                }
+                core.apply(intents);
+                core.lock()
+                    .replace_project(Controller::new_project("Other"), None);
+                core.settle(Duration::from_secs(5));
+                assert!(!core.has_unapplied_work());
+                assert!(core.prompts.error.is_none(), "{way}: {:?}", core.prompts.error);
+                assert!(core.prompts.held.is_none(), "{way}: {:?}", core.prompts.held);
+                assert!(core.want_collect && core.wav_check == Some(false), "{way}");
+            }
+        }
     }
 
     #[test]
@@ -2836,7 +4138,7 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         core.prepare_give_up = Duration::from_millis(50);
         core.prepare_delay = Duration::from_millis(500);
-        core.after_save = Some(AfterSave::Quit);
+        core.follow_save(AfterSave::Quit);
         core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![file])]);
         core.settle(Duration::from_secs(5));
         assert!(core.after_save.is_none(), "the app would quit without the edit");
@@ -2850,7 +4152,7 @@ mod tests {
         let (mut core, dir) = self::core();
         let file = dir.path().join("b.wav");
         std::fs::write(&file, b"x").unwrap();
-        core.after_save = Some(AfterSave::Quit);
+        core.follow_save(AfterSave::Quit);
         core.apply(vec![
             Intent::AssignFiles(0, 0, 0, vec![file]),
             Intent::AddPage,
@@ -2859,7 +4161,7 @@ mod tests {
             .replace_project(Controller::new_project("Other"), None);
         core.settle(Duration::from_secs(5));
         assert!(core.after_save.is_none());
-        assert!(core.prompts.error.is_some());
+        assert!(core.prompts.held.is_some());
     }
 
     #[test]
@@ -2973,12 +4275,14 @@ mod tests {
         // behind it, in an order that shows if they are shuffled.
         core.prepare_delay = Duration::from_millis(5000);
         let pages = core.lock().project().pages.len();
+        // Each by the place of a page that is not there before the one ahead of it is done.
+        use bubble_project::Control;
         core.apply(vec![
             Intent::AssignFiles(0, 3, 5, vec![wav.clone()]),
             Intent::AddPage,
-            Intent::RenamePage(pages, "first".into()),
+            Intent::CreateControl(pages, 0, 0, Control::StopPage, None),
             Intent::AddPage,
-            Intent::RenamePage(pages + 1, "second".into()),
+            Intent::CreateControl(pages + 1, 0, 0, Control::StopAll, None),
         ]);
         assert!(core.is_preparing());
         assert_eq!(core.waiting.len(), 4);
@@ -3096,8 +4400,8 @@ mod tests {
             let c = core.lock();
             let p = c.project();
             assert_eq!(p.pages.len(), pages + 2);
-            assert_eq!(p.pages[pages].name, "first");
-            assert_eq!(p.pages[pages + 1].name, "second");
+            let made = [pages, pages + 1].map(|n| p.pages[n].cell(0, 0).and_then(|t| t.cart.control));
+            assert_eq!(made, [Some(Control::StopPage), Some(Control::StopAll)]);
             assert!(p.pages[0].cell(3, 5).is_some(), "the files were never assigned");
         }
         core.finish_writes();
@@ -3130,10 +4434,16 @@ mod tests {
         p.asset(id).unwrap().path.clone()
     }
 
+    /// The session as it is, for work on its files that begins now.
+    pub(super) fn now(core: &Core) -> Arc<Project> {
+        core.lock().project_shared()
+    }
+
     /// Runs a Save As through the real intent path (disk check on a helper thread, then
     /// the write on the writer's thread) and takes the result.
     fn save_as_through_core(core: &mut Core, file: &Path, moves: Vec<(Uuid, PathBuf)>) {
-        core.apply(vec![Intent::SaveAsWith(file.to_path_buf(), moves)]);
+        let of = now(core);
+        core.apply(vec![Intent::SaveAsWith(file.to_path_buf(), moves, of)]);
         core.settle(Duration::from_secs(20));
         assert!(!core.has_unapplied_work());
         core.finish_writes();
@@ -3153,7 +4463,7 @@ mod tests {
             let moved = new_dir.join("Audio").join("a.wav");
             std::fs::copy(dir.path().join("Old/Audio/a.wav"), &moved).unwrap();
             let new = new_dir.join("Show2.bubble");
-            core.after_save = Some(AfterSave::Quit);
+            core.follow_save(AfterSave::Quit);
 
             save_as_through_core(&mut core, &new, vec![(a, moved.clone())]);
 
@@ -3190,7 +4500,7 @@ mod tests {
             // A file where the new session's folder would have to be.
             let blocker = dir.path().join("not-a-folder");
             std::fs::write(&blocker, "").unwrap();
-            core.after_save = Some(AfterSave::Quit);
+            core.follow_save(AfterSave::Quit);
 
             save_as_through_core(&mut core, &blocker.join("Show3.bubble"), vec![]);
 
@@ -3211,7 +4521,7 @@ mod tests {
             let (old, [a, _]) = old_session(&core, dir.path());
             let old_bytes = std::fs::read(&old).unwrap();
             let new = dir.path().join("New").join("Show4.bubble");
-            core.after_save = Some(AfterSave::Quit);
+            core.follow_save(AfterSave::Quit);
 
             // The copy the plan counts on was never made.
             let missing = dir.path().join("New/Audio/gone.wav");
@@ -3762,7 +5072,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_made_before_a_new_session_opens_is_dropped_and_said() {
+    fn an_edit_made_before_a_new_session_opens_is_kept_and_asked_about() {
         let (mut core, dir) = core();
         core.prepare_delay = Duration::from_millis(200);
         let fresh = Controller::new_project("x").pages.len();
@@ -3778,10 +5088,10 @@ mod tests {
         // The edit waits behind it, made for the session that is being left.
         assert_eq!(core.waiting.len(), 1);
         core.settle(Duration::from_secs(5));
-        assert_eq!(core.lock().project().name, "Ordered");
-        assert_eq!(page_count(&core), fresh, "the edit landed in the new session");
-        let said = core.prompts.error.clone().unwrap_or_default();
-        assert!(said.contains("edit was not done"), "said: {said}");
+        assert_eq!(core.lock().project().name, "Untitled");
+        assert_eq!(page_count(&core), fresh + 1, "the edit was lost");
+        assert!(core.prompts.error.is_none() && core.prompts.held.is_none());
+        assert!(core.ask_again.is_some(), "nothing would be asked");
         assert!(!core.has_unapplied_work());
     }
 
@@ -3802,9 +5112,9 @@ mod tests {
         assert!(core.lock().path().is_none());
         assert!(
             core.prompts
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("session changed"))
+                .held
+                .as_ref()
+                .is_some_and(|(_, e)| e.contains("session changed"))
         );
         assert!(!core.has_unapplied_work());
     }
@@ -3814,7 +5124,7 @@ mod tests {
         let (mut core, dir) = core();
         core.prepare_give_up = Duration::from_millis(50);
         core.prepare_delay = Duration::from_millis(500);
-        core.after_save = Some(AfterSave::Quit);
+        core.follow_save(AfterSave::Quit);
         core.apply(vec![Intent::CreateSession(
             dir.path().to_path_buf(),
             "Stuck".into(),
@@ -3828,11 +5138,460 @@ mod tests {
         assert!(!core.has_unapplied_work());
     }
 
+    /// As `session_with_a_backup`, with a full list of real backups in the session's own
+    /// folder, oldest first: 30, all of today, each with a different session name.
+    fn session_with_backups(core: &mut Core, dir: &Path) -> Vec<PathBuf> {
+        let mut project = Controller::new_project("Show");
+        let folder = crate::backups::folder(project.id).unwrap();
+        let mut files = Vec::new();
+        for i in 0..30 {
+            files.push(add_backup(&folder, &project, i));
+        }
+        let at = dir.join("show.bubble");
+        bubble_project::io::save(&mut project, &at).unwrap();
+        core.lock().replace_project(project, Some(at));
+        core.backup_versions = crate::backups::versions(&folder);
+        assert_eq!(core.backup_versions.len(), 30);
+        files
+    }
+
+    /// A backup made `minute` minutes into today, named "Version <minute>".
+    fn add_backup(folder: &Path, project: &Project, minute: i8) -> PathBuf {
+        let mut p = project.clone();
+        p.name = format!("Version {minute}");
+        let bytes = bubble_project::io::to_json_string(&p).into_bytes();
+        let time = jiff::Zoned::now().date().at(0, minute, 0, 0);
+        crate::backups::keep(folder, &bytes, time).unwrap();
+        folder.join(format!("{}.bubble", time.strftime("%Y-%m-%d %H-%M-%S")))
+    }
+
+    /// The file behind the backup item with this label in the menus as they are now.
+    fn backup_item(core: &Core, label: &str) -> PathBuf {
+        use crate::menu::{Cmd, Item, MenuState, build};
+        let st = MenuState {
+            edit_mode: true,
+            selected: None,
+            paste_target: None,
+        };
+        let menu = build(core, &core.snapshot(), &st);
+        menu.tops[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Sub { items, .. } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .find_map(|i| match i {
+                Item::Action {
+                    label: l,
+                    cmd: Cmd::RestoreBackup(f),
+                    ..
+                } if l == label => Some(f.clone()),
+                _ => None,
+            })
+            .expect("the backup's item")
+    }
+
+    #[test]
+    fn an_open_recent_item_opens_the_session_it_names() {
+        use crate::menu::{Cmd, Item, MenuState, build, t};
+        let (mut core, _dir) = core();
+        let files = ["/s/a.bubble", "/s/b.bubble"].map(PathBuf::from);
+        core.prefs.recent_projects = files.to_vec();
+        let st = MenuState {
+            edit_mode: false,
+            selected: None,
+            paste_target: None,
+        };
+        let menu = build(&core, &core.snapshot(), &st);
+        let recent = menu.tops[0].items.iter().find_map(|i| match i {
+            Item::Sub { label, items } if *label == t("Open Recent") => Some(items),
+            _ => None,
+        });
+        let recent = recent.expect("Open Recent");
+        assert_eq!(recent.len(), 2);
+        for (item, file) in recent.iter().zip(&files) {
+            let Item::Action { label, cmd, .. } = item else {
+                panic!("not an item");
+            };
+            assert_eq!(*label, file.display().to_string());
+            assert_eq!(*cmd, Cmd::OpenRecent(file.clone()));
+        }
+    }
+
+    #[test]
+    fn a_backup_added_and_the_oldest_removed_since_the_menu_was_made_change_nothing() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        let clicked = backup_item(&core, "00:20 today");
+        assert_eq!(clicked, files[20]);
+        // Before the click: a new version, the oldest gone, and the list read again.
+        let folder = files[0].parent().unwrap().to_path_buf();
+        let project = core.lock().project_shared();
+        add_backup(&folder, &project, 30);
+        core.backup_versions = crate::backups::versions(&folder);
+        assert!(!files[0].exists());
+        assert_ne!(core.backup_versions[9].0, clicked, "the rows did not move");
+
+        let mut intents = Vec::new();
+        let snap = core.snapshot();
+        core.request_restore(clicked, &snap, &mut intents);
+        assert!(intents.is_empty(), "restored without asking");
+        let Some(PendingAction::Restore(chosen)) = core.prompts.confirm_change.take() else {
+            panic!("no question");
+        };
+        let today = jiff::Zoned::now().date();
+        assert_eq!(
+            chosen.question("Show", today),
+            "Replace \u{201c}Show\u{201d} with the backup from 00:20 today?"
+        );
+        core.perform(PendingAction::Restore(chosen), &mut intents);
+        core.apply(intents);
+        core.settle(Duration::from_secs(5));
+        assert!(core.prompts.error.is_none(), "{:?}", core.prompts.error);
+        assert_eq!(core.lock().project().name, "Version 20");
+    }
+
+    #[test]
+    fn a_backup_gone_at_the_click_is_said_and_no_other_is_offered() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        let clicked = backup_item(&core, "00:00 today");
+        let project = core.lock().project_shared();
+        add_backup(files[0].parent().unwrap(), &project, 30);
+        assert!(!clicked.exists());
+        let mut intents = Vec::new();
+        let snap = core.snapshot();
+        core.request_restore(clicked, &snap, &mut intents);
+        assert!(intents.is_empty());
+        assert!(core.prompts.confirm_change.is_none() && core.prompts.confirm_discard.is_none());
+        assert_eq!(
+            core.prompts.error.as_deref(),
+            Some(
+                "Could not restore the backup from 00:00 today:\nIt is no longer there.\n\n\
+                 Your session was not changed."
+            )
+        );
+        assert_eq!(core.lock().project().name, "Show");
+    }
+
+    #[test]
+    fn a_backup_gone_at_the_answer_is_said_and_changes_nothing() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        let mut intents = Vec::new();
+        let snap = core.snapshot();
+        core.request_restore(files[5].clone(), &snap, &mut intents);
+        let action = core.prompts.confirm_change.take().expect("the question");
+        // By hand: Bubble itself keeps it while the question is up.
+        std::fs::remove_file(&files[5]).unwrap();
+        core.perform(action, &mut intents);
+        core.apply(intents);
+        core.settle(Duration::from_secs(5));
+        let said = core.prompts.error.clone().unwrap_or_default();
+        assert!(said.contains("from 00:05 today:\nIt is no longer there."), "said: {said}");
+        assert_eq!(core.lock().project().name, "Show");
+        assert!(!core.lock().is_dirty());
+    }
+
+    #[test]
+    fn the_oldest_backup_survives_the_save_made_before_restoring_it() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        core.apply(vec![Intent::AddPage]);
+        let mut intents = Vec::new();
+        let snap = core.snapshot();
+        assert!(snap.dirty);
+        core.request_restore(files[0].clone(), &snap, &mut intents);
+        let action = core.prompts.confirm_discard.take().expect("the save question");
+        // Answered with Save: the save keeps a version of its own, then the restore goes on.
+        core.follow_save(AfterSave::Perform(action));
+        core.apply(vec![Intent::Save]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while core.lock().project().name != "Version 0" && Instant::now() < until {
+            core.poll_writes();
+            core.settle(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core.prompts.error.is_none(), "{:?}", core.prompts.error);
+        assert_eq!(core.lock().project().name, "Version 0");
+        // The changes are in the saved file.
+        let saved = bubble_project::io::load(&dir.path().join("show.bubble")).unwrap();
+        assert_eq!(saved.pages.len(), snap.project.pages.len());
+    }
+
+    #[test]
+    fn a_question_keeps_its_action_and_a_file_opened_meanwhile_is_asked_about_after() {
+        for dirty in [false, true] {
+            let (mut core, dir) = core();
+            let files = session_with_backups(&mut core, dir.path());
+            if dirty {
+                core.apply(vec![Intent::AddPage]);
+            }
+            let snap = core.snapshot();
+            let mut intents = Vec::new();
+            core.request_restore(files[5].clone(), &snap, &mut intents);
+            // Behind the question: two files from Explorer, and every menu choice.
+            let (a, b) = (dir.path().join("a.bubble"), dir.path().join("b.bubble"));
+            core.open_any(a, &snap, &mut intents);
+            core.open_any(b.clone(), &snap, &mut intents);
+            core.request(PendingAction::New, &snap, &mut intents);
+            core.request(PendingAction::Close, &snap, &mut intents);
+            core.request(PendingAction::Browse, &snap, &mut intents);
+            core.request_restore(files[6].clone(), &snap, &mut intents);
+            core.raise_later(true, &snap, &mut intents);
+            assert!(intents.is_empty());
+            let p = &mut core.prompts;
+            assert_eq!(p.confirm_discard.is_some(), dirty);
+            assert_eq!(p.confirm_change.is_some(), !dirty);
+            let asked = p.confirm_discard.take().or(p.confirm_change.take());
+            let Some(PendingAction::Restore(c)) = asked else {
+                panic!("the question's action was replaced");
+            };
+            assert_eq!(c.file(), files[5]);
+            // Cancelled: now the last file, with a question of its own.
+            core.raise_later(true, &snap, &mut intents);
+            assert!(intents.is_empty(), "opened without asking");
+            let p = &mut core.prompts;
+            let asked = p.confirm_discard.take().or(p.confirm_change.take());
+            assert!(matches!(asked, Some(PendingAction::Open(f)) if f == b));
+            // Once only.
+            core.raise_later(true, &snap, &mut intents);
+            assert!(core.prompts.confirm_discard.is_none() && core.prompts.confirm_change.is_none());
+        }
+    }
+
+    #[test]
+    fn a_file_opened_while_a_restore_is_agreed_waits_for_it_and_its_save() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        core.apply(vec![Intent::AddPage]);
+        let snap = core.snapshot();
+        let mut intents = Vec::new();
+        core.request_restore(files[5].clone(), &snap, &mut intents);
+        let action = core.prompts.confirm_discard.take().expect("the save question");
+        core.follow_save(AfterSave::Perform(action));
+        core.apply(vec![Intent::Save]);
+        // The save is not done yet: no question about the session that is being left. A
+        // menu choice is refused, and the alerts say why.
+        assert!(core.saving_note().is_none());
+        let snap = core.snapshot();
+        core.request(PendingAction::Close, &snap, &mut intents);
+        let (note, _) = core.saving_note().expect("a note");
+        assert!(core.problems(&snap).iter().any(|i| i.text == note));
+        let other = dir.path().join("other.bubble");
+        let snap = core.snapshot();
+        core.open_any(other.clone(), &snap, &mut intents);
+        let until = Instant::now() + Duration::from_secs(10);
+        while core.prompts.confirm_discard.is_none() && Instant::now() < until {
+            assert!(core.prompts.confirm_change.is_none());
+            core.poll_writes();
+            core.settle(Duration::from_secs(5));
+            // What the interface does once the restored session's audio is in.
+            if core.lock().project().name == "Version 5" {
+                core.loading_since = None;
+            }
+            let snap = core.snapshot();
+            core.raise_later(true, &snap, &mut intents);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(core.lock().project().name, "Version 5", "asked before the restore");
+        assert!(core.saving_note().is_none());
+        // The restored session is unsaved, so that is what is asked.
+        assert!(matches!(
+            core.prompts.confirm_discard,
+            Some(PendingAction::Open(ref f)) if *f == other
+        ));
+        assert!(intents.is_empty());
+    }
+
+    /// File ▸ Open… with the session saved, agreed to, and `file` chosen in the panel.
+    fn agree_and_choose(core: &mut Core, file: &Path) {
+        let snap = core.snapshot();
+        let mut intents = Vec::new();
+        core.request(PendingAction::Browse, &snap, &mut intents);
+        let action = core.prompts.confirm_change.take().expect("Close ...?");
+        core.perform(action, &mut intents);
+        core.files.answer(vec![file.to_path_buf()]);
+        core.file_results(&snap, &mut intents);
+        core.apply(intents);
+    }
+
+    #[test]
+    fn an_agreement_ends_with_an_import_that_was_cancelled() {
+        for edited_first in [false, true] {
+            let (mut core, dir) = core();
+            session_with_backups(&mut core, dir.path());
+            agree_and_choose(&mut core, &dir.path().join("a.dta"));
+            let choice = core.prompts.import_choice.take().expect("the import question");
+            if edited_first {
+                // An edit since the agreement: it was not agreed to lose that.
+                core.apply(vec![Intent::AddPage]);
+            }
+            let snap = core.snapshot();
+            let mut intents = Vec::new();
+            core.import_as_new(choice, &snap, &mut intents);
+            assert_eq!(core.prompts.confirm_discard.take().is_some(), edited_first);
+            assert_eq!(core.prompts.new_session.is_some(), !edited_first);
+            // Its Save panel cancelled, then an edit.
+            core.prompts.new_session = None;
+            core.apply(vec![Intent::AddPage]);
+            let snap = core.snapshot();
+            core.request(PendingAction::Close, &snap, &mut intents);
+            assert!(intents.is_empty(), "closed without asking");
+            assert!(matches!(core.prompts.confirm_discard, Some(PendingAction::Close)));
+        }
+    }
+
+    #[test]
+    fn an_agreement_opens_the_file_chosen_and_ends_with_a_cancelled_panel() {
+        let (mut core, dir) = core();
+        session_with_backups(&mut core, dir.path());
+        let snap = core.snapshot();
+        let mut intents = Vec::new();
+        for chosen in [None, Some(dir.path().join("b.bubble"))] {
+            core.request(PendingAction::Browse, &snap, &mut intents);
+            let action = core.prompts.confirm_change.take().expect("asked each time");
+            core.perform(action, &mut intents);
+            core.files.answer(chosen.clone().into_iter().collect());
+            core.file_results(&snap, &mut intents);
+            assert!(core.prompts.confirm_change.is_none());
+            match &chosen {
+                None => assert!(intents.is_empty()),
+                Some(f) => assert!(matches!(&intents[..], [Intent::Open(p)] if p == f)),
+            }
+        }
+    }
+
+    #[test]
+    fn another_request_does_not_use_the_open_panels_agreement() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        let snap = core.snapshot();
+        let mut intents = Vec::new();
+        core.request(PendingAction::Browse, &snap, &mut intents);
+        let action = core.prompts.confirm_change.take().unwrap();
+        core.perform(action, &mut intents);
+        // The panel is up: a restore is refused, a file from Explorer waits.
+        core.request_restore(files[5].clone(), &snap, &mut intents);
+        let other = dir.path().join("other.bubble");
+        core.open_any(other.clone(), &snap, &mut intents);
+        core.raise_later(true, &snap, &mut intents);
+        assert!(intents.is_empty() && core.prompts.confirm_change.is_none());
+        // The panel cancelled: the file has its own question.
+        core.files.answer(Vec::new());
+        core.file_results(&snap, &mut intents);
+        core.raise_later(true, &snap, &mut intents);
+        assert!(intents.is_empty(), "opened without asking");
+        assert!(matches!(
+            &core.prompts.confirm_change,
+            Some(PendingAction::Open(f)) if *f == other
+        ));
+    }
+
+    #[test]
+    fn a_session_opened_during_the_import_question_waits() {
+        let (mut core, dir) = core();
+        session_with_backups(&mut core, dir.path());
+        let a = dir.path().join("a.dta");
+        agree_and_choose(&mut core, &a);
+        let snap = core.snapshot();
+        let mut intents = Vec::new();
+        core.open_any(dir.path().join("b.bubble"), &snap, &mut intents);
+        assert!(intents.is_empty(), "opened behind the import question");
+        assert!(core.prompts.confirm_change.is_none());
+        assert_eq!(core.prompts.import_choice.map(|c| c.file), Some(a));
+    }
+
+    #[test]
+    fn a_session_opened_again_while_it_loads_is_not_asked_about() {
+        let (mut core, dir) = core();
+        session_with_backups(&mut core, dir.path());
+        let x = dir.path().join("x.bubble");
+        bubble_project::io::save(&mut Controller::new_project("X"), &x).unwrap();
+        let mut intents = Vec::new();
+        core.apply(vec![Intent::Open(x.clone())]);
+        // Again while its file is read, and again while its audio comes in.
+        let snap = core.snapshot();
+        core.open_any(x.clone(), &snap, &mut intents);
+        assert!(core.later.is_none());
+        let until = Instant::now() + Duration::from_secs(10);
+        while core.opening.is_some() && Instant::now() < until {
+            core.poll_open();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(core.session_loading());
+        let snap = core.snapshot();
+        core.open_any(x.clone(), &snap, &mut intents);
+        assert!(core.later.is_none());
+        // One kept from before it was open goes too.
+        core.later = Some(x);
+        core.loading_since = None;
+        core.raise_later(true, &snap, &mut intents);
+        assert!(core.later.is_none() && intents.is_empty());
+        assert!(core.prompts.confirm_change.is_none() && core.prompts.confirm_discard.is_none());
+    }
+
+    #[test]
+    fn a_kept_file_waits_for_a_quiet_moment_and_the_status_line_says_so() {
+        let (mut core, dir) = core();
+        session_with_backups(&mut core, dir.path());
+        let mut snap = core.snapshot();
+        let mut intents = Vec::new();
+        core.request(PendingAction::Close, &snap, &mut intents);
+        core.open_any(dir.path().join("b.bubble"), &snap, &mut intents);
+        let playing = bubble_control::CartRuntime {
+            state: bubble_control::CartState::Playing,
+            ..Default::default()
+        };
+        snap.runtime.insert(Uuid::new_v4(), playing);
+        assert_eq!(core.later_note(&snap), None, "a question is up");
+        core.prompts.confirm_change = None;
+        core.raise_later(false, &snap, &mut intents);
+        assert!(core.prompts.confirm_change.is_none() && intents.is_empty());
+        let note = "\u{201c}b.bubble\u{201d} waits to open until nothing is playing";
+        assert!(core.problems(&snap).iter().any(|i| i.text == note));
+        snap.runtime.clear();
+        assert_eq!(core.later_note(&snap), None);
+        core.raise_later(true, &snap, &mut intents);
+        assert!(core.prompts.confirm_change.is_some());
+    }
+
+    #[test]
+    fn an_import_question_keeps_its_file() {
+        let (mut core, dir) = core();
+        session_with_backups(&mut core, dir.path());
+        let snap = core.snapshot();
+        let mut intents = Vec::new();
+        let (a, b) = (dir.path().join("a.dta"), dir.path().join("b.dta"));
+        core.open_any(a.clone(), &snap, &mut intents);
+        core.open_any(b.clone(), &snap, &mut intents);
+        // The same file again is no news.
+        core.open_any(a.clone(), &snap, &mut intents);
+        assert_eq!(core.prompts.import_choice.take().map(|c| c.file), Some(a));
+        core.raise_later(true, &snap, &mut intents);
+        assert_eq!(core.prompts.import_choice.map(|c| c.file), Some(b));
+    }
+
+    #[test]
+    fn a_backup_of_another_session_is_not_restored() {
+        let (mut core, dir) = core();
+        let files = session_with_backups(&mut core, dir.path());
+        core.lock()
+            .replace_project(Controller::new_project("Other"), None);
+        let mut intents = Vec::new();
+        let snap = core.snapshot();
+        core.request_restore(files[5].clone(), &snap, &mut intents);
+        assert!(intents.is_empty() && core.prompts.confirm_change.is_none());
+        assert!(core.prompts.error.is_some());
+    }
+
     /// Opens a session saved at `dir/a.bubble` that has been edited since a backup of it
     /// was kept (one page more). Returns the backup's file and its page count.
-    fn session_with_a_backup(core: &mut Core, dir: &Path) -> (PathBuf, usize) {
+    fn session_with_a_backup(core: &mut Core, dir: &Path) -> (Chosen, usize) {
         core.apply(vec![Intent::AddPage]);
-        let backup = dir.join("backup.bubble");
+        let backup = dir.join("2026-04-12 11-27-00.bubble");
         let mut kept = Project::clone(&core.lock().project_shared());
         bubble_project::io::save(&mut kept, &backup).unwrap();
         let kept_pages = kept.pages.len();
@@ -3842,7 +5601,596 @@ mod tests {
         core.lock().replace_project(live, Some(at));
         core.apply(vec![Intent::AddPage]);
         assert_eq!(page_count(core), kept_pages + 1);
-        (backup, kept_pages)
+        (Chosen::new(backup).unwrap(), kept_pages)
+    }
+
+    /// A saved session "Show" with a step to undo (a page) and one to redo (a group).
+    fn session_with_history(core: &mut Core, dir: &Path) -> PathBuf {
+        let at = dir.join("Show.bubble");
+        let mut p = Controller::new_project("Show");
+        bubble_project::io::save(&mut p, &at).unwrap();
+        core.lock().replace_project(p, Some(at.clone()));
+        core.apply(vec![Intent::AddPage, Intent::AddGroup, Intent::Undo]);
+        let c = core.lock();
+        assert!(c.can_undo() && c.can_redo() && c.is_dirty());
+        drop(c);
+        at
+    }
+
+    /// Whether the menus offer Undo and Redo.
+    fn undo_items(core: &Core) -> [bool; 2] {
+        use crate::menu::{Cmd, Item, MenuState, build};
+        let st = MenuState {
+            edit_mode: true,
+            selected: None,
+            paste_target: None,
+        };
+        let menu = build(core, &core.snapshot(), &st);
+        [Cmd::Undo, Cmd::Redo].map(|wanted| {
+            menu.tops
+                .iter()
+                .flat_map(|t| &t.items)
+                .find_map(|i| match i {
+                    Item::Action { cmd, enabled, .. } if *cmd == wanted => Some(*enabled),
+                    _ => None,
+                })
+                .expect("the item")
+        })
+    }
+
+    /// Lets a session on its way in arrive.
+    fn finish_opening(core: &mut Core) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while (core.opening.is_some() || core.job.is_some()) && Instant::now() < until {
+            let mut intents = Vec::new();
+            core.poll_job(&mut intents);
+            core.apply(intents);
+            core.poll_open();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        core.settle(Duration::from_secs(5));
+        assert!(core.opening.is_none() && core.job.is_none());
+    }
+
+    /// The session on its way in has all its audio.
+    fn loaded(core: &mut Core) {
+        let snap = core.snapshot();
+        core.note_loaded(&snap);
+        assert!(core.loading_since.is_none() && core.revert.is_none());
+    }
+
+    /// Another session takes the open one's place and is still loading its audio.
+    fn start_loading_another(core: &mut Core, dir: &Path) {
+        let other = dir.join("Other.bubble");
+        bubble_project::io::save(&mut Controller::new_project("Other"), &other).unwrap();
+        core.start_open(other, false);
+        let until = Instant::now() + Duration::from_secs(10);
+        while core.opening.is_some() && Instant::now() < until {
+            core.poll_open();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(core.lock().project().name, "Other");
+        assert!(core.session_loading());
+    }
+
+    /// Polls as the interface does, for long enough for any helper thread to answer.
+    fn poll_a_while(core: &mut Core) {
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            core.poll_prepared();
+            let mut intents = Vec::new();
+            core.poll_job(&mut intents);
+            core.apply(intents);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A session with a tile, Tile setup open on it, and its hot key cleared (and its file
+    /// replaced) from there. Returns the tile, its file and its triggers from before.
+    fn session_with_tile_setup(
+        core: &mut Core,
+        dir: &Path,
+        replace: bool,
+    ) -> (Uuid, Uuid, Vec<Uuid>) {
+        session_with_history(core, dir);
+        let files = [dir.join("a.wav"), dir.join("b.wav")];
+        for (frames, f) in [4800, 9600].into_iter().zip(&files) {
+            let sound = crate::testutil::wav_bytes_channels(frames, 48_000, 2);
+            std::fs::write(f, sound).unwrap();
+        }
+        let [a, b] = files;
+        core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![a])]);
+        core.settle(Duration::from_secs(5));
+        let (id, asset) = {
+            let mut c = core.lock();
+            let (id, asset) = {
+                let k = &c.project().carts().next().expect("the tile").1.cart;
+                (k.id, k.asset.expect("its file"))
+            };
+            let key = bubble_project::BindingSource::Key {
+                key: "KeyQ".into(),
+                modifiers: Default::default(),
+            };
+            c.set_binding(id, key, bubble_project::Action::Play);
+            (id, asset)
+        };
+        let keys = triggers(core, id);
+        assert_eq!(keys.len(), 1);
+        core.tile_setup_opened(id);
+        if replace {
+            core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![b])]);
+        }
+        core.apply(vec![Intent::ClearBindings(id, Some(true))]);
+        core.settle(Duration::from_secs(5));
+        let now = core.lock().project().cart(id).unwrap().asset;
+        assert_eq!(now != Some(asset), replace);
+        assert_eq!(core.tile_setup.as_ref().unwrap().replaced(), replace);
+        assert!(triggers(core, id).is_empty());
+        (id, asset, keys)
+    }
+
+    fn triggers(core: &Core, cart: Uuid) -> Vec<Uuid> {
+        core.lock().bindings_for(cart).iter().map(|b| b.id).collect()
+    }
+
+    #[test]
+    fn a_restore_or_open_that_fails_leaves_tile_setup_alone() {
+        for way in ["restore", "silent folder", "open"] {
+            let (mut core, dir) = core();
+            let (id, asset, _) = session_with_tile_setup(&mut core, dir.path(), true);
+            let bad = dir.path().join("2026-04-12 11-28-00.bubble");
+            std::fs::write(&bad, b"this is not a session").unwrap();
+            if way == "silent folder" {
+                core.prepare_give_up = Duration::from_millis(20);
+                core.prepare_delay = Duration::from_millis(300);
+            }
+            core.apply(vec![match way {
+                "open" => Intent::Open(bad),
+                _ => Intent::RestoreBackup(Chosen::new(bad).unwrap()),
+            }]);
+            assert!(core.tile_setup.is_some(), "{way}: closed before it was read");
+            finish_opening(&mut core);
+            assert!(core.prompts.error.is_some(), "{way}");
+            assert!(core.tile_setup.is_some(), "{way}: closed though nothing changed");
+            assert_ne!(core.lock().project().cart(id).unwrap().asset, Some(asset), "{way}");
+            assert!(triggers(&core, id).is_empty(), "{way}");
+        }
+    }
+
+    #[test]
+    fn a_session_coming_in_takes_back_what_tile_setup_changed() {
+        // With only a trigger changed, no undo of the file brings it back as well.
+        for (way, replace) in
+            [("restore", true), ("open", true), ("restore", false), ("open", false)]
+        {
+            let (mut core, dir) = core();
+            let (id, asset, keys) = session_with_tile_setup(&mut core, dir.path(), replace);
+            let other = dir.path().join("2026-04-12 11-27-00.bubble");
+            bubble_project::io::save(&mut Controller::new_project("Other"), &other).unwrap();
+            core.apply(vec![match way {
+                "open" => Intent::Open(other),
+                _ => Intent::RestoreBackup(Chosen::new(other).unwrap()),
+            }]);
+            finish_opening(&mut core);
+            assert_eq!(core.lock().project().name, "Other", "{way}");
+            assert!(core.tile_setup.is_none(), "{way}: the window would stay");
+            core.cancel_load();
+            core.settle(Duration::from_secs(5));
+            assert_eq!(core.lock().project().cart(id).unwrap().asset, Some(asset), "{way}");
+            assert_eq!(triggers(&core, id), keys, "{way}");
+        }
+    }
+
+    #[test]
+    fn typing_in_tile_setup_meanwhile_stops_a_change_that_was_agreed() {
+        for way in ["restore", "save, then close", "save, then quit"] {
+            let (mut core, dir) = core();
+            session_with_tile_setup(&mut core, dir.path(), false);
+            let other = dir.path().join("2026-04-12 11-27-00.bubble");
+            bubble_project::io::save(&mut Controller::new_project("Other"), &other).unwrap();
+            let name = core.lock().project().name.clone();
+            let snap = core.snapshot();
+            let mut intents = Vec::new();
+            match way {
+                "restore" => intents.push(Intent::RestoreBackup(Chosen::new(other).unwrap())),
+                "save, then close" => {
+                    let then = AfterSave::Perform(PendingAction::Close);
+                    core.save_first(then, &snap, &mut intents);
+                }
+                _ => core.save_first(AfterSave::Quit, &snap, &mut intents),
+            }
+            core.apply(intents);
+            core.tile_setup_edited(true);
+            let until = Instant::now() + Duration::from_secs(20);
+            while core.ask_again.is_none() {
+                assert!(Instant::now() < until, "{way}: not asked again");
+                core.poll_writes();
+                core.poll_prepared();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(core.tile_setup.is_some() && !core.quit_after_save, "{way}");
+            assert_eq!(core.lock().project().name, name, "{way}");
+            // Asked again, about what was typed first.
+            let snap = core.snapshot();
+            core.raise_later(true, &snap, &mut Vec::new());
+            let quit = way == "save, then quit";
+            assert_eq!(core.prompts.confirm_setup.is_some(), !quit, "{way}");
+            assert_eq!(core.quit_again, quit, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_trigger_whose_removal_still_waits_for_a_check_is_put_back_too() {
+        let (mut core, dir) = core();
+        let (id, _, _) = session_with_tile_setup(&mut core, dir.path(), false);
+        core.apply(vec![Intent::Undo]);
+        let keys = triggers(&core, id);
+        assert_eq!(keys.len(), 1);
+        core.tile_setup_opened(id);
+        // Its removal waits in line behind files being checked.
+        let (go, wait) = std::sync::mpsc::channel();
+        core.prepare_gate = Some((wait, std::sync::mpsc::channel().0));
+        core.apply(vec![
+            Intent::AssignFiles(0, 0, 1, vec![dir.path().join("b.wav")]),
+            Intent::ClearBindings(id, Some(true)),
+        ]);
+        assert_eq!(core.waiting.len(), 1);
+        start_loading_another(&mut core, dir.path());
+        core.cancel_load();
+        go.send(()).unwrap();
+        core.settle(Duration::from_secs(20));
+        assert!(!core.has_unapplied_work());
+        assert_eq!(core.lock().project().carts().count(), 2, "the check was not done");
+        assert_eq!(triggers(&core, id), keys);
+    }
+
+    #[test]
+    fn a_job_done_while_another_session_loads_waits_for_the_load() {
+        for cancelled in [true, false] {
+            for job in ["merge", "save as"] {
+                let (mut core, dir) = core();
+                let at = session_with_history(&mut core, dir.path());
+                let pages = page_count(&core);
+                let copy = dir.path().join("Copy.bubble");
+                let result = match job {
+                    "merge" => JobResult::Merged(Box::new(Controller::new_project("Added"))),
+                    _ => JobResult::SavedAs(copy.clone(), Vec::new(), Vec::new()),
+                };
+                core.start_job("Working…".into(), move |_| result);
+                start_loading_another(&mut core, dir.path());
+                poll_a_while(&mut core);
+                assert!(core.job.is_some(), "{job}: not kept");
+                assert!(core.prompts.error.is_none() && !copy.exists(), "{job}");
+                if cancelled {
+                    core.cancel_load();
+                } else {
+                    loaded(&mut core);
+                }
+                finish_opening(&mut core);
+                core.finish_writes();
+                assert_eq!(copy.exists(), cancelled && job == "save as", "{job}");
+                let c = core.lock();
+                if !cancelled {
+                    assert_eq!(c.project().name, "Other", "{job}");
+                    assert!(!c.can_undo() && !c.is_dirty(), "{job}");
+                } else if job == "merge" {
+                    assert_eq!(c.path(), Some(at.as_path()));
+                    assert_eq!(c.project().pages.len(), pages + 1);
+                } else {
+                    assert_eq!(c.path(), Some(copy.as_path()));
+                    let saved = bubble_project::io::load(&copy).unwrap();
+                    assert_eq!(saved.pages.len(), pages);
+                }
+                drop(c);
+                assert!(core.prompts.error.is_none(), "{job}");
+                assert_eq!(core.prompts.held.is_some(), !cancelled, "{job}");
+            }
+        }
+    }
+
+    #[test]
+    fn audio_added_collected_or_converted_during_a_load_is_there_after_cancel() {
+        for job in ["added", "collected", "converted"] {
+            let (mut core, dir) = core();
+            session_with_history(&mut core, dir.path());
+            let (old, new) = (dir.path().join("old.wav"), dir.path().join("new.wav"));
+            for f in [&old, &new] {
+                std::fs::write(f, crate::testutil::wav_bytes_channels(4800, 48_000, 2)).unwrap();
+            }
+            core.apply(vec![Intent::AssignFiles(0, 0, 0, vec![old])]);
+            core.settle(Duration::from_secs(5));
+            let asset = core.lock().project().assets[0].id;
+            let result = match job {
+                "added" => JobResult::Assign(0, 0, 1, vec![new], Vec::new()),
+                "collected" => JobResult::Collected(vec![(asset, new)], Vec::new()),
+                _ => JobResult::Converted(
+                    vec![bubble_control::Conversion {
+                        asset,
+                        file: new,
+                        from_rate: 48_000,
+                        to_rate: 48_000,
+                    }],
+                    Vec::new(),
+                ),
+            };
+            core.start_job("Working…".into(), move |_| result);
+            start_loading_another(&mut core, dir.path());
+            poll_a_while(&mut core);
+            assert!(core.job.is_some(), "{job}: not kept");
+            assert!(core.lock().project().assets.is_empty(), "{job}: in the wrong session");
+            core.cancel_load();
+            finish_opening(&mut core);
+            let c = core.lock();
+            let tiles = c.project().carts().count();
+            assert_eq!(tiles, if job == "added" { 2 } else { 1 }, "{job}");
+            let paths: Vec<_> = c.project().assets.iter().map(|a| a.path.clone()).collect();
+            assert!(paths.iter().any(|p| p.ends_with("new.wav")), "{job}: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn cancel_stops_the_load_and_not_an_import_kept_for_the_session_before() {
+        let (mut core, dir) = core();
+        session_with_history(&mut core, dir.path());
+        let pages = page_count(&core);
+        core.start_job("Importing…".into(), |_| {
+            JobResult::Merged(Box::new(Controller::new_project("Added")))
+        });
+        core.job.as_mut().unwrap().control.in_bytes = true;
+        start_loading_another(&mut core, dir.path());
+        core.cancel_load();
+        assert_eq!(core.lock().project().name, "Show", "the load went on");
+        assert!(!core.job.as_ref().unwrap().control.cancelled(), "the import was stopped");
+        finish_opening(&mut core);
+        assert_eq!(page_count(&core), pages + 1);
+    }
+
+    #[test]
+    fn several_dropped_edits_are_said_once() {
+        let (mut core, dir) = core();
+        let file = dir.path().join("a.wav");
+        std::fs::write(&file, b"x").unwrap();
+        let mut intents = vec![Intent::AssignFiles(0, 0, 0, vec![file])];
+        intents.extend([Intent::AddPage, Intent::AddPage, Intent::AddPage]);
+        core.apply(intents);
+        core.lock()
+            .replace_project(Controller::new_project("Other"), None);
+        core.settle(Duration::from_secs(5));
+        let full = core.prompts.held.take().expect("said").1;
+        assert_eq!(full.matches("an edit was not done").count(), 1, "{full}");
+    }
+
+    #[test]
+    fn edits_and_a_save_as_on_their_way_wait_for_the_load() {
+        for cancelled in [true, false] {
+            let (mut core, dir) = core();
+            session_with_history(&mut core, dir.path());
+            let id = core.lock().project().id;
+            let pages = page_count(&core);
+            let copy = dir.path().join("Copy.bubble");
+            // The helper looks once the other session is there, and not before.
+            let (go, wait) = std::sync::mpsc::channel();
+            let (tell, looked) = std::sync::mpsc::channel();
+            core.prepare_gate = Some((wait, tell));
+            let of = now(&core);
+            core.apply(vec![
+                Intent::SaveAsWith(copy.clone(), Vec::new(), of),
+                Intent::AddPage,
+            ]);
+            start_loading_another(&mut core, dir.path());
+            go.send(()).unwrap();
+            looked.recv_timeout(Duration::from_secs(20)).expect("the helper never looked");
+            poll_a_while(&mut core);
+            assert!(core.has_unapplied_work(), "not kept");
+            assert!(core.prompts.error.is_none());
+            if cancelled {
+                core.cancel_load();
+            } else {
+                loaded(&mut core);
+            }
+            core.settle(Duration::from_secs(5));
+            core.finish_writes();
+            assert!(!core.has_unapplied_work());
+            assert_eq!(copy.exists(), cancelled);
+            if cancelled {
+                // The copy is of the session it was asked for, not of the one loading.
+                let saved = bubble_project::io::load(&copy).unwrap();
+                assert_eq!((saved.id, saved.pages.len()), (id, pages));
+                assert_eq!(page_count(&core), pages + 1);
+                assert!(core.prompts.error.is_none());
+            } else {
+                assert_eq!(core.lock().project().name, "Other");
+                assert!(!core.lock().can_undo());
+                assert!(core.prompts.error.is_none() && core.prompts.held.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_start_empty_whichever_way_a_session_comes_in() {
+        for way in ["open", "new", "import", "restore", "recover", "close"] {
+            let (mut core, dir) = core();
+            session_with_history(&mut core, dir.path());
+            assert_eq!(undo_items(&core), [true, true], "{way}");
+            let other = dir.path().join("2026-04-12 11-27-00.bubble");
+            bubble_project::io::save(&mut Controller::new_project("Other"), &other).unwrap();
+            match way {
+                "open" => core.apply(vec![Intent::Open(other)]),
+                "new" => core.apply(vec![Intent::CreateSession(
+                    dir.path().to_path_buf(),
+                    "Other".into(),
+                    false,
+                    AfterCreate::Empty,
+                )]),
+                // As an import into a new session ends.
+                "import" => {
+                    core.start_job("Importing…".into(), |_| JobResult::Imported(other, None))
+                }
+                "restore" => core.apply(vec![Intent::RestoreBackup(Chosen::new(other).unwrap())]),
+                "recover" => core.recover(&other, None),
+                _ => core.apply(vec![Intent::CloseSession]),
+            }
+            finish_opening(&mut core);
+            assert!(core.prompts.error.is_none(), "{way}: {:?}", core.prompts.error);
+            let name = core.lock().project().name.clone();
+            assert_eq!(name, if way == "close" { "Untitled" } else { "Other" }, "{way}");
+            assert_eq!(undo_items(&core), [false, false], "{way}");
+            // Asked for all the same (its shortcut): nothing of the old session comes.
+            let dirty = core.lock().is_dirty();
+            core.apply(vec![Intent::Undo, Intent::Redo]);
+            assert_eq!(core.lock().project().name, name, "{way}");
+            assert_eq!(core.lock().is_dirty(), dirty, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_load_leaves_the_session_its_undo_and_redo() {
+        for way in ["reading", "loading", "restoring", "failed"] {
+            let (mut core, dir) = core();
+            let at = session_with_history(&mut core, dir.path());
+            let pages = page_count(&core);
+            let other = dir.path().join("2026-04-12 11-27-00.bubble");
+            bubble_project::io::save(&mut Controller::new_project("Other"), &other).unwrap();
+            match way {
+                "restoring" => {
+                    core.apply(vec![Intent::RestoreBackup(Chosen::new(other).unwrap())]);
+                    core.settle(Duration::from_secs(5));
+                }
+                "failed" => {
+                    std::fs::write(&other, b"not a session").unwrap();
+                    core.apply(vec![Intent::Open(other)]);
+                    finish_opening(&mut core);
+                    assert!(core.prompts.error.is_some());
+                }
+                _ => core.apply(vec![Intent::Open(other)]),
+            }
+            if way == "loading" {
+                finish_opening(&mut core);
+            }
+            if way == "loading" || way == "restoring" {
+                assert_eq!(core.lock().project().name, "Other");
+                assert_eq!(undo_items(&core), [false, false], "{way}");
+                // Its files still count as used: Cancel can bring every state back.
+                assert_eq!(core.revert_projects().count(), 3, "{way}");
+            }
+            if way != "failed" {
+                assert!(core.session_loading(), "{way}");
+                core.cancel_load();
+            }
+            assert_eq!(core.lock().path(), Some(at.as_path()), "{way}");
+            assert_eq!(undo_items(&core), [true, true], "{way}");
+            assert!(core.lock().is_dirty(), "{way}");
+            core.apply(vec![Intent::Undo]);
+            assert_eq!(page_count(&core), pages - 1, "{way}");
+            assert_eq!(core.lock().project().name, "Show", "{way}");
+            assert_eq!(core.revert_projects().count(), 0, "{way}: held for ever");
+        }
+    }
+
+    #[test]
+    fn a_loaded_session_lets_go_of_the_one_before() {
+        let (mut core, dir) = core();
+        session_with_history(&mut core, dir.path());
+        let other = dir.path().join("Other.bubble");
+        bubble_project::io::save(&mut Controller::new_project("Other"), &other).unwrap();
+        core.apply(vec![Intent::Open(other)]);
+        finish_opening(&mut core);
+        assert_eq!(core.revert_projects().count(), 3);
+        let snap = core.snapshot();
+        core.note_loaded(&snap);
+        assert!(!core.session_loading());
+        assert_eq!(core.revert_projects().count(), 0);
+        assert_eq!(core.lock().projects_kept().len(), 1);
+    }
+
+    #[test]
+    fn adding_an_import_to_the_open_session_can_be_undone() {
+        let (mut core, dir) = core();
+        session_with_history(&mut core, dir.path());
+        let (pages, steps) = (page_count(&core), core.lock().undo_len());
+        core.start_job("Importing…".into(), |_| {
+            JobResult::Merged(Box::new(Controller::new_project("Added")))
+        });
+        finish_opening(&mut core);
+        assert_eq!(page_count(&core), pages + 1);
+        assert_eq!(core.lock().undo_len(), steps + 1);
+        core.apply(vec![Intent::Undo]);
+        assert_eq!(page_count(&core), pages);
+    }
+
+    #[test]
+    fn work_made_for_one_session_never_lands_in_the_next() {
+        // Another session, and the same one restored from a backup: its id and file are
+        // the same, so only its number tells.
+        for restored in [false, true] {
+            for job in ["assign", "merge", "save as", "collect", "convert"] {
+                let (mut core, dir) = core();
+                let at = session_with_history(&mut core, dir.path());
+                let file = dir.path().join("a.wav");
+                std::fs::write(&file, b"not really audio").unwrap();
+                let copy = dir.path().join("Copy.bubble");
+                let result = match job {
+                    "assign" => JobResult::Assign(0, 0, 0, vec![file], Vec::new()),
+                    "merge" => JobResult::Merged(Box::new(Controller::new_project("Added"))),
+                    "save as" => JobResult::SavedAs(copy.clone(), Vec::new(), Vec::new()),
+                    "convert" => JobResult::Converted(Vec::new(), vec!["a.mp3: no".into()]),
+                    _ => JobResult::Collected(vec![(Uuid::new_v4(), file)], Vec::new()),
+                };
+                core.start_job("Working…".into(), move |_| result);
+                let next = Project::clone(&core.lock().project_shared());
+                if restored {
+                    core.lock().replace_project(next, Some(at.clone()));
+                } else {
+                    core.lock()
+                        .replace_project(Controller::new_project("Other"), None);
+                }
+                let pages = page_count(&core);
+                finish_opening(&mut core);
+                let c = core.lock();
+                assert!(!c.is_dirty() && !c.can_undo(), "{job}");
+                assert_eq!(c.path(), restored.then_some(at.as_path()), "{job}");
+                assert_eq!(c.project().pages.len(), pages, "{job}");
+                assert_eq!(c.project().carts().count(), 0, "{job}");
+                drop(c);
+                assert!(!copy.exists());
+                let said = core.prompts.error.clone().unwrap_or_default();
+                assert!(said.is_empty(), "an alert over the tiles: {said}");
+                if job == "collect" || job == "convert" {
+                    assert!(core.prompts.held.is_none(), "{job}");
+                    // The session open now is looked over for the same, without asking.
+                    assert_eq!(core.want_collect, job == "collect");
+                    assert_eq!(core.wav_check, (job == "convert").then_some(false));
+                } else {
+                    let why = "The session changed; \u{201c}Working\u{201d} was not finished";
+                    assert_eq!(core.prompts.held, Some((why.into(), format!("{why}."))));
+                    core.release_held();
+                    assert_eq!(core.prompts.error, Some(format!("{why}.")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn files_being_checked_do_not_land_in_the_same_session_recovered() {
+        let (mut core, dir) = core();
+        let at = session_with_history(&mut core, dir.path());
+        let file = dir.path().join("a.wav");
+        std::fs::write(&file, b"not really audio").unwrap();
+        core.prepare_delay = Duration::from_millis(200);
+        core.apply(vec![
+            Intent::AssignFiles(0, 0, 0, vec![file]),
+            Intent::AddPage,
+        ]);
+        let pages = page_count(&core);
+        let autosave = dir.path().join("Show.bubble.autosave");
+        let mut p = Project::clone(&core.lock().project_shared());
+        bubble_project::io::save(&mut p, &autosave).unwrap();
+        core.recover(&autosave, Some(at));
+        core.settle(Duration::from_secs(5));
+        assert!(!cell_made(&core));
+        assert_eq!(page_count(&core), pages);
+        assert!(!core.lock().can_undo());
+        assert!(core.prompts.error.is_none() && core.prompts.held.is_some());
     }
 
     #[test]
@@ -3877,12 +6225,12 @@ mod tests {
     fn a_backup_that_cannot_be_read_says_so_and_leaves_the_session() {
         let (mut core, dir) = core();
         let (_backup, kept_pages) = session_with_a_backup(&mut core, dir.path());
-        let broken = dir.path().join("broken.bubble");
+        let broken = dir.path().join("2026-04-12 11-28-00.bubble");
         std::fs::write(&broken, b"this is not a session").unwrap();
-        core.apply(vec![Intent::RestoreBackup(broken)]);
+        core.apply(vec![Intent::RestoreBackup(Chosen::new(broken).unwrap())]);
         core.settle(Duration::from_secs(5));
         let said = core.prompts.error.clone().unwrap_or_default();
-        assert!(said.starts_with("Could not restore that backup:"), "said: {said}");
+        assert!(said.starts_with("Could not restore the backup from 11:28 "), "said: {said}");
         assert_eq!(page_count(&core), kept_pages + 1);
     }
 
@@ -3898,30 +6246,21 @@ mod tests {
         assert_eq!(core.lock().project().name, "Other", "the stale backup was applied");
         assert!(
             core.prompts
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("session changed"))
+                .held
+                .as_ref()
+                .is_some_and(|(_, e)| e.contains("session changed"))
         );
         assert!(!core.has_unapplied_work());
     }
 
     #[test]
-    fn an_edit_queued_behind_a_restore_is_dropped_and_a_given_up_one_stops_a_quit() {
+    fn a_restore_given_up_on_stops_a_quit() {
         let (mut core, dir) = core();
-        let (backup, kept_pages) = session_with_a_backup(&mut core, dir.path());
-        core.prepare_delay = Duration::from_millis(150);
-        core.apply(vec![Intent::RestoreBackup(backup.clone()), Intent::AddPage]);
-        assert_eq!(core.waiting.len(), 1);
-        core.settle(Duration::from_secs(5));
-        // The backup is in, and the edit made for the session before it is not applied.
-        assert_eq!(page_count(&core), kept_pages, "the edit landed in the restored session");
-        let said = core.prompts.error.clone().unwrap_or_default();
-        assert!(said.contains("edit was not done"), "said: {said}");
-        core.prompts.error = None;
+        let (backup, _) = session_with_a_backup(&mut core, dir.path());
         // Given up on: the quit that waited on it does not go ahead.
         core.prepare_give_up = Duration::from_millis(50);
         core.prepare_delay = Duration::from_millis(500);
-        core.after_save = Some(AfterSave::Quit);
+        core.follow_save(AfterSave::Quit);
         core.apply(vec![Intent::RestoreBackup(backup)]);
         core.settle(Duration::from_secs(5));
         assert!(core.after_save.is_none(), "the app would quit");

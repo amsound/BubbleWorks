@@ -4,6 +4,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 
 use uuid::Uuid;
 
@@ -67,7 +68,8 @@ impl PasteAttr {
 pub enum Cmd {
     New,
     Open,
-    OpenRecent(usize),
+    /// File ▸ Open Recent ▸ that session's file. Not its row: opening or Save As moves them.
+    OpenRecent(PathBuf),
     /// File ▸ Close Session: an empty cart wall and the start question.
     CloseSession,
     Save,
@@ -127,8 +129,9 @@ pub enum Cmd {
     OutputLevel(i32),
     ProjectSettings,
     RevealSession,
-    /// File ▸ Restore from Backup ▸ that version (see [`Core::backup_versions`]).
-    RestoreBackup(usize),
+    /// File ▸ Restore from Backup ▸ that version's file. Not its row: a new version moves
+    /// every row down (see [`Core::request_restore`]).
+    RestoreBackup(PathBuf),
     /// Settings: whether double-clicking a .bubble file opens Bubble.
     OpenBubbleFiles,
     CopyPage,
@@ -224,6 +227,31 @@ impl Menu {
         self.hash(&mut h);
         h.finish()
     }
+
+    /// Changes when an item comes, goes or moves, or has another title or command; not
+    /// for one turned on or off, or its mark.
+    pub fn layout(&self) -> u64 {
+        fn walk(items: &[Item], h: &mut DefaultHasher) {
+            items.len().hash(h);
+            for it in items {
+                std::mem::discriminant(it).hash(h);
+                match it {
+                    Item::Action { label, cmd, .. } => (label, cmd).hash(h),
+                    Item::Separator => {}
+                    Item::Sub { label, items } => {
+                        label.hash(h);
+                        walk(items, h);
+                    }
+                }
+            }
+        }
+        let mut h = DefaultHasher::new();
+        for top in &self.tops {
+            top.title.hash(&mut h);
+            walk(&top.items, &mut h);
+        }
+        h.finish()
+    }
 }
 
 /// The interface state the menus depend on.
@@ -279,20 +307,22 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
         .prefs
         .recent_projects
         .iter()
-        .enumerate()
-        .map(|(i, p)| Item::action(p.display().to_string(), Cmd::OpenRecent(i)))
+        .map(|p| Item::action(p.display().to_string(), Cmd::OpenRecent(p.clone())))
         .collect();
     let today = jiff::Zoned::now().date();
     let mut backups: Vec<Item> = core
         .backup_versions
         .iter()
-        .enumerate()
-        .map(|(i, (_, time))| {
-            Item::action(crate::backups::label(*time, today), Cmd::RestoreBackup(i))
+        .map(|(file, time)| {
+            Item::action(
+                crate::backups::label(*time, today),
+                Cmd::RestoreBackup(file.clone()),
+            )
         })
         .collect();
     if backups.is_empty() {
-        backups.push(Item::action(t("No backups yet"), Cmd::RestoreBackup(0)).enabled(false));
+        let none = Cmd::RestoreBackup(PathBuf::new());
+        backups.push(Item::action(t("No backups yet"), none).enabled(false));
     }
     let mut file = vec![
         Item::action(t("New Session…"), Cmd::New).accel("CmdOrCtrl+N"),
@@ -355,7 +385,7 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
             .enabled(has_sel),
         Item::action(t("Paste Tile"), Cmd::Paste)
             .accel("CmdOrCtrl+V")
-            .enabled(core.clipboard.is_some() && st.paste_target.is_some()),
+            .enabled(st.paste_target.is_some() && core.can_paste_tile()),
         {
             let can = core.clipboard.is_some() && has_sel;
             let a = |label: &str, what: PasteAttr| {
@@ -455,12 +485,9 @@ pub fn build(core: &Core, snap: &Snapshot, st: &MenuState) -> Menu {
     let audio = vec![
         Item::action(t("Stop All (fade)"), Cmd::StopAll),
         Item::action(t("Stop Page (fade)"), Cmd::StopPage),
-        // ⌘. is the Mac's own "stop"; Windows has no such convention.
-        Item::action(t("Stop All Now"), Cmd::StopAllNow).accel(if cfg!(target_os = "macos") {
-            "CmdOrCtrl+Period"
-        } else {
-            "CmdOrCtrl+Shift+A"
-        }),
+        // The same keys on a Mac (D-90): ⌘. there dismisses the window in front, so it must
+        // never stop a show.
+        Item::action(t("Stop All Now"), Cmd::StopAllNow).accel("CmdOrCtrl+Shift+A"),
         Item::Separator,
         Item::sub(format!("{} ({level:.0} dB)", t("Output Level")), levels),
         Item::Separator,
@@ -603,7 +630,7 @@ pub const APPEARANCES: [(&str, Appearance); 3] = [
 
 /// Settings and preferences a menu command changes directly, for every interface:
 /// returns true when it handled `cmd`. Session settings changes are pushed as an
-/// [`crate::Intent::Settings`].
+/// [`crate::Intent::Setting`].
 pub fn apply_common(
     core: &mut Core,
     cmd: &Cmd,
@@ -611,7 +638,6 @@ pub fn apply_common(
     intents: &mut Vec<crate::Intent>,
 ) -> bool {
     use bubble_project::{MouseMode as M, Scope as S};
-    let mut settings = snap.project.settings.clone();
     match cmd {
         Cmd::MidiPort(name) => core.switch_midi(name),
         Cmd::RescanMidi => {
@@ -620,7 +646,9 @@ pub fn apply_common(
         }
         Cmd::MouseToggle => core.edit_machine(|p| p.mouse_mode = Some(M::Toggle)),
         Cmd::MouseLeftRight => core.edit_machine(|p| p.mouse_mode = Some(M::LeftPlayRightStop)),
-        Cmd::ScopeGlobal => settings.binding_scope = S::Global,
+        Cmd::ScopeGlobal => {
+            intents.push(crate::Intent::Setting(crate::SettingEdit::BindingScope(S::Global)));
+        }
         Cmd::Limiter => {
             let on = !core.prefs.machine().limiter;
             core.edit_machine(|p| p.limiter = Some(on));
@@ -631,7 +659,10 @@ pub fn apply_common(
             core.volume_check_changed();
         }
         Cmd::OutputLevel(db) => core.edit_machine(|p| p.output_level_db = Some(*db as f32)),
-        Cmd::GridSize(r, c) => intents.push(crate::Intent::ResizePage(snap.page, *r, *c)),
+        Cmd::GridSize(r, c) => {
+            let page = snap.project.pages.get(snap.page);
+            intents.extend(page.map(|p| crate::Intent::ResizePage(p.id, Some(*r), Some(*c))));
+        }
         Cmd::BarSize(b) => {
             core.prefs.bar_size = (*b).min(2);
             core.save_prefs();
@@ -650,8 +681,30 @@ pub fn apply_common(
         }
         _ => return false,
     }
-    if settings != snap.project.settings {
-        intents.push(crate::Intent::Settings(settings));
-    }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_layout_changes_with_titles_and_commands_but_not_with_marks() {
+        let menu = |items| Menu {
+            tops: vec![Top {
+                title: "File".into(),
+                items: vec![Item::sub("Backups", items)],
+            }],
+        };
+        let b = |label: &str, file: &str| Item::action(label, Cmd::RestoreBackup(file.into()));
+        let one = menu(vec![b("11:27 today", "a"), b("11:22 today", "b")]);
+        let off = menu(vec![b("11:27 today", "a").enabled(false), b("11:22 today", "b").check(true)]);
+        assert_eq!(one.layout(), off.layout());
+        assert_ne!(one.signature(), off.signature());
+        // As many rows, each moved down; and another file under the same title.
+        let moved = menu(vec![b("11:32 today", "c"), b("11:27 today", "a")]);
+        assert_ne!(one.layout(), moved.layout());
+        let same_minute = menu(vec![b("11:27 today", "c"), b("11:22 today", "b")]);
+        assert_ne!(one.layout(), same_minute.layout());
+    }
 }

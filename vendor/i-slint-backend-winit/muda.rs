@@ -29,7 +29,22 @@ pub struct MudaAdapter {
     // Bubble: the window the menu bar belongs to (Windows), to repaint its frame.
     #[allow(dead_code)]
     hwnd: isize,
+    // Bubble: on a Mac, when a change may be made that has to wait for an open menu to
+    // close (see `put_change_off`), and what is needed to look again.
+    settle: crate::menu_plan::Settle,
+    look_again: i_slint_core::timers::Timer,
+    window_adapter_weak: Weak<WinitWindowAdapter>,
 }
+
+/// Bubble: how many menus of the bar are not the app's own entries: the app menu, first in
+/// the bar and only on a Mac. It is never taken out of the bar or given another title once
+/// it is there: macOS draws it bold by a mark it keeps in place of the menu's title.
+const APP_MENUS: usize = if cfg!(target_os = "macos") { 1 } else { 0 };
+
+/// Bubble: how soon to look again whether an open menu has closed: a little over the wait
+/// after that, so that one more look is enough.
+const LOOK_AGAIN: core::time::Duration =
+    crate::menu_plan::AFTER_CLOSING.saturating_add(core::time::Duration::from_millis(10));
 
 // Bubble: what makes two menus the same layout: kind, depth and shortcut of each entry.
 #[derive(Clone, PartialEq, Eq)]
@@ -203,6 +218,32 @@ fn collect_entries(menu: vtable::VRef<'_, MenuVTable>, out: &mut Vec<(MenuEntry,
     }
 }
 
+// Bubble: menu entries and their depths as `menu_plan` compares them.
+fn rows<'a>(
+    entries: impl Iterator<Item = (&'a MenuEntry, usize)>,
+) -> Vec<crate::menu_plan::Row<'a>> {
+    entries
+        .map(|(e, depth)| crate::menu_plan::Row {
+            title: e.title.as_str(),
+            depth,
+            active: e.enabled && !e.is_separator && !e.has_sub_menu,
+        })
+        .collect()
+}
+
+/// Bubble: whether a menu is held open (Mac): the main run loop is then in its
+/// event-tracking mode. So it is while a window is being resized, which does no harm here.
+fn menu_held_open() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_foundation::NSRunLoop::currentRunLoop()
+            .currentMode()
+            .is_some_and(|m| m.to_string() == "NSEventTrackingRunLoopMode")
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum::EnumString, strum::Display)]
 pub enum MudaType {
     Menubar,
@@ -243,11 +284,11 @@ impl MudaAdapter {
 
         let tracker =
             Some(Box::pin(PropertyTracker::new_with_dirty_handler(MudaPropertyTracker {
-                window_adapter_weak,
+                window_adapter_weak: window_adapter_weak.clone(),
             })));
 
-        let mut s = Self { entries: Default::default(), tracker, menu: None, shape: Vec::new(), handles: Vec::new(), hwnd: 0 };
-        s.rebuild_menu(winit_window, Some(menubar), MudaType::Menubar);
+        let mut s = Self { entries: Default::default(), tracker, menu: None, shape: Vec::new(), handles: Vec::new(), hwnd: 0, settle: Default::default(), look_again: Default::default(), window_adapter_weak };
+        s.rebuild_menu(Some(winit_window), Some(menubar), MudaType::Menubar);
         s
     }
 
@@ -259,8 +300,8 @@ impl MudaAdapter {
     ) -> Option<Self> {
         install_event_handler_if_necessary(proxy);
 
-        let mut s = Self { entries: Default::default(), tracker: None, menu: None, shape: Vec::new(), handles: Vec::new(), hwnd: 0 };
-        s.rebuild_menu(winit_window, Some(context_menu), MudaType::Context);
+        let mut s = Self { entries: Default::default(), tracker: None, menu: None, shape: Vec::new(), handles: Vec::new(), hwnd: 0, settle: Default::default(), look_again: Default::default(), window_adapter_weak: Weak::new() };
+        s.rebuild_menu(Some(winit_window), Some(context_menu), MudaType::Context);
 
         match winit_window.window_handle().ok()?.as_raw() {
             #[cfg(target_os = "windows")]
@@ -296,17 +337,19 @@ impl MudaAdapter {
         }
     }
 
+    // Bubble: without a window only for `MenuBarAlone`, here and in what this calls.
     pub fn rebuild_menu(
         &mut self,
-        winit_window: &Window,
+        winit_window: Option<&Window>,
         menu_tree: Option<&vtable::VRc<MenuVTable>>,
         muda_type: MudaType,
     ) {
         if self.update_in_place(winit_window, menu_tree, muda_type) {
             return;
         }
-        let must_set_window_redraw = cfg!(windows) && winit_window.is_visible() == Some(true);
-        if must_set_window_redraw {
+        let must_set_window_redraw =
+            winit_window.filter(|w| cfg!(windows) && w.is_visible() == Some(true));
+        if let Some(winit_window) = must_set_window_redraw {
             win32_set_window_redraw(winit_window, false);
         }
 
@@ -325,7 +368,8 @@ impl MudaAdapter {
                 if menu_entries.is_empty() && muda_type == MudaType::Menubar {
                     self.menu = None;
                 } else if let Some(menu) = self.menu.as_ref() {
-                    while menu.remove_at(0).is_some() {}
+                    // Bubble: all but the app menu on a Mac (see `APP_MENUS`).
+                    while menu.remove_at(APP_MENUS).is_some() {}
                 } else {
                     self.menu = Some(muda::Menu::new());
 
@@ -333,14 +377,17 @@ impl MudaAdapter {
                         && let Some(menu) = self.menu.as_ref()
                     {
                         #[cfg(target_os = "windows")]
-                        if let RawWindowHandle::Win32(handle) =
-                            winit_window.window_handle().unwrap().as_raw()
+                        if let Some(winit_window) = winit_window
+                            && let RawWindowHandle::Win32(handle) =
+                                winit_window.window_handle().unwrap().as_raw()
                         {
                             let theme = match winit_window.theme() {
                                 Some(winit::window::Theme::Dark) => muda::MenuTheme::Dark,
                                 Some(winit::window::Theme::Light) => muda::MenuTheme::Light,
                                 None => muda::MenuTheme::Auto,
                             };
+                            // Bubble: the app's own choice of theme, if it made one.
+                            let theme = app_menu_bar_theme().unwrap_or(theme);
                             unsafe {
                                 menu.init_for_hwnd_with_theme(handle.hwnd.get(), theme).unwrap()
                             };
@@ -354,22 +401,17 @@ impl MudaAdapter {
                         #[cfg(target_os = "macos")]
                         {
                             menu.init_for_nsapp();
+                            // Until we have menu roles, always create an app menu on macOS.
+                            // Bubble: here, once, rather than at every rebuild.
+                            create_default_app_menu(menu).unwrap();
                         }
                     }
                 }
 
-                // Until we have menu roles, always create an app menu on macOS.
-                #[cfg(target_os = "macos")]
-                if matches!(muda_type, MudaType::Menubar)
-                    && let Some(menu) = self.menu.as_ref()
-                {
-                    create_default_app_menu(menu).unwrap();
-                }
-
-                let window_id = u64::from(winit_window.id()).to_string();
+                let window_id = winit_window.map_or(0, |w| u64::from(w.id())).to_string();
                 if let Some(menu) = self.menu.as_ref() {
-                    for e in menu_entries {
-                        menu.append(&*generate_menu_entry(
+                    for (i, e) in menu_entries.into_iter().enumerate() {
+                        let item = generate_menu_entry(
                             vtable::VRc::borrow(menu_tree),
                             &e,
                             0,
@@ -378,8 +420,14 @@ impl MudaAdapter {
                             &mut self.shape,
                             &window_id,
                             muda_type,
-                        ))
-                        .unwrap();
+                        );
+                        // Bubble: on a Mac by position, before any menu the app added to the
+                        // native bar itself (Bubble's Window menu, which stays last).
+                        if cfg!(target_os = "macos") && muda_type == MudaType::Menubar {
+                            menu.insert(&*item, APP_MENUS + i).unwrap();
+                        } else {
+                            menu.append(&*item).unwrap();
+                        }
                     }
                 }
             };
@@ -391,7 +439,7 @@ impl MudaAdapter {
             }
         }
 
-        if must_set_window_redraw {
+        if let Some(winit_window) = must_set_window_redraw {
             win32_set_window_redraw(winit_window, true);
         }
     }
@@ -401,17 +449,15 @@ impl MudaAdapter {
     /// state in place and return true. Rebuilding throws the native menu away and, on
     /// Windows, turns drawing off for the whole window while it does (WM_SETREDRAW),
     /// which flashed the window when it is drawn through Direct3D 12; Bubble changes
-    /// which items are enabled on every Edit toggle and page change.
+    /// which items are enabled on every Edit toggle and page change. On a Mac it made the
+    /// app's name flicker between bold and normal weight, and pulled away an open menu.
     fn update_in_place(
         &mut self,
-        winit_window: &Window,
+        winit_window: Option<&Window>,
         menu_tree: Option<&vtable::VRc<MenuVTable>>,
         muda_type: MudaType,
     ) -> bool {
-        // Windows only: that is where rebuilding flashed the window; macOS keeps its
-        // tested rebuild.
-        if cfg!(not(windows))
-            || muda_type != MudaType::Menubar
+        if muda_type != MudaType::Menubar
             || self.menu.is_none()
             || self.shape.is_empty()
         {
@@ -430,11 +476,22 @@ impl MudaAdapter {
                 collect();
             }
         }
-        if flat.len() != self.shape.len()
+        let new_layout = flat.len() != self.shape.len()
             || flat.iter().zip(&self.shape).any(|((e, depth), s)| {
                 s.depth != *depth || s.kind != entry_kind(e) || s.shortcut != e.shortcut.to_string()
-            })
-        {
+            });
+        // On a Mac a new title waits as a new layout does: with a full list of backups every
+        // title moves down a row when a new one comes in, under the pointer in an open menu.
+        if cfg!(target_os = "macos") {
+            let new_title =
+                || flat.iter().zip(&self.entries).any(|((e, _), old)| e.title != old.title);
+            if !new_layout && !new_title() {
+                self.settle.cancel();
+            } else if self.put_change_off() {
+                return true;
+            }
+        }
+        if new_layout {
             return self.refill_submenus(winit_window, menu_tree, muda_type, &flat);
         }
         // Compared with the native item, not the previous entry: muda flips a check
@@ -472,6 +529,22 @@ impl MudaAdapter {
         true
     }
 
+    /// Bubble: on a Mac, whether a new layout or title must wait: while a menu is held open
+    /// (Slint's timers run then too) and a moment after, see `menu_plan::Settle`. The whole
+    /// bar stays as it is meanwhile, and `invoke` finds what a click on it means now.
+    fn put_change_off(&mut self) -> bool {
+        if self.settle.may_change(menu_held_open(), std::time::Instant::now()) {
+            return false;
+        }
+        let win = self.window_adapter_weak.clone();
+        self.look_again.start(i_slint_core::timers::TimerMode::SingleShot, LOOK_AGAIN, move || {
+            if let Some(win) = win.upgrade() {
+                win.rebuild_menubar();
+            }
+        });
+        true
+    }
+
     /// Bubble: when only what is inside the menus changed (a submenu gained or lost
     /// items: the backup list, Open Recent, a page's unusual grid size), and the menu
     /// bar's own entries are the same kinds in the same order, empty each top-level
@@ -479,7 +552,7 @@ impl MudaAdapter {
     /// need not be turned off for the window (which flashed it; see `update_in_place`).
     fn refill_submenus(
         &mut self,
-        winit_window: &Window,
+        winit_window: Option<&Window>,
         menu_tree: &vtable::VRc<MenuVTable>,
         muda_type: MudaType,
         flat: &[(MenuEntry, usize)],
@@ -507,7 +580,7 @@ impl MudaAdapter {
         if tops.len() != new_tops.len() {
             return false;
         }
-        let window_id = u64::from(winit_window.id()).to_string();
+        let window_id = winit_window.map_or(0, |w| u64::from(w.id())).to_string();
         let mut entries = Vec::new();
         let mut handles = Vec::new();
         let mut shape = Vec::new();
@@ -529,7 +602,7 @@ impl MudaAdapter {
                 });
                 let mut children = Default::default();
                 vtable::VRc::borrow(menu_tree).sub_menu(Some(entry), &mut children);
-                for c in children {
+                for (i, c) in children.into_iter().enumerate() {
                     let item = generate_menu_entry(
                         vtable::VRc::borrow(menu_tree),
                         &c,
@@ -540,7 +613,13 @@ impl MudaAdapter {
                         &window_id,
                         muda_type,
                     );
-                    sub.append(&*item).ok();
+                    // On a Mac by position, before anything macOS added to the menu itself
+                    // (Edit's Emoji & Symbols), which the emptying above leaves in place.
+                    if cfg!(target_os = "macos") {
+                        sub.insert(&*item, i).ok();
+                    } else {
+                        sub.append(&*item).ok();
+                    }
                 }
             }
         };
@@ -556,6 +635,20 @@ impl MudaAdapter {
     }
 
     pub fn invoke(&self, menubar: &vtable::VRc<MenuVTable>, entry_id: usize) {
+        // Bubble: on a Mac the menu bar can still show what the app has since changed (see
+        // `put_change_off`), so find the item that was chosen in the menu as it is now. If it
+        // is gone, turned off or has another title by now, or if two items with its title fit
+        // and rows have moved, the click does nothing.
+        if cfg!(target_os = "macos") && self.tracker.is_some() {
+            let mut flat = Vec::new();
+            collect_entries(vtable::VRc::borrow(menubar), &mut flat);
+            let shown = rows(self.entries.iter().zip(self.shape.iter().map(|s| s.depth)));
+            let now = rows(flat.iter().map(|(e, d)| (e, *d)));
+            if let Some(i) = crate::menu_plan::find_again(&shown, entry_id, &now) {
+                vtable::VRc::borrow(menubar).activate(&flat[i].0);
+            }
+            return;
+        }
         let Some(entry) = &self.entries.get(entry_id) else { return };
         vtable::VRc::borrow(menubar).activate(entry);
     }
@@ -571,6 +664,8 @@ impl MudaAdapter {
             i_slint_core::items::ColorScheme::Light => muda::MenuTheme::Light,
             i_slint_core::items::ColorScheme::Unknown | _ => muda::MenuTheme::Auto,
         };
+        // Bubble: the app's own choice of theme, if it made one.
+        let theme = app_menu_bar_theme().unwrap_or(theme);
         if let RawWindowHandle::Win32(handle) = winit_window.window_handle().unwrap().as_raw()
             && let Some(menu) = self.menu.as_ref()
         {
@@ -583,7 +678,24 @@ impl MudaAdapter {
         let menu_bar = muda::Menu::new();
         create_default_app_menu(&menu_bar)?;
         menu_bar.init_for_nsapp();
-        Ok(Self { entries: Vec::new(), menu: Some(menu_bar), tracker: None, shape: Vec::new(), handles: Vec::new(), hwnd: 0 })
+        Ok(Self { entries: Vec::new(), menu: Some(menu_bar), tracker: None, shape: Vec::new(), handles: Vec::new(), hwnd: 0, settle: Default::default(), look_again: Default::default(), window_adapter_weak: Weak::new() })
+    }
+
+    /// Bubble: the Mac's menu bar is taken down if it is this one. macOS keeps the bar itself
+    /// alive but not what its items point to, which goes with this: a click or a shortcut
+    /// would then use freed memory. Another window's bar is left alone. An empty one takes its
+    /// place: with none, a window without menus would put up a default one meanwhile
+    /// (`activation_changed`), and again each time it is activated.
+    #[cfg(target_os = "macos")]
+    pub fn take_down(&self) {
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        let shown = app.mainMenu();
+        if let (Some(menu), Some(shown)) = (self.menu.as_ref(), shown)
+            && core::ptr::eq(menu.ns_menu(), objc2::rc::Retained::as_ptr(&shown).cast())
+        {
+            app.setMainMenu(Some(&objc2_app_kit::NSMenu::new(mtm)));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -591,6 +703,58 @@ impl MudaAdapter {
         if is_active && let Some(menu) = self.menu.as_ref() {
             menu.init_for_nsapp();
         }
+    }
+}
+
+/// Bubble: the Mac's menu bar kept up to date as for a window, without one: for Bubble's
+/// test of it (`app/menu_bar_tests.rs`). The app asks for each update itself.
+#[cfg(all(target_os = "macos", feature = "menu-bar-alone"))]
+pub struct MenuBarAlone {
+    adapter: MudaAdapter,
+    menubar: vtable::VRc<MenuVTable>,
+}
+
+#[cfg(all(target_os = "macos", feature = "menu-bar-alone"))]
+impl MenuBarAlone {
+    /// The process gets a menu bar with these menus. On the main thread.
+    pub fn new(menubar: vtable::VRc<MenuVTable>) -> Self {
+        let tracker = Some(Box::pin(PropertyTracker::new_with_dirty_handler(MudaPropertyTracker {
+            window_adapter_weak: Weak::new(),
+        })));
+        let mut adapter = MudaAdapter {
+            entries: Default::default(),
+            tracker,
+            menu: None,
+            shape: Vec::new(),
+            handles: Vec::new(),
+            hwnd: 0,
+            settle: Default::default(),
+            look_again: Default::default(),
+            window_adapter_weak: Weak::new(),
+        };
+        adapter.rebuild_menu(None, Some(&menubar), MudaType::Menubar);
+        Self { adapter, menubar }
+    }
+
+    /// As when an entry of the app's menus has changed.
+    pub fn update(&mut self) {
+        self.adapter.rebuild_menu(None, Some(&self.menubar), MudaType::Menubar);
+    }
+
+    /// As when the window is let go of, to be made again.
+    pub fn take_down(&self) {
+        self.adapter.take_down();
+    }
+
+    /// What it was made from, for the next one.
+    pub fn let_go(self) -> vtable::VRc<MenuVTable> {
+        self.menubar
+    }
+
+    /// A click on the item the bar shows with this title.
+    pub fn click(&self, title: &str) {
+        let shown = self.adapter.entries.iter().position(|e| e.title == title);
+        self.adapter.invoke(&self.menubar, shown.expect("no such item in the bar"));
     }
 }
 
@@ -661,7 +825,13 @@ fn install_event_handler_if_necessary(proxy: EventLoopProxy<SlintEvent>) {
 
 #[cfg(target_os = "macos")]
 fn create_default_app_menu(menu_bar: &muda::Menu) -> Result<(), i_slint_core::api::PlatformError> {
-    let app_menu = muda::Submenu::new("App", true);
+    // Bubble: the app's own name from the start (it was "App"). Giving the menu another
+    // title once it is in the bar loses the mark macOS draws its name bold by.
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "App".into());
+    let app_menu = muda::Submenu::new(&name, true);
     menu_bar
         .append(&app_menu)
         .and_then(|_| {
@@ -707,6 +877,16 @@ fn win32_refresh_frame(hwnd: isize) {
             );
             let _ = RedrawWindow(Some(hwnd), None, None, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
         }
+    }
+}
+
+/// Bubble: the menu bar theme the app chose (`crate::set_menu_bar_theme`), if any.
+#[cfg(target_os = "windows")]
+fn app_menu_bar_theme() -> Option<muda::MenuTheme> {
+    match crate::MENU_BAR_THEME.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(muda::MenuTheme::Light),
+        2 => Some(muda::MenuTheme::Dark),
+        _ => None,
     }
 }
 

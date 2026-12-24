@@ -4,12 +4,12 @@
 //! The regular autosave (every 30 s) still covers a crash in which the session is
 //! locked by the code that failed.
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use bubble_control::Controller;
-
-use crate::autosave::{autosave_path, recovery_dir};
 
 /// How an autosave that could not reach the session starts.
 pub const BUSY: &str = "session busy";
@@ -33,6 +33,34 @@ pub fn quiet_reports_for(d: std::time::Duration) {
 /// Whether a panic on this thread now writes a report.
 fn report_wanted() -> bool {
     QUIET_UNTIL.with(|q| q.get().is_none_or(|t| std::time::Instant::now() >= t))
+}
+
+/// Reports of background threads' panics still being written ([`finish_reports`]).
+static WRITING: AtomicUsize = AtomicUsize::new(0);
+
+/// One of them: counted until this goes, however its thread ends.
+struct Writing;
+
+impl Writing {
+    fn new() -> Self {
+        WRITING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits for crash reports still being written, at most `limit`: Bubble is about to end,
+/// which would cut them short.
+pub fn finish_reports(limit: std::time::Duration) {
+    let until = std::time::Instant::now() + limit;
+    while WRITING.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn crash_dir() -> Option<PathBuf> {
@@ -59,9 +87,13 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
             let backtrace = std::backtrace::Backtrace::force_capture();
             let what = info.to_string();
             let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+            let writing = Writing::new();
+            static REPORTS: AtomicUsize = AtomicUsize::new(1);
+            let number = REPORTS.fetch_add(1, Ordering::SeqCst);
             let _ = std::thread::Builder::new()
                 .name("bubble-crash-report".into())
                 .spawn(move || {
+                    let _writing = writing;
                     let report = format!(
                         "BubbleWorks {} ({}) crashed at {}\n\
                          OS: {} {}\n\
@@ -75,8 +107,8 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
                         std::env::consts::OS,
                         std::env::consts::ARCH,
                     );
-                    if let Some(file) = report_file() {
-                        let _ = std::fs::write(file, &report);
+                    if let Some(file) = report_file(&format!("background {number}")) {
+                        let _ = write_whole(&file, &report);
                     }
                 });
             previous(info);
@@ -87,6 +119,7 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
         // Bubble on screen. The hook thread only captures the text.
         let (what, backtrace) = (info.to_string(), std::backtrace::Backtrace::force_capture());
         let ctrl = ctrl.clone();
+        let began = std::time::Instant::now();
         let (done, wait) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("bubble-crash-save".into())
@@ -108,7 +141,7 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
                 };
                 // On the interface thread the report is also marked for the next launch
                 // to mention. Written first without the unsaved work, in case saving hangs.
-                let file = report_file();
+                let file = report_file("interface");
                 write_report(&file, &report("not reached"));
                 let saved = autosave_now(&ctrl, session_id);
                 write_report(&file, &report(&saved));
@@ -117,6 +150,8 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
         if spawned.is_ok() {
             let _ = wait.recv_timeout(CRASH_WAIT);
         }
+        // Another thread's report, often what led to this one, within the same time.
+        finish_reports(CRASH_WAIT.saturating_sub(began.elapsed()));
         previous(info);
         // A panic on the interface thread leaves nothing to run the window: it could stay
         // on screen, frozen. End it, for the next launch to offer recovery. The waits add
@@ -131,20 +166,38 @@ pub fn install(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
 /// that, with the two 1.5 s log flushes either side, a crash ends within 6 s.
 const CRASH_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Where a crash's report goes.
-fn report_file() -> Option<PathBuf> {
+/// Where a crash's report goes: the time first, which sorts them, then `whose` it is, so
+/// that two in the same second do not replace each other (B-165).
+fn report_file(whose: &str) -> Option<PathBuf> {
     let dir = crash_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!(
-        "Crash {}.txt",
+        "Crash {} {whose}.txt",
         jiff::Zoned::now().strftime("%Y-%m-%d %H-%M-%S")
     )))
+}
+
+/// Writes a report so that its file is there only once all of it is: Bubble can end at
+/// any moment, and an empty report says nothing.
+fn write_whole(file: &Path, report: &str) -> std::io::Result<()> {
+    let part = file.with_extension("part");
+    let mut f = std::fs::File::create(&part)?;
+    #[cfg(test)]
+    tests::slow_disk();
+    f.write_all(report.as_bytes())?;
+    drop(f);
+    std::fs::rename(&part, file).or_else(|_| {
+        // Windows: the earlier one may be held for a moment (antivirus, the indexer).
+        let written = std::fs::write(file, report);
+        let _ = std::fs::remove_file(&part);
+        written
+    })
 }
 
 /// Writes a report, for the next launch to mention.
 fn write_report(file: &Option<PathBuf>, report: &str) {
     if let (Some(file), Some(dir)) = (file, crash_dir())
-        && std::fs::write(file, report).is_ok()
+        && write_whole(file, report).is_ok()
     {
         let _ = std::fs::write(dir.join(PENDING), file.to_string_lossy().as_bytes());
     }
@@ -215,7 +268,7 @@ pub fn install_native(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
             // SAFETY: waits on the event made above.
             unsafe { WaitForSingleObject(CRASHED.load(Ordering::SeqCst) as HANDLE, INFINITE) };
             let info = POINTERS.load(Ordering::SeqCst) as *const EXCEPTION_POINTERS;
-            let report_to = report_file();
+            let report_to = report_file("native");
             let dump_to = report_to.as_ref().map(|r| r.with_extension("dmp"));
             let mut dumped = "no";
             if let Some(file) = dump_to.as_ref().and_then(|d| std::fs::File::create(d).ok()) {
@@ -377,7 +430,7 @@ pub fn install_native(ctrl: Arc<Mutex<Controller>>, session_id: u64) {
             };
             let address = ADDRESS.load(Ordering::SeqCst);
             let thread = if ON_MAIN.load(Ordering::SeqCst) != 0 { "main" } else { "another thread" };
-            let report_to = report_file();
+            let report_to = report_file("native");
             let report = |saved: &str| {
                 format!(
                     "BubbleWorks {} ({}) crashed (native) at {}\n\
@@ -449,11 +502,11 @@ pub fn autosave_now(ctrl: &Mutex<Controller>, session_id: u64) -> String {
     if !c.is_dirty() {
         return "none".into();
     }
+    let target = crate::autosave::target(&c, session_id);
+    if target.is_none() && c.path().is_some() {
+        return "none but BubbleWorks' own changes".into();
+    }
     let json = bubble_project::io::to_json_string(c.project());
-    let target = match c.path() {
-        Some(p) => Some(autosave_path(p)),
-        None => recovery_dir().map(|d| d.join(format!("Untitled-{session_id}.bubble"))),
-    };
     drop(c);
     match target {
         Some(t) => match bubble_project::io::write_atomic(&t, json.as_bytes(), false) {
@@ -464,9 +517,20 @@ pub fn autosave_now(ctrl: &Mutex<Controller>, session_id: u64) -> String {
     }
 }
 
+/// Removes reports the last run ended in the middle of.
+fn tidy_parts(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// The report of a crash the user has not been told about yet (told once).
 pub fn take_unreported() -> Option<PathBuf> {
-    let pending = crash_dir()?.join(PENDING);
+    let dir = crash_dir()?;
+    tidy_parts(&dir);
+    let pending = dir.join(PENDING);
     let path = std::fs::read_to_string(&pending).ok()?;
     let _ = std::fs::remove_file(&pending);
     let path = PathBuf::from(path.trim());
@@ -491,13 +555,23 @@ mod tests {
     }
 
     use super::*;
-    use std::path::Path;
+    use crate::autosave::autosave_path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     /// Names the scenario a re-run of this test executable plays (see `child_entry`).
     const SCENARIO: &str = "BUBBLE_CRASH_TEST_SCENARIO";
     const SESSION: u64 = 4242;
+    /// How long a disk busy with something else keeps a background thread's report waiting
+    /// (ms), in the child: what made the background test fail now and then (B-152).
+    const SLOW: &str = "BUBBLE_CRASH_TEST_SLOW_MS";
+
+    pub(super) fn slow_disk() {
+        if std::thread::current().name() == Some("bubble-crash-report")
+            && let Some(ms) = std::env::var(SLOW).ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
 
     fn controller(path: Option<PathBuf>, dirty: bool) -> Arc<Mutex<Controller>> {
         let mut c = Controller::new(Controller::new_project("T"), path);
@@ -550,6 +624,30 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
+            // As "background", and Bubble quits before the report is written.
+            "background-quit" => {
+                install(controller(None, true), SESSION);
+                let t = std::thread::Builder::new()
+                    .name("worker".into())
+                    .spawn(|| panic!("boom-on-worker-thread"))
+                    .unwrap();
+                assert!(t.join().is_err());
+                crate::Core::new(Arc::new(|| {})).finish_writes();
+                std::process::exit(0);
+            }
+            // As "background", and the interface thread panics too, in the same second.
+            "background-main" => {
+                install(controller(None, false), SESSION);
+                for name in ["worker", "main"] {
+                    let t = std::thread::Builder::new()
+                        .name(name.into())
+                        .spawn(move || {
+                            panic!("boom-on-{name}-thread")
+                        })
+                        .unwrap();
+                    let _ = t.join();
+                }
+            }
             // A bad memory access, as a driver's crash would be (macOS).
             #[cfg(target_os = "macos")]
             "native" => {
@@ -577,11 +675,21 @@ mod tests {
     /// Re-runs this executable as the named scenario with `home` as BUBBLE_HOME. A
     /// watchdog kills it if it has not ended in 20 s, which fails the test.
     fn run_child(scenario: &str, home: &Path) -> (std::process::ExitStatus, Duration) {
+        run_child_slow(scenario, home, 0)
+    }
+
+    /// As [`run_child`], a background thread's report `slow_ms` late.
+    fn run_child_slow(
+        scenario: &str,
+        home: &Path,
+        slow_ms: u64,
+    ) -> (std::process::ExitStatus, Duration) {
         let started = Instant::now();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash::tests::child_entry", "--nocapture", "--test-threads=1"])
             .env(SCENARIO, scenario)
             .env("BUBBLE_HOME", home)
+            .env(SLOW, slow_ms.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -668,6 +776,58 @@ mod tests {
         // Not marked for the next launch, and no autosave although the work is unsaved.
         assert_eq!(pending(home.path()), None);
         assert!(!home.path().join("data").join("Recovered").exists());
+    }
+
+    #[test]
+    fn a_report_is_there_only_once_it_is_whole() {
+        let home = tempfile::tempdir().unwrap();
+        // The child ends as soon as it sees the file.
+        let (status, _) = run_child_slow("background", home.path(), 300);
+        assert_eq!(status.code(), Some(0));
+        let report = one_report(home.path());
+        assert!(report.contains("boom-on-worker-thread"), "cut short: {report:?}");
+        assert!(report.contains("Backtrace:"), "{report}");
+    }
+
+    #[test]
+    fn quitting_waits_for_a_report_still_being_written() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, _) = run_child_slow("background-quit", home.path(), 300);
+        assert_eq!(status.code(), Some(0));
+        assert!(one_report(home.path()).contains("boom-on-worker-thread"));
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_ever_for_a_report_that_never_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, took) = run_child_slow("background-quit", home.path(), 60_000);
+        assert_eq!(status.code(), Some(0));
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(15), "{took:?}");
+        // What it had begun is tidied at the next launch, and nothing else.
+        let dir = home.path().join("data").join("Crashes");
+        std::fs::write(dir.join("Crash 2026-12-01 10-00-00.txt"), b"old").unwrap();
+        let count = || std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(count(), 2);
+        tidy_parts(&dir);
+        assert_eq!((count(), reports(home.path()).len()), (1, 1));
+    }
+
+    #[test]
+    fn a_main_thread_panic_waits_for_the_report_of_the_thread_before() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, took) = run_child_slow("background-main", home.path(), 1000);
+        assert_eq!(status.code(), Some(101));
+        let all: Vec<_> = reports(home.path())
+            .iter()
+            .map(|r| std::fs::read_to_string(r).unwrap())
+            .collect();
+        for what in ["boom-on-worker-thread", "boom-on-main-thread"] {
+            assert!(all.iter().any(|r| r.contains(what)), "{what}: {all:?}");
+        }
+        // The next launch is pointed at the interface thread's, though the other came last.
+        let pointed = std::fs::read_to_string(pending(home.path()).expect("pending")).unwrap();
+        assert!(pointed.contains("boom-on-main-thread"), "{pointed}");
+        assert!(took < CRASH_WAIT + Duration::from_secs(12), "took {took:?}");
     }
 
     #[test]

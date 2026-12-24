@@ -7,6 +7,7 @@
 //! interface only redraws what changed.
 
 mod audit_run;
+pub(crate) use audit_run::audit_places::SAVED as AUDIT_PLACE;
 mod display;
 mod soak;
 use std::cell::{Cell, RefCell};
@@ -17,13 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bubble_control::{CartState as Cs, InputEvent, MouseButton};
+use bubble_core::alerts::{Action, Open};
 use bubble_core::app::cleanup::UnusedState;
 use bubble_core::app::{AfterCreate, AfterSave, Core};
 use bubble_core::dialogs::{AUDIO_EXTS, OPEN_EXTS, Purpose};
 use bubble_core::menu::{Cmd, MenuState};
 use bubble_core::prefs::Appearance;
 use bubble_core::view::{first_empty_cell, free_cell_after, step_cell};
-use bubble_core::{Intent, PendingAction, Snapshot};
+use bubble_core::{Intent, PageAt, PendingAction, Snapshot};
 use bubble_project::{Cart, FadeSpec, StopScope};
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
 use slint::winit_030::winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -33,8 +35,10 @@ use uuid::Uuid;
 
 use crate::alerts::{Alert, Alerts};
 use crate::model::{self, Selection};
+use crate::places::{self, Area};
+use crate::window::{KeyGoes, MenuKey};
 use crate::{
-    BusyRow, LoadInfo, MainWindow, PageTab, PopupRow, StatusItem, TextCommand, Theme, Tile, TileLive, keys,
+    AlertRow, BusyRow, LoadInfo, MainWindow, PageTab, PopupRow, TextCommand, Theme, Tile, TileLive, keys,
     menu, window,
 };
 use crate::{cartsetup, colour, hotkeys, savepanel, settings};
@@ -46,7 +50,7 @@ const PLAYING: Duration = Duration::from_millis(33);
 const BUSY: Duration = Duration::from_millis(100);
 /// While files are dragged over the window (the highlight follows the pointer).
 const DRAGGING: Duration = Duration::from_millis(30);
-/// Otherwise: autosave, cloud checks and the status line keep going.
+/// Otherwise: autosave, cloud checks and the alerts keep going.
 const IDLE: Duration = Duration::from_secs(1);
 /// A session that loads quicker than this shows no dialog.
 const LOAD_SHOWN_AFTER: Duration = Duration::from_millis(250);
@@ -62,20 +66,29 @@ thread_local! {
 #[derive(Clone)]
 enum Popup {
     Separator,
-    Assign(usize, u16, u16),
-    PasteCart(usize, u16, u16),
-    Control(usize, u16, u16, bubble_project::Control, Option<Uuid>),
-    Rename(usize),
-    CopyPage(usize),
-    PastePage(usize),
-    ClearPage(usize),
-    RemovePage(usize),
+    Assign(PageAt, u16, u16),
+    PasteCart(PageAt, u16, u16),
+    Control(PageAt, u16, u16, bubble_project::Control, Option<Uuid>),
+    Rename(PageAt),
+    CopyPage(PageAt),
+    PastePage(PageAt),
+    ClearPage(PageAt),
+    RemovePage(PageAt),
     /// A page's grid (rows, columns), checked when it is the current size.
-    Grid(usize, u16, u16, bool),
+    Grid(PageAt, u16, u16, bool),
     /// Session Settings ▸ Pages.
     PageSettings,
-    /// A quick edit pop-up's choice ("output", "fade" or "group", and its index).
-    Choice(&'static str, usize),
+    /// A quick edit pop-up's choice.
+    Choice(QePick),
+}
+
+/// What a choice in one of quick edit's lists sets. Not its place in the list: the session
+/// may change while the list is open.
+#[derive(Clone, Copy)]
+enum QePick {
+    Output(usize),
+    FadeOut(Option<u32>),
+    Group(Option<Uuid>),
 }
 
 thread_local! {
@@ -136,10 +149,18 @@ pub struct App {
     tiles: Rc<VecModel<Tile>>,
     lives: Rc<VecModel<TileLive>>,
     pages: Rc<VecModel<PageTab>>,
-    status: Rc<VecModel<StatusItem>>,
+    alert_rows: Rc<VecModel<AlertRow>>,
     busy: Rc<VecModel<BusyRow>>,
     menu_sig: u64,
+    /// The menus' items and titles as shown (see [`bubble_core::menu::Menu::layout`]), and
+    /// the look again once an open menu that held up a change has closed.
+    menu_layout: u64,
+    menu_wait: slint::Timer,
     menu_cmds: Vec<Cmd>,
+    /// The keys of its items on a Mac, but for the editing ones.
+    menu_keys: Vec<MenuKey>,
+    /// What the menus were last shown for.
+    menus_for: MenusFor,
     shortcuts: menu::Shortcuts,
     popup: Vec<Popup>,
     /// Quick edit: the cart, its settings as last shown, and the snapshot's last.
@@ -148,10 +169,10 @@ pub struct App {
     qe_seen: Option<Cart>,
     qe_soft: bool,
     qe_gen: i32,
-    /// The hotkey and MIDI text and Learn state quick edit shows (they live in the session's
-    /// bindings, not the cart, so they are followed on their own).
-    qe_keys: (String, String, bool),
-    renaming: Option<usize>,
+    /// What quick edit shows that is not the cart's own, so it is followed by itself.
+    qe_around: model::QeAround,
+    /// The page whose name is being typed, and the place of its tab as that began.
+    renaming: Option<(usize, PageAt)>,
     dialog: Option<Dialog>,
     /// The native alert on screen, and which prompt it asks.
     alerts: Alerts,
@@ -159,6 +180,8 @@ pub struct App {
     /// The system colour picker, for quick edit's or Cart Setup's other colour.
     picker: colour::Picker,
     picker_setup: bool,
+    /// The quick edit it was opened from.
+    picker_cart: Option<Uuid>,
     /// Cart Setup is being opened from quick edit: quick edit closes on its first frame.
     close_qe_after_setup: bool,
     /// Counts Cart Setup windows opened, so a watchdog gives up only its own.
@@ -182,7 +205,7 @@ pub struct App {
     /// Where the Playout Log was and how big, when it was last closed: it opens there
     /// again while Bubble runs (not kept after quitting).
     /// Its size in dp, so it comes back the same on a screen of another scale.
-    log_place: Option<(slint::PhysicalPosition, slint::LogicalSize)>,
+    log_place: Option<window::Kept>,
     /// Its column widths as last set (Cart, Started, Duration, Source, Result), kept
     /// the same way.
     log_columns: Option<[f32; 5]>,
@@ -193,6 +216,8 @@ pub struct App {
     /// The system Save panel for a new session: open, its answer, and the Audio files
     /// question still to ask (Windows).
     save_open: bool,
+    /// Shows it. The tests put something in its place: they show nothing.
+    save_panel: fn(savepanel::Request, &slint::Window, savepanel::Done),
     save_tx: std::sync::mpsc::Sender<Option<savepanel::Choice>>,
     save_rx: std::sync::mpsc::Receiver<Option<savepanel::Choice>>,
     ask_audio: bool,
@@ -214,7 +239,7 @@ pub struct App {
     start_answered: bool,
     start_idle: Option<Instant>,
     /// Delete Page… asked for this page; the dialog confirms.
-    delete_page: Option<usize>,
+    delete_page: Option<PageAt>,
     /// Settings' group waiting for the user's yes (its id: never a row number, since
     /// rows can move while the question is up). Deleting an output asks nothing: it
     /// waits for Apply or Revert like any other edit there (owner, 2026-12-19).
@@ -307,6 +332,29 @@ fn headline(msg: &str) -> (String, String) {
         Some((head, rest)) if head.len() <= 80 => (format!("{head}."), rest.to_string()),
         _ => (msg.to_string(), String::new()),
     }
+}
+
+/// How many tiles are playing or fading out.
+fn playing_count(snap: &Snapshot) -> usize {
+    snap.runtime
+        .values()
+        .filter(|r| matches!(r.state, Cs::Playing | Cs::Stopping))
+        .count()
+}
+
+/// What a question that ends the session or Bubble says about the tiles playing.
+fn will_stop(playing: usize) -> String {
+    match playing {
+        0 => String::new(),
+        1 => "1 tile is playing and will stop.".into(),
+        n => format!("{n} tiles are playing and will stop."),
+    }
+}
+
+/// Those of `parts` that say something, one after the other.
+fn sentences(parts: &[String]) -> String {
+    let said: Vec<&str> = parts.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    said.join(" ")
 }
 
 /// A label in this platform's style: Title Case on a Mac, sentence case on Windows.
@@ -404,16 +452,40 @@ pub fn run(renderer: &str, ui_font: &str) -> Result<(), slint::PlatformError> {
             let a = a.clone();
             slint::Timer::single_shot(Duration::ZERO, move || {
                 if let Some(app) = a.upgrade() {
-                    act(&app, |a, i| a.command(Cmd::Settings, i));
+                    act(&app, |a, i| a.menu_command(Cmd::Settings, i));
                 }
             });
         });
+        let a = Rc::downgrade(&app);
+        window::on_quit(move || {
+            let a = a.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(app) = a.upgrade() {
+                    act(&app, |a, i| a.menu_command(Cmd::Quit, i));
+                }
+            });
+        });
+        #[cfg(target_os = "macos")]
+        {
+            let a = Rc::downgrade(&app);
+            window::on_menu_key(move |key| {
+                let Some(app) = a.upgrade() else { return KeyGoes::On };
+                let goes = app.try_borrow().map_or(KeyGoes::On, |a| a.menu_key_goes(key));
+                if goes == KeyGoes::Taken {
+                    // Outside macOS' own handling of the key, as above.
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        act(&app, move |a, i| a.take_key(key, i));
+                    });
+                }
+                goes
+            });
+        }
         let a = Rc::downgrade(&app);
         window::on_about(move || {
             let a = a.clone();
             slint::Timer::single_shot(Duration::ZERO, move || {
                 if let Some(app) = a.upgrade() {
-                    act(&app, |a, i| a.command(Cmd::About, i));
+                    act(&app, |a, i| a.menu_command(Cmd::About, i));
                 }
             });
         });
@@ -918,12 +990,7 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
                 "clear-outro" => i.push(Intent::ClearOutroTrigger(id)),
                 "replace" => {
                     if let Some((page, row, col)) = snap.project.cart_position(id) {
-                        a.core.files.request(Purpose::Assign {
-                            page,
-                            row,
-                            col,
-                            many: false,
-                        });
+                        a.core.ask_for_files(page, row, col, false);
                     }
                 }
                 "locate" => {
@@ -949,6 +1016,8 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
                 }
             } else if name.as_str() == "return" {
                 a.close_setup(true, i);
+            } else if name.as_str() == "close" {
+                a.close_setup_asking(i);
             } else if let Some(s) = &mut a.setup {
                 s.key(name.as_str(), shift, &snap, i);
             }
@@ -1011,10 +1080,6 @@ fn wire_setup(win: &crate::CartSetupWindow, me: &std::rc::Weak<RefCell<App>>) {
         }
         republish_typing(ev, &me3);
         match ev {
-            WindowEvent::Focused(true) => {
-                window::restore_menu();
-                EventResult::Propagate
-            }
             WindowEvent::ModifiersChanged(m) => {
                 let m = m.state();
                 with(&app, move |a| a.mods = m);
@@ -1098,6 +1163,42 @@ fn edit_text(cmd: &Cmd) -> Option<&'static str> {
     }
 }
 
+/// What the menu bar is for. A Mac has one for all its windows, where Windows turns the main
+/// window off, menus and all, under Tile setup, Settings, a question or a file dialog: the
+/// Mac's menus then do no more than that, the stops included (B-143).
+///
+/// macOS keeps a shortcut from the window even while its item is off. So the editing items
+/// are on while a field is typed in, and the other shortcuts are looked at before the menu bar
+/// has them (`App::menu_key_goes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenusFor {
+    /// The main window: every item as it is.
+    Main,
+    /// Tile setup or Settings is open. `typing`: a field in it has the keyboard.
+    Tool { typing: bool },
+    /// A question or a message.
+    Question,
+    /// A file panel, with fields of its own.
+    Panel,
+    /// The main window, with a window of the system's in front that is not over it: the
+    /// Playout Log's Export, Colours from quick edit, or any other.
+    Beside,
+}
+
+impl MenusFor {
+    /// Whether an item is on, `enabled` for the main window.
+    fn item(self, cmd: &Cmd, enabled: bool) -> bool {
+        let edits = edit_text(cmd).is_some_and(|t| !t.is_empty());
+        match self {
+            MenusFor::Main => enabled,
+            MenusFor::Tool { typing } => edits && typing,
+            MenusFor::Question => false,
+            MenusFor::Panel => edits,
+            MenusFor::Beside => enabled || edits,
+        }
+    }
+}
+
 /// A tool window's callbacks act on its state (`settings`, `session_settings`), taken
 /// out of the app while they run.
 macro_rules! on_tool {
@@ -1150,9 +1251,6 @@ fn wire_tool_window(w: &slint::Window, me: &std::rc::Weak<RefCell<App>>, session
         }
         republish_typing(ev, &me3);
         tool_keys(ev, &me3, window, typing, MenuKeys::None);
-        if let WindowEvent::Focused(true) = ev {
-            window::restore_menu();
-        }
         EventResult::Propagate
     });
 }
@@ -1188,15 +1286,8 @@ fn tool_keys(
                     && let MenuKeys::Run(keeps) = menu
                 {
                     with(&app, move |a| {
-                        if !typing(a)
-                            && !keeps(code, a.mods)
-                            && let Some(cmd) = a.shortcuts.find(code, a.mods)
-                        {
-                            a.last_input = Instant::now();
-                            let mut intents = Vec::new();
-                            a.command(cmd, &mut intents);
-                            a.apply_intents(intents);
-                            a.tick();
+                        if !typing(a) && !keeps(code, a.mods) {
+                            a.tool_shortcut(code);
                         }
                     });
                 }
@@ -1241,13 +1332,20 @@ fn republish_typing(ev: &WindowEvent, me: &std::rc::Weak<RefCell<App>>) {
     if !matches!(
         ev,
         WindowEvent::MouseInput { .. } | WindowEvent::Touch(_) | WindowEvent::KeyboardInput { .. }
-    ) {
+    ) && !(cfg!(target_os = "macos") && matches!(ev, WindowEvent::Focused(_)))
+    {
         return;
     }
     let me = me.clone();
     slint::Timer::single_shot(Duration::from_millis(30), move || {
         if let Some(app) = me.upgrade() {
-            with(&app, |a| a.publish_tools());
+            with(&app, |a| {
+                a.publish_tools();
+                // The Mac's Edit menu follows the field.
+                if a.menus_for() != a.menus_for {
+                    a.tick();
+                }
+            });
         }
     });
 }
@@ -1280,9 +1378,6 @@ fn wire_playout_log(win: &crate::PlayoutLogWindow, me: &std::rc::Weak<RefCell<Ap
             |_| false,
             MenuKeys::Run(|k, m| k == KeyCode::KeyC && keys::command(m)),
         );
-        if let WindowEvent::Focused(true) = ev {
-            window::restore_menu();
-        }
         EventResult::Propagate
     });
     let me2 = me.clone();
@@ -1384,9 +1479,6 @@ fn wire_speed_bar(win: &crate::SpeedBarWindow, me: &std::rc::Weak<RefCell<App>>,
             window::note_fill("Speed Bar", _w);
         }
         tool_keys(ev, &me_keys, "Speed Bar", |_| false, MenuKeys::Run(|_, _| false));
-        if let WindowEvent::Focused(true) = ev {
-            window::restore_menu();
-        }
         EventResult::Propagate
     });
     let me2 = me.clone();
@@ -1396,7 +1488,7 @@ fn wire_speed_bar(win: &crate::SpeedBarWindow, me: &std::rc::Weak<RefCell<App>>,
         with(&me2, id, move |b, snap, i| b.action(what.as_str(), snap, i));
     });
     let me2 = me.clone();
-    win.on_time_chosen(move |t| with(&me2, id, move |b, snap, i| b.time_chosen(t, snap, i)));
+    win.on_time_chosen(move |t| with(&me2, id, move |b, _, i| b.time_chosen(t, i)));
 }
 
 fn wire_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell<App>>) {
@@ -1483,17 +1575,14 @@ fn wire_session_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell
             s.edited(field.as_str(), row.max(0) as usize, text.as_str(), &snap, i);
         }
     );
-    on_tool!(win, me, session_settings, on_slider, |s, a, i, field, v| {
-        let snap = a.core.snapshot();
-        s.slider(field.as_str(), v, &snap, i);
+    on_tool!(win, me, session_settings, on_slider, |s, _a, i, field, v| {
+        s.slider(field.as_str(), v, i);
     });
-    on_tool!(win, me, session_settings, on_reset, |s, a, i, field| {
-        let snap = a.core.snapshot();
-        s.reset(field.as_str(), &snap, i);
+    on_tool!(win, me, session_settings, on_reset, |s, _a, i, field| {
+        s.reset(field.as_str(), i);
     });
-    on_tool!(win, me, session_settings, on_chose, |s, a, i, field, v| {
-        let snap = a.core.snapshot();
-        s.chose(field.as_str(), v, &snap, i);
+    on_tool!(win, me, session_settings, on_chose, |s, _a, i, field, v| {
+        s.chose(field.as_str(), v, i);
     });
     on_tool!(
         win,
@@ -1515,7 +1604,7 @@ fn wire_session_settings(win: &crate::SettingsWindow, me: &std::rc::Weak<RefCell
             } else if what.as_str() == "delete-page" {
                 // Asks first, as the tab's Delete Page… does.
                 if snap.project.pages.len() > 1 {
-                    a.delete_page = Some(row.max(0) as usize);
+                    a.delete_page = a.page_at(row.max(0) as usize);
                 }
             } else if what.as_str() == "clean-up" {
                 // Asks first, listing the files as counted.
@@ -1537,7 +1626,7 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
             .ok()
             .and_then(|id| a.menu_cmds.get(id).cloned())
         {
-            a.command(cmd, i);
+            a.menu_command(cmd, i);
         }
         // A checkable item flips its own mark; rebuild so the marks follow the state.
         a.menu_sig = 0;
@@ -1566,12 +1655,7 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
             && let Some((p, r, c)) = a.cell_pos(idx)
             && a.cart_at(idx).is_none()
         {
-            a.files.request(Purpose::Assign {
-                page: p,
-                row: r,
-                col: c,
-                many: true,
-            });
+            a.ask_for_files(p, r, c, true);
         }
     });
     on!(ui, app, on_cell_drop, |a, i, from, to, copy| {
@@ -1598,7 +1682,7 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
     on!(ui, app, on_select_page, |a, i, p| {
         i.push(Intent::SetPage(p as usize));
         // The second click of a double-click (rename) selects the same page again.
-        if a.renaming.is_some_and(|r| r != p as usize) {
+        if a.renaming.is_some_and(|(r, _)| r != p as usize) {
             a.renaming = None;
             a.not_typing();
         }
@@ -1610,10 +1694,13 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
         }
     });
     on!(ui, app, on_renamed, |a, i, p, text| {
-        if a.renaming == Some(p as usize) {
+        if let Some((_, at)) = a.renaming.filter(|(r, _)| *r == p as usize) {
             let name = text.trim().to_string();
-            if !name.is_empty() {
-                i.push(Intent::RenamePage(p as usize, name));
+            // The page it was begun on, if it is still there.
+            if !name.is_empty()
+                && a.page_now(at).is_some()
+            {
+                i.push(Intent::RenamePage(at.id, name));
             }
             a.renaming = None;
             a.not_typing();
@@ -1642,8 +1729,16 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
     on!(ui, app, on_stop_all, |_a, i| {
         i.push(Intent::StopAll(false));
     });
-    on!(ui, app, on_status_clicked, |a, _i| {
-        a.relink = true;
+    on!(ui, app, on_alerts_clicked, |a, _i| {
+        if let Some(ui) = a.ui.upgrade() {
+            ui.set_alerts_open(!ui.get_alerts_open());
+        }
+    });
+    on!(ui, app, on_alert_dismissed, |a, _i, id| {
+        a.core.dismiss_alert(id as u64);
+    });
+    on!(ui, app, on_alert_action, |a, _i, id| {
+        a.alert_action(id as u64);
     });
     on!(ui, app, on_popup_chosen, |a, i, idx| {
         a.popup_chosen(idx as usize, i);
@@ -1696,50 +1791,7 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
     // Closing with unsaved changes asks first.
     let a = app.clone();
     ui.window().on_close_requested(move || {
-        let keep = with(&a, |app| {
-            // A job still running (converting to WAV, copying files) finishes first: its
-            // files would otherwise be made but not in the saved session, and made again
-            // when it next opens. Its progress stays shown and it can be cancelled.
-            // Asked again meanwhile: closing goes ahead now (a job that never ends, a
-            // share that stopped answering, must not keep Bubble open).
-            if let Some(j) = app.core.job.as_ref().filter(|_| !app.allow_close) {
-                if app.quit_after_job {
-                    log_info(&format!(
-                        "close requested again while \"{}\" runs: closing now",
-                        j.label
-                    ));
-                    app.quit_after_job = false;
-                    app.core.closing_after_job = None;
-                    app.core.cancel_job();
-                } else {
-                    log_info(&format!(
-                        "close requested while \"{}\" runs: closing once it is done",
-                        j.label
-                    ));
-                    app.quit_after_job = true;
-                    app.core.closing_after_job = Some(j.label.clone());
-                    app.tick();
-                    return true;
-                }
-            }
-            // Edits still on their way in (a slow folder being checked) count as unsaved.
-            let dirty = app.lock().is_dirty() || app.core.has_unapplied_work();
-            if dirty && !app.allow_close {
-                log_info("close requested: asking about unsaved changes");
-                app.confirm_close = true;
-                app.tick();
-                true
-            } else if !app.allow_close {
-                // Nothing to save, but quitting is still asked: a show may be on.
-                log_info("close requested: asking whether to quit");
-                app.confirm_quit = true;
-                app.tick();
-                true
-            } else {
-                app.on_exit();
-                false
-            }
-        });
+        let keep = with(&a, App::close_requested);
         if keep.unwrap_or(true) {
             slint::CloseRequestResponse::KeepWindowShown
         } else {
@@ -1850,6 +1902,21 @@ thread_local! {
     static LAST_PRESS: Cell<Option<(Instant, &'static str)>> = const { Cell::new(None) };
 }
 
+/// The cell that takes files dropped at a point in the window (-1: none).
+fn drop_cell(ui: &MainWindow, (x, y): (f32, f32)) -> i32 {
+    if ui.invoke_on_alert_list(x, y) { -1 } else { ui.invoke_cell_at(x, y) }
+}
+
+/// A press at a point in the main window, before it does what it does there.
+fn pressed_at(ui: &MainWindow, x: f32, y: f32) {
+    end_rename_outside(ui, x, y);
+    // The list of alerts is in nobody's way: a press outside closes it, and plays the tile,
+    // changes the page or stops all the same.
+    if ui.get_alerts_open() && !ui.invoke_on_alerts(x, y) {
+        ui.set_alerts_open(false);
+    }
+}
+
 /// A press anywhere but the page name being typed ends the rename, keeping the name.
 fn end_rename_outside(ui: &MainWindow, x: f32, y: f32) {
     if ui.get_renaming() < 0 {
@@ -1879,7 +1946,7 @@ fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                 if let Some(ui) = ui_for_press.upgrade() {
                     window::sync_pointer(&ui);
                     if let Some((x, y)) = window::pointer_in_window(&ui) {
-                        end_rename_outside(&ui, x, y);
+                        pressed_at(&ui, x, y);
                     }
                 }
             }
@@ -1889,7 +1956,7 @@ fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                 LAST_PRESS.set(Some((Instant::now(), "touch")));
                 if let Some(ui) = ui_for_press.upgrade() {
                     let s = ui.window().scale_factor() as f64;
-                    end_rename_outside(&ui, (t.location.x / s) as f32, (t.location.y / s) as f32);
+                    pressed_at(&ui, (t.location.x / s) as f32, (t.location.y / s) as f32);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1920,6 +1987,15 @@ fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
             }
             WindowEvent::Focused(true) | WindowEvent::Occluded(false) => {
                 with(&app, |a| a.full_redraw());
+                if cfg!(target_os = "macos") && matches!(ev, WindowEvent::Focused(true)) {
+                    // Once macOS is done with this window.
+                    let app = Rc::downgrade(&app);
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(app) = app.upgrade() {
+                            with(&app, |a| a.keep_tool_in_front());
+                        }
+                    });
+                }
             }
             WindowEvent::Moved(_) => {
                 with(&app, |a| a.track_place());
@@ -1962,10 +2038,12 @@ fn hook_window_events(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                 with(&app, move |a| {
                     if let Some(ui) = a.ui.upgrade() {
                         ui.global::<Theme>().set_system_dark(dark);
-                        // Menus following the system pick up its new mode.
+                        // Menus following the system pick up its new mode (judged by what
+                        // is shown, which the audit or the soak may set apart from the
+                        // preferences).
                         #[cfg(windows)]
-                        if matches!(a.prefs.appearance, bubble_core::prefs::Appearance::System) {
-                            window::set_menu_theme(a.prefs.appearance);
+                        if window::follows_system() {
+                            window::set_menu_theme(bubble_core::prefs::Appearance::System);
                         }
                     }
                 });
@@ -1985,14 +2063,14 @@ impl App {
     fn new(core: Core, ui: &MainWindow) -> Self {
         let tiles = Rc::new(VecModel::default());
         let pages = Rc::new(VecModel::default());
-        let status = Rc::new(VecModel::default());
         let busy = Rc::new(VecModel::default());
         ui.set_busy(ModelRc::from(busy.clone()));
         ui.set_tiles(ModelRc::from(tiles.clone()));
         let lives = Rc::new(VecModel::default());
         ui.set_lives(ModelRc::from(lives.clone()));
         ui.set_pages(ModelRc::from(pages.clone()));
-        ui.set_status(ModelRc::from(status.clone()));
+        let alert_rows = Rc::new(VecModel::default());
+        ui.set_alert_rows(ModelRc::from(alert_rows.clone()));
         let (save_tx, save_rx) = std::sync::mpsc::channel();
         App {
             core,
@@ -2006,10 +2084,14 @@ impl App {
             tiles,
             lives,
             pages,
-            status,
+            alert_rows,
             busy,
             menu_sig: 0,
+            menu_layout: 0,
+            menu_wait: slint::Timer::default(),
             menu_cmds: Vec::new(),
+            menu_keys: Vec::new(),
+            menus_for: MenusFor::Main,
             shortcuts: menu::Shortcuts::new(&Default::default()),
             popup: Vec::new(),
             quick_edit: None,
@@ -2017,13 +2099,14 @@ impl App {
             qe_seen: None,
             qe_soft: false,
             qe_gen: 0,
-            qe_keys: Default::default(),
+            qe_around: Default::default(),
             renaming: None,
             dialog: None,
             alerts: Alerts::new(),
             alert_for: None,
             picker: colour::Picker::new(),
             picker_setup: false,
+            picker_cart: None,
             close_qe_after_setup: false,
             setup_seq: 0,
             settings_seq: 0,
@@ -2040,6 +2123,7 @@ impl App {
             clear_log: false,
             me: std::rc::Weak::new(),
             save_open: false,
+            save_panel: savepanel::show,
             save_tx,
             save_rx,
             ask_audio: false,
@@ -2175,36 +2259,37 @@ impl App {
             return;
         }
         self.core.crash_test();
+        let edited = self.setup_edited();
+        self.core.tile_setup_edited(edited);
         // A session coming in replaces the carts these were showing.
-        if self.core.session_loading() {
-            if self.quick_edit.is_some() {
-                self.close_quick_edit();
-            }
-            if self.setup.is_some() {
-                let mut none = Vec::new();
-                self.close_setup(false, &mut none);
-                self.core.apply(none);
-            }
+        if self.quick_edit.is_some() && self.core.session_loading() {
+            self.close_quick_edit();
         }
         // Windows wants to shut down with unsaved work: it has been held back, so ask.
         // A job still running is waited for first, as when closing (it stays held).
         if self.core.session_end_held() {
             window::bring_to_front(&ui);
-            if let Some(j) = &self.core.job {
+            if let Some(label) = self.core.waited_job() {
                 log_info(&format!(
                     "Windows is shutting down while \"{}\" runs: asking once it is done",
-                    j.label
+                    label
                 ));
                 self.quit_after_job = true;
-                self.core.closing_after_job = Some(j.label.clone());
-            } else if self.lock().is_dirty() || self.core.has_unapplied_work() {
-                self.confirm_close = true;
+                self.core.closing_after_job = Some(label);
             } else {
-                self.confirm_quit = true;
+                self.ask_to_quit();
             }
             self.shutdown_held = true;
         }
-        if self.shutdown_held && !self.confirm_close && !self.confirm_quit && !self.quit_after_job
+        // Windows keeps showing why it waits until the answer is carried out: a save, and
+        // for an untitled session its panel, still has to end.
+        if self.shutdown_held
+            && !self.confirm_close
+            && !self.confirm_quit
+            && !self.quit_asks_setup()
+            && !self.quit_after_job
+            && !self.core.saving_first()
+            && !self.allow_close
         {
             self.shutdown_held = false;
             window::release_shutdown(&ui);
@@ -2262,12 +2347,24 @@ impl App {
         self.core.poll_open();
         // Files looked at on a helper thread (a slow folder): applied when back.
         self.core.poll_prepared();
+        // Its session has been replaced (not merely asked for: that can fail), and what
+        // it changed there was taken back.
+        if self.setup.is_some() && self.core.tile_setup.is_none() {
+            let mut none = Vec::new();
+            self.close_setup(false, &mut none);
+            self.core.apply(none);
+        }
         self.take_selection();
         self.core.check_cloud();
         let mut snap = self.core.snapshot();
         self.core.note_loaded(&snap);
 
         let mut intents = Vec::new();
+        self.core.raise_later(self.quiet(&snap), &snap, &mut intents);
+        if std::mem::take(&mut self.core.quit_again) {
+            log_info("edited while saving before quitting: asking again");
+            self.ask_to_quit();
+        }
         if let Some(p) = self.core.open_at_start.take() {
             self.core.open_any(p, &snap, &mut intents);
         }
@@ -2281,7 +2378,12 @@ impl App {
             }
         }
         // Before poll_job, so audio a finished job adds is in the project by now.
-        self.core.wav_check_when_idle();
+        // Copying audio in and converting it change the session: not on the way out, or it
+        // would close with a change nobody was told of. They go on after Cancel.
+        if !self.on_the_way_out() {
+            self.core.wav_check_when_idle();
+            self.core.poll_outside();
+        }
         self.core.poll_job(&mut intents);
         // Session Settings' unused audio files: counted on a helper thread while open.
         self.core.poll_unused(self.session_settings.is_some());
@@ -2361,7 +2463,7 @@ impl App {
         // The job that held up closing is done and applied: ask to close again, once
         // nothing has played for a couple of seconds (not a question mid-show).
         if self.quit_after_job
-            && self.core.job.is_none()
+            && self.core.waited_job().is_none()
             && !self.core.has_unapplied_work()
             && self.last_playing.elapsed() >= Duration::from_secs(2)
         {
@@ -2369,11 +2471,7 @@ impl App {
             self.core.closing_after_job = None;
             if self.shutdown_held {
                 // Windows is waiting: its question straight away, shutdown still held.
-                if self.lock().is_dirty() {
-                    self.confirm_close = true;
-                } else {
-                    self.confirm_quit = true;
-                }
+                self.ask_to_quit();
             } else {
                 let w = self.ui.clone();
                 slint::Timer::single_shot(Duration::from_millis(1), move || {
@@ -2479,16 +2577,6 @@ impl App {
         }
     }
 
-    /// The clipboard's cart for one paste. A cut cart's triggers go with its first
-    /// paste only; later pastes are copies, so a hot key never ends up on two carts.
-    fn paste_clip(&mut self) -> Option<bubble_control::CartClip> {
-        let clip = self.clipboard.clone()?;
-        if let Some(c) = &mut self.clipboard {
-            c.bindings.clear();
-        }
-        Some(clip)
-    }
-
     /// Keys may trigger with a tool window in front: see `KeyGate::tools_live`.
     fn tools_live(&self, learning: bool) -> bool {
         self.started
@@ -2582,7 +2670,7 @@ impl App {
                         self.core.session_loading(),
                         self.renaming.is_some(),
                         self.dialog.is_some(),
-                        self.setup_close_ask,
+                        self.setup_asked(),
                         self.confirm_close,
                         self.confirm_quit
                     ));
@@ -2653,6 +2741,11 @@ impl App {
                 self.not_typing();
             }
         }
+        // The page being named has gone or moved: the field, which is in its old place, goes.
+        if self.renaming.is_some_and(|(tab, at)| self.page_now(at) != Some(tab)) {
+            self.renaming = None;
+            self.not_typing();
+        }
         let title = self.core.window_title(snap);
         if title != self.last_title {
             ui.set_window_title(title.as_str().into());
@@ -2712,8 +2805,8 @@ impl App {
         }
         ui.set_edit_mode(self.edit_mode);
         // No session yet (a first launch): the mark with New Session and Open.
-        let drop = if self.drag_hover {
-            window::pointer_in_window(ui).map_or(-1, |(x, y)| ui.invoke_cell_at(x, y))
+        let drop = if self.drag_hover && self.takes_drops() {
+            window::pointer_in_window(ui).map_or(-1, |at| drop_cell(ui, at))
         } else {
             -1
         };
@@ -2723,7 +2816,7 @@ impl App {
         sync(&self.pages, model::page_tabs(snap));
         ui.set_can_add_page(snap.project.pages.len() < bubble_project::validate::MAX_PAGES);
         ui.set_current_page(snap.page as i32);
-        ui.set_renaming(self.renaming.map_or(-1, |i| i as i32));
+        ui.set_renaming(self.renaming.map_or(-1, |(tab, _)| tab as i32));
         ui.set_bar_height(bar_height(self.prefs.bar_size));
         if ui.get_bar_size() != self.prefs.bar_size.min(2) as i32 {
             ui.set_bar_size(self.prefs.bar_size.min(2) as i32);
@@ -2734,15 +2827,15 @@ impl App {
         if ui.get_scale() != scale {
             ui.set_scale(scale);
         }
-        sync(&self.status, model::status(&self.core, snap, None));
-        ui.set_status_clickable(!snap.missing.is_empty());
         sync(&self.busy, rows);
 
-        self.show_menus(ui, snap);
-        window::patch_app_menu();
         self.show_quick_edit(ui, snap);
         self.show_dialog(ui, snap);
+        // After the questions: a problem held for a quiet moment may have come up just now.
+        self.show_alerts(ui, snap);
         self.show_setup(ui, snap);
+        // After the questions and Tile setup: a Mac's menus go off with what has just opened.
+        self.show_menus(ui, snap);
         // Cart Setup needs OK or Cancel before anything else in the main window. Again
         // each time: a closed message box turns its owner back on.
         self.setup_guard = self.setup_guard.filter(|t| Instant::now() < *t);
@@ -3208,7 +3301,6 @@ impl App {
                     .or(detail)
                     .unwrap_or_default()
                     .into(),
-                copy: j.cell.is_some(),
                 progress: match j.control.progress() {
                     (_, 0) => -1.0,
                     (done, total) => done as f32 / total as f32,
@@ -3221,7 +3313,6 @@ impl App {
             rows.push(BusyRow {
                 text: label.into(),
                 detail: Default::default(),
-                copy: false,
                 progress: -1.0,
                 can_cancel: false,
             });
@@ -3233,7 +3324,6 @@ impl App {
                 text: "Loading audio…".into(),
                 detail: format!("{done} of {total} files").into(),
                 progress: done as f32 / total as f32,
-                copy: false,
                 can_cancel: false,
             });
         }
@@ -3255,27 +3345,47 @@ impl App {
             },
         );
         // The loading dialog blocks the menu bar too: it cannot cover it, being the system's.
-        if !self.started || self.core.session_loading() {
-            fn off(items: &mut [bubble_core::menu::Item]) {
+        let off = !self.started || self.core.session_loading();
+        self.menus_for = self.menus_for();
+        let menus = self.menus_for;
+        window::patch_app_menu(!off && menus == MenusFor::Main, !off && menus.item(&Cmd::Quit, true));
+        if off || menus != MenusFor::Main {
+            fn dim(items: &mut [bubble_core::menu::Item], on: &impl Fn(&Cmd, bool) -> bool) {
                 for it in items {
                     match it {
-                        bubble_core::menu::Item::Action { enabled, .. } => *enabled = false,
-                        bubble_core::menu::Item::Sub { items, .. } => off(items),
+                        bubble_core::menu::Item::Action { cmd, enabled, .. } => {
+                            *enabled = on(cmd, *enabled);
+                        }
+                        bubble_core::menu::Item::Sub { items, .. } => dim(items, on),
                         _ => {}
                     }
                 }
             }
             for top in &mut model.tops {
-                off(&mut top.items);
+                dim(&mut top.items, &|cmd, enabled| !off && menus.item(cmd, enabled));
             }
         }
         let sig = model.signature();
         if sig == self.menu_sig {
             return;
         }
+        // Items do not move or change their titles under the pointer in an open menu: a
+        // click would go to what is in that row by then (a new backup moves them all).
+        let layout = model.layout();
+        if layout != self.menu_layout && window::menu_in_use() {
+            let wake = self.core.repaint.clone();
+            self.menu_wait.start(
+                slint::TimerMode::SingleShot,
+                window::MENU_SETTLES + Duration::from_millis(10),
+                move || wake(),
+            );
+            return;
+        }
+        self.menu_layout = layout;
         self.menu_sig = sig;
         let built = menu::build(&model);
         self.menu_cmds = built.cmds;
+        self.menu_keys = menu::mac_keys(&model, |cmd| edit_text(cmd).is_none_or(str::is_empty));
         self.shortcuts = menu::Shortcuts::new(&model);
         // A new model rebuilds the menus, so check marks start from the state again.
         ui.set_menus(ModelRc::new(VecModel::from(built.tops)));
@@ -3394,9 +3504,10 @@ impl App {
     }
 
     fn empty_cell_menu(&mut self, idx: i32) {
-        let Some((p, r, c)) = self.cell_pos(idx) else {
+        let Some((page, r, c)) = self.cell_pos(idx) else {
             return;
         };
+        let Some(at) = self.page_at(page) else { return };
         let groups: Vec<(Uuid, String)> = {
             let ctrl = self.lock();
             ctrl.project()
@@ -3409,14 +3520,14 @@ impl App {
         use bubble_project::Control as K;
         let head = vec![
             (
-                Popup::Assign(p, r, c),
+                Popup::Assign(at, r, c),
                 name("Assign Audio Files…", "Assign audio files…"),
                 true,
             ),
             (
-                Popup::PasteCart(p, r, c),
+                Popup::PasteCart(at, r, c),
                 name("Paste Tile", "Paste tile"),
-                self.clipboard.is_some(),
+                self.can_paste_tile(),
             ),
             (Popup::Separator, String::new(), false),
         ];
@@ -3424,19 +3535,19 @@ impl App {
             .into_iter()
             .map(|(id, label)| {
                 let text = format!("Stop {label}");
-                (Popup::Control(p, r, c, K::StopGroup, Some(id)), text, true)
+                (Popup::Control(at, r, c, K::StopGroup, Some(id)), text, true)
             })
             .collect();
         if !sub.is_empty() {
             sub.push((Popup::Separator, String::new(), false));
         }
         sub.push((
-            Popup::Control(p, r, c, K::StopPage, None),
+            Popup::Control(at, r, c, K::StopPage, None),
             name("Stop Page", "Stop page"),
             true,
         ));
         sub.push((
-            Popup::Control(p, r, c, K::StopAll, None),
+            Popup::Control(at, r, c, K::StopAll, None),
             name("Stop All", "Stop all"),
             true,
         ));
@@ -3463,14 +3574,12 @@ impl App {
         if !self.edit_mode {
             return;
         }
+        let Some(at) = self.page_at(page) else { return };
         let snap = self.core.snapshot();
+        let Some(shown) = snap.project.pages.get(page) else { return };
         let edit = true;
         let multi = snap.project.pages.len() > 1;
-        let (rows, cols) = snap
-            .project
-            .pages
-            .get(page)
-            .map_or((4, 6), |p| (p.rows, p.cols));
+        let (rows, cols) = (shown.rows, shown.cols);
         let mut sizes = bubble_core::menu::GRID_SIZES.to_vec();
         if !sizes.contains(&(rows, cols)) {
             sizes.push((rows, cols));
@@ -3480,7 +3589,7 @@ impl App {
             .into_iter()
             .map(|(r, c)| {
                 (
-                    Popup::Grid(page, r, c, (r, c) == (rows, cols)),
+                    Popup::Grid(at, r, c, (r, c) == (rows, cols)),
                     bubble_core::menu::grid_label(r, c),
                     edit && bubble_core::menu::grid_fits(&snap, page, r, c),
                 )
@@ -3493,24 +3602,24 @@ impl App {
         // Rename and Grid Size nearest the tab, Delete farthest from it: the menu
         // opens away from the bar, so with the bar at the bottom the order is reversed
         // and Delete is never under the finger that opened it.
-        let rename = (Popup::Rename(page), name("Rename…", "Rename…"), edit);
+        let rename = (Popup::Rename(at), name("Rename…", "Rename…"), edit);
         let mut rest = vec![
             (Popup::Separator, String::new(), false),
-            (Popup::CopyPage(page), name("Copy Page", "Copy page"), true),
+            (Popup::CopyPage(at), name("Copy Page", "Copy page"), true),
             (
-                Popup::PastePage(page),
+                Popup::PastePage(at),
                 name("Paste Page (Replace)", "Paste page (replace)"),
                 edit && self.page_clip.is_some(),
             ),
             (Popup::Separator, String::new(), false),
             (
-                Popup::ClearPage(page),
+                Popup::ClearPage(at),
                 name("Clear Page", "Clear page"),
-                edit && snap.project.pages.get(page).is_some_and(|p| !p.cells.is_empty()),
+                edit && !shown.cells.is_empty(),
             ),
             (Popup::Separator, String::new(), false),
             (
-                Popup::RemovePage(page),
+                Popup::RemovePage(at),
                 name("Delete Page…", "Delete page…"),
                 edit && multi,
             ),
@@ -3575,27 +3684,41 @@ impl App {
     /// one checked.
     fn choice_menu(&mut self, field: &str, x: f32, y: f32) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let qe = ui.get_qe();
-        let (field, list, current): (&'static str, _, _) = match field {
-            "output" => ("output", qe.outputs, qe.output),
-            "fade" => ("fade", qe.fades, qe.fade),
-            _ => ("group", qe.groups, qe.group),
+        let Some(cart) = self.qe_cart.clone() else { return };
+        let snap = self.core.snapshot();
+        let choices: Vec<(QePick, String, bool)> = match field {
+            "output" => {
+                let current = bubble_project::output_index(&cart.output).unwrap_or(0);
+                let labels = self.core.output_labels(&cart.output).into_iter().enumerate();
+                labels.map(|(i, l)| (QePick::Output(i), l, i == current)).collect()
+            }
+            "fade" => {
+                let default = snap.project.settings.default_fade_out_ms;
+                let (labels, values, current) = model::fade_choices(&cart, default);
+                let all = labels.into_iter().zip(values).enumerate();
+                all.map(|(i, (l, v))| (QePick::FadeOut(v), l, i == current)).collect()
+            }
+            _ => model::group_choices(&cart, &snap.project)
+                .into_iter()
+                .map(|(g, l)| (QePick::Group(g), l, g == cart.group))
+                .collect(),
         };
-        self.popup = (0..list.row_count())
-            .map(|i| Popup::Choice(field, i))
-            .collect();
-        let rows: Vec<PopupRow> = list
-            .iter()
+        // A Stop Group button in a session without groups.
+        if choices.is_empty() {
+            return;
+        }
+        self.popup = choices.iter().map(|(pick, ..)| Popup::Choice(*pick)).collect();
+        let rows: Vec<PopupRow> = choices
+            .into_iter()
             .enumerate()
-            .map(|(i, text)| PopupRow {
+            .map(|(i, (pick, text, current))| PopupRow {
                 id: i as i32,
-                text,
+                text: text.into(),
                 // A letter not set up here is never chosen (owner, 2026-12-19); the
                 // tile's own stays shown, ticked.
-                enabled: i as i32 == current
-                    || field != "output"
-                    || self.core.output_set_up(i),
-                checked: i as i32 == current,
+                enabled: current
+                    || !matches!(pick, QePick::Output(o) if !self.core.output_set_up(o)),
+                checked: current,
             })
             .collect();
         ui.set_popup_rows(ModelRc::new(VecModel::from(rows)));
@@ -3680,38 +3803,55 @@ impl App {
         };
         match p {
             Popup::Separator => {}
-            Popup::Grid(page, r, c, _) => intents.push(Intent::ResizePage(page, r, c)),
+            Popup::Grid(at, r, c, _) => {
+                if self.page_now(at).is_some() {
+                    intents.push(Intent::ResizePage(at.id, Some(r), Some(c)));
+                }
+            }
             Popup::PageSettings => {
                 self.open_settings(Some(4));
             }
-            Popup::Choice(field, i) => {
-                self.qe_choice(field, i as i32, intents);
+            Popup::Choice(pick) => {
+                self.qe_choice(pick, intents);
                 self.qe_refresh();
             }
-            Popup::Assign(page, row, col) => self.files.request(Purpose::Assign {
-                page,
-                row,
-                col,
-                many: true,
-            }),
-            Popup::PasteCart(p, r, c) => {
-                if let Some(clip) = self.paste_clip() {
+            Popup::Assign(at, row, col) => {
+                if self.page_now(at).is_some() {
+                    self.files.request(Purpose::Assign { page: at, row, col, tile: None, many: true });
+                }
+            }
+            Popup::PasteCart(at, r, c) => {
+                if let Some(p) = self.page_now(at)
+                    && let Some(clip) = self.paste_clip()
+                {
                     intents.push(Intent::Paste(p, r, c, clip));
                 }
             }
-            Popup::Control(p, r, c, k, g) => intents.push(Intent::CreateControl(p, r, c, k, g)),
-            Popup::Rename(p) => self.start_rename(p),
-            Popup::CopyPage(p) => {
-                let clip = self.lock().copy_page(p);
-                self.page_clip = clip;
+            Popup::Control(at, r, c, k, g) => {
+                if let Some(p) = self.page_now(at) {
+                    intents.push(Intent::CreateControl(p, r, c, k, g));
+                }
             }
-            Popup::PastePage(p) => {
-                if let Some(clip) = self.page_clip.clone() {
+            Popup::Rename(at) => {
+                if let Some(p) = self.page_now(at) {
+                    self.start_rename(p);
+                }
+            }
+            Popup::CopyPage(at) => {
+                if let Some(p) = self.page_now(at) {
+                    let clip = self.lock().copy_page(p);
+                    self.page_clip = clip;
+                }
+            }
+            Popup::PastePage(at) => {
+                if let Some(p) = self.page_now(at)
+                    && let Some(clip) = self.page_clip.clone()
+                {
                     intents.push(Intent::PastePage(p, clip));
                 }
             }
-            Popup::ClearPage(p) => intents.push(Intent::ClearPage(p)),
-            Popup::RemovePage(p) => self.delete_page = Some(p),
+            Popup::ClearPage(at) => intents.extend(self.page_now(at).map(Intent::ClearPage)),
+            Popup::RemovePage(at) => self.delete_page = self.page_now(at).map(|_| at),
         }
     }
 
@@ -3722,9 +3862,10 @@ impl App {
             .pages
             .get(page)
             .map(|p| p.name.clone());
-        if let (Some(name), Some(ui)) = (name, self.ui.upgrade()) {
+        let at = self.page_at(page);
+        if let (Some(name), Some(at), Some(ui)) = (name, at, self.ui.upgrade()) {
             ui.set_rename_text(name.into());
-            self.renaming = Some(page);
+            self.renaming = Some((page, at));
         }
     }
 
@@ -3785,14 +3926,8 @@ impl App {
         if pressed
             && !typing
             && !cfg!(target_os = "macos")
-            && let Some(cmd) = self.shortcuts.find(code, self.mods)
+            && self.main_shortcut(code, repeat, intents)
         {
-            if self.mods.is_empty() {
-                self.note_refused(code, repeat, "it is also a menu shortcut");
-            }
-            if !repeat {
-                self.command(cmd, intents);
-            }
             return;
         }
         // Escape is an ordinary key, except that it cancels a page rename being typed
@@ -3808,6 +3943,17 @@ impl App {
             self.note_refused(code, repeat, "a text field has the keyboard");
             return;
         }
+        // It closes the list of alerts, unless it is a trigger: that goes first, as in the
+        // Windows hook.
+        if code == KeyCode::Escape
+            && pressed
+            && !learning
+            && ui.get_alerts_open()
+            && !self.key_bound("Escape")
+        {
+            ui.set_alerts_open(false);
+            return;
+        }
         // Edit mode: arrows move the cart cursor, Return opens quick edit. They are
         // not passed to triggers there.
         if self.edit_mode
@@ -3815,6 +3961,7 @@ impl App {
             && self.no_dialog_up()
             && !command
             && !typing
+            && self.main_in_use()
         {
             let step = match code {
                 KeyCode::ArrowLeft => Some((0, -1)),
@@ -3850,6 +3997,7 @@ impl App {
             && !command
             && pressed
             && !learning
+            && self.main_in_use()
             && !keys::code_name(code).is_some_and(|n| self.key_bound(&n))
         {
             let moved = match code {
@@ -3907,75 +4055,300 @@ impl App {
         }));
     }
 
+    /// A menu shortcut pressed in the main window, or in Tile setup while Learn waits for a
+    /// key there, on Windows. Whether it is one: it goes no further then.
+    fn main_shortcut(&mut self, code: KeyCode, repeat: bool, intents: &mut Vec<Intent>) -> bool {
+        let Some(cmd) = self.shortcuts.find(code, self.mods) else { return false };
+        if self.mods.is_empty() {
+            self.note_refused(code, repeat, "it is also a menu shortcut");
+        }
+        if repeat {
+            return true;
+        }
+        // Under Tile setup the main window is off and its menus with it: Ctrl+W closes Tile
+        // setup, and Stop All Now stops.
+        if self.setup.is_none() || cmd == Cmd::StopAllNow {
+            self.command(cmd, intents);
+        } else if cmd == Cmd::CloseSession {
+            self.close_window_in_front(intents);
+        }
+        true
+    }
+
     // ---- menu commands ----
+
+    /// Shows an appearance (not saved): the interface, and the parts Windows or macOS
+    /// draws (every title bar, the menu bar, the menus). The audit and the soak switch
+    /// through here too, so they see what Settings does (B-122).
+    fn show_appearance(&self, a: Appearance) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<Theme>().set_appearance(appearance_index(a));
+            window::set_title_bar_theme(&ui, a);
+            if let Some(dark) = window::system_dark(&ui).filter(|_| a == Appearance::System) {
+                ui.global::<Theme>().set_system_dark(dark);
+            }
+        }
+    }
+
+    /// What the Mac's menus are for now (see [`MenusFor`]). Always the main window elsewhere:
+    /// Windows turns that off, and its menus with it.
+    fn menus_for(&self) -> MenusFor {
+        if !cfg!(target_os = "macos") {
+            return MenusFor::Main;
+        }
+        if self.save_open || self.core.files.in_progress() {
+            return MenusFor::Panel;
+        }
+        // One that could not be shown is not on screen.
+        if self.alerts.is_open() && !self.alerts.waiting() {
+            return MenusFor::Question;
+        }
+        let beside = self.system_window_in_front();
+        if self.setup.is_none() && self.settings.is_none() {
+            return if beside { MenusFor::Beside } else { MenusFor::Main };
+        }
+        if beside {
+            return MenusFor::Panel;
+        }
+        MenusFor::Tool { typing: self.typing_in_tool() }
+    }
+
+    /// Whether a field in Tile setup or Settings has the keyboard.
+    fn typing_in_tool(&self) -> bool {
+        self.setup.as_ref().is_some_and(|s| window::is_key(s.win.window()) && s.win.invoke_typing())
+            || self.settings.as_ref().is_some_and(|s| {
+                window::is_key(s.win.window()) && s.win.global::<TextCommand>().get_typing()
+            })
+    }
+
+    /// Where a key pressed with ⌘ goes on a Mac, asked before the menu bar has it. With a
+    /// question or a panel of the system's in front, Bubble's shortcuts are that window's:
+    /// ⌘. is its Cancel. But for the editing ones, which the bar passes on (`menu_command`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn menu_key_goes(&self, key: MenuKey) -> KeyGoes {
+        if self.colours_key(key) || self.front_key(key) || self.log_key(key) {
+            KeyGoes::Taken
+        } else if self.own_window_in_front() {
+            match key {
+                // Nothing in the main window: there is nothing to cancel.
+                window::PERIOD => KeyGoes::Taken,
+                // Not from a field typed in, as on Windows.
+                window::STOP_ALL_NOW if self.typing_in_main() => KeyGoes::ToWindow,
+                _ => KeyGoes::On,
+            }
+        } else if key == window::PERIOD {
+            KeyGoes::Cancel
+        } else if self.menu_keys.contains(&key) && self.menus_for() != MenusFor::Main {
+            KeyGoes::ToWindow
+        } else {
+            KeyGoes::On
+        }
+    }
+
+    /// Whether a field in the main window has the keyboard, and Learn does not.
+    fn typing_in_main(&self) -> bool {
+        self.ui.upgrade().is_some_and(|ui| {
+            window::is_key(ui.window()) && ui.global::<TextCommand>().get_typing()
+        }) && self.lock().learning().is_none()
+    }
+
+    /// ⌘W, ⌘. and Escape with the Colours panel in front are for that panel.
+    fn colours_key(&self, key: MenuKey) -> bool {
+        matches!(key, (false, 'w') | window::PERIOD | window::ESCAPE) && self.picker.in_front()
+    }
+
+    /// Does what a key `menu_key_goes` took is for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn take_key(&mut self, key: MenuKey, intents: &mut Vec<Intent>) {
+        if self.colours_key(key) {
+            // ⌘. and Escape put the colour back, as Cancel in Windows' Colour box, but never another
+            // tile's; ⌘W keeps it, as the panel's close button.
+            let same = self.picker_setup || self.picker_cart == self.quick_edit;
+            self.picker.dismiss(key != (false, 'w') && same);
+            if let Some(s) = self.setup.as_ref().filter(|_| self.picker_setup) {
+                window::focus(s.win.window());
+            } else if let Some(ui) = self.ui.upgrade() {
+                window::focus(ui.window());
+            }
+        } else if self.log_key(key) {
+            if let Some(l) = self.playout_log.as_ref().filter(|_| key == window::COPY) {
+                l.copy();
+            }
+        } else if self.front_key(key) && !self.core.session_loading() {
+            let setup = self.setup.as_ref().is_some_and(|s| window::is_key(s.win.window()));
+            if setup && key == window::PERIOD {
+                // Its Cancel, which never asks.
+                self.close_setup(false, intents);
+            } else {
+                self.close_window_in_front(intents);
+            }
+        }
+    }
+
+    /// ⌘C in the Playout Log copies the chosen rows, whatever else is open, as Ctrl+C does on
+    /// Windows. The menu bar would have it copy the tile chosen in the main window. Cut, Paste
+    /// and Duplicate do nothing there: that tile is not what is looked at.
+    fn log_key(&self, key: MenuKey) -> bool {
+        matches!(key, window::COPY | (false, 'x' | 'd') | (_, 'v')) && self.log_in_front()
+    }
+
+    fn log_in_front(&self) -> bool {
+        self.playout_log.as_ref().is_some_and(|l| window::is_key(l.win.window()))
+    }
+
+    /// Whether ⌘W or ⌘. is for the window of Bubble's in front, other than the main one. ⌘W is
+    /// the menu bar's to pass on (`command`) unless Tile setup or Settings has turned that off.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn front_key(&self, key: MenuKey) -> bool {
+        let main = self.ui.upgrade().is_some_and(|ui| window::is_key(ui.window()));
+        let asked = match key {
+            window::PERIOD => true,
+            (false, 'w') => self.setup.is_some() || self.settings.is_some(),
+            _ => false,
+        };
+        asked && !main && self.own_window_in_front()
+    }
+
+    /// The main window has come to the front on a Mac: with Tile setup or Settings open the
+    /// keyboard goes back there, as Windows leaves it.
+    fn keep_tool_in_front(&self) {
+        if !matches!(self.menus_for(), MenusFor::Tool { .. }) {
+            return;
+        }
+        if let Some(s) = &self.setup {
+            window::focus(s.win.window());
+        } else if let Some(s) = &self.settings {
+            window::focus(s.win.window());
+        }
+    }
+
+    /// Whether the window with the keyboard is one of Bubble's own, not the system's.
+    fn own_window_in_front(&self) -> bool {
+        self.ui.upgrade().is_some_and(|ui| window::is_key(ui.window()))
+            || self.setup.as_ref().is_some_and(|s| window::is_key(s.win.window()))
+            || self.settings.as_ref().is_some_and(|s| window::is_key(s.win.window()))
+            || self.playout_log.as_ref().is_some_and(|l| window::is_key(l.win.window()))
+            || self.speed_bars.iter().any(|b| window::is_key(b.win.window()))
+    }
+
+    /// Whether the window with the keyboard is the system's: a panel, a sheet of one, or any
+    /// other that is not Bubble's. The keys are that window's then, never the show's.
+    fn system_window_in_front(&self) -> bool {
+        !self.own_window_in_front() && (window::a_window_is_key() || window::panel_open())
+    }
+
+    /// Whether the main window may be worked in. On a Mac it can be clicked to the front
+    /// under a tool window; Windows turns it off, and is always answered yes.
+    fn main_in_use(&self) -> bool {
+        matches!(self.menus_for(), MenusFor::Main | MenusFor::Beside)
+    }
+
+    /// Whether files may be dropped on the main window. Under the Start box they may: there is
+    /// no session to change, and one dropped takes the box down.
+    fn takes_drops(&self) -> bool {
+        self.main_in_use()
+            || (self.menus_for() == MenusFor::Question && self.alert_for == Some(Dialog::Start))
+    }
+
+    /// A command from the menu bar. On a Mac the bar may still show what was on a moment ago.
+    fn menu_command(&mut self, cmd: Cmd, intents: &mut Vec<Intent>) {
+        let menus = self.menus_for();
+        if !menus.item(&cmd, true) {
+            return;
+        }
+        if let Some(what) = edit_text(&cmd).filter(|t| !t.is_empty())
+            && matches!(menus, MenusFor::Panel | MenusFor::Beside)
+        {
+            if !self.own_window_in_front() {
+                window::edit_in_panel(what);
+                return;
+            }
+            // Settings can be typed in beside a panel, but nothing goes to the main window.
+            if menus == MenusFor::Panel && !self.typing_in_tool() {
+                return;
+            }
+        }
+        self.command(cmd, intents);
+    }
+
+    /// A menu shortcut pressed in the Playout Log or a Speed Bar on Windows. With Tile setup,
+    /// Settings or a question open the main window is off and its menus with it, so only Ctrl+W
+    /// goes on, for the window in front (and Stop All Now under a question).
+    fn tool_shortcut(&mut self, code: KeyCode) {
+        let Some(cmd) = self.shortcuts.find(code, self.mods) else { return };
+        // From the log, none that is for the tile chosen in the main window (see `log_key`).
+        let edits_tile = edit_text(&cmd).is_some() && !matches!(cmd, Cmd::Undo | Cmd::Redo);
+        if edits_tile && self.log_in_front() {
+            return;
+        }
+        let mut intents = Vec::new();
+        let tool = self.setup.is_some() || self.settings.is_some();
+        if !tool && (self.no_dialog_up() || cmd == Cmd::StopAllNow) {
+            self.last_input = Instant::now();
+            self.command(cmd, &mut intents);
+        } else if cmd == Cmd::CloseSession {
+            self.last_input = Instant::now();
+            self.close_window_in_front(&mut intents);
+        } else {
+            return;
+        }
+        self.apply_intents(intents);
+        self.tick();
+    }
+
+    /// Closes the window in front as its close button does (Tile setup, Settings, the Playout
+    /// Log or a Speed Bar). False with none of them in front.
+    fn close_window_in_front(&mut self, intents: &mut Vec<Intent>) -> bool {
+        if self.setup.as_ref().is_some_and(|s| window::is_key(s.win.window())) {
+            self.close_setup_asking(intents);
+            return true;
+        }
+        if let Some(s) = self
+            .settings
+            .as_ref()
+            .filter(|s| window::is_key(s.win.window()))
+        {
+            let _ = s.win.hide();
+            self.close_tool(false);
+            return true;
+        }
+        if let Some(s) = self
+            .session_settings
+            .as_ref()
+            .filter(|s| window::is_key(s.win.window()))
+        {
+            let _ = s.win.hide();
+            self.close_tool(true);
+            return true;
+        }
+        // The Playout Log and a Speed Bar pass the menu's shortcuts on (see
+        // `tool_keys`): Ctrl+W there closes that window, never the session.
+        if self
+            .playout_log
+            .as_ref()
+            .is_some_and(|l| window::is_key(l.win.window()))
+        {
+            self.close_playout_log();
+            return true;
+        }
+        if let Some(i) = self
+            .speed_bars
+            .iter()
+            .position(|b| window::is_key(b.win.window()))
+        {
+            let b = self.speed_bars.remove(i);
+            let _ = b.win.hide();
+            return true;
+        }
+        false
+    }
 
     fn command(&mut self, cmd: Cmd, intents: &mut Vec<Intent>) {
         if self.core.session_loading() {
             return;
         }
-        // ⌘W / Ctrl+W closes the tool window in front (Cart Setup, Settings, Session
-        // Settings) rather than the session.
-        if cmd == Cmd::CloseSession {
-            if let Some(s) = self
-                .setup
-                .as_ref()
-                .filter(|s| window::is_key(s.win.window()))
-            {
-                // As its close button: edits not kept are asked about.
-                if s.changed() || self.setup_bindings_changed() {
-                    self.setup_close_ask = true;
-                } else {
-                    self.close_setup(false, intents);
-                }
-                return;
-            }
-            if let Some(s) = self
-                .settings
-                .as_ref()
-                .filter(|s| window::is_key(s.win.window()))
-            {
-                let _ = s.win.hide();
-                self.close_tool(false);
-                return;
-            }
-            if let Some(s) = self
-                .session_settings
-                .as_ref()
-                .filter(|s| window::is_key(s.win.window()))
-            {
-                let _ = s.win.hide();
-                self.close_tool(true);
-                return;
-            }
-            // The Playout Log and a Speed Bar pass the menu's shortcuts on (see
-            // `tool_keys`): Ctrl+W there closes that window, never the session.
-            if self
-                .playout_log
-                .as_ref()
-                .is_some_and(|l| window::is_key(l.win.window()))
-            {
-                self.close_playout_log();
-                return;
-            }
-            if let Some(i) = self
-                .speed_bars
-                .iter()
-                .position(|b| window::is_key(b.win.window()))
-            {
-                let b = self.speed_bars.remove(i);
-                let _ = b.win.hide();
-                return;
-            }
-        }
-        // ⌘. is Cancel in a dialog: with Cart Setup in front it closes that, not
-        // Stop All Immediately.
-        if cmd == Cmd::StopAllNow
-            && self
-                .setup
-                .as_ref()
-                .is_some_and(|s| window::is_key(s.win.window()))
-        {
-            self.close_setup(false, intents);
+        // ⌘W / Ctrl+W closes the tool window in front rather than the session.
+        if cmd == Cmd::CloseSession && self.close_window_in_front(intents) {
             return;
         }
         let snap = self.core.snapshot();
@@ -4073,11 +4446,7 @@ impl App {
             Cmd::New => self.request_from_ui(PendingAction::New, intents),
             Cmd::CloseSession => self.request_from_ui(PendingAction::Close, intents),
             Cmd::Open => self.request_from_ui(PendingAction::Browse, intents),
-            Cmd::OpenRecent(i) => {
-                if let Some(p) = self.prefs.recent_projects.get(i).cloned() {
-                    self.request_from_ui(PendingAction::Open(p), intents);
-                }
-            }
+            Cmd::OpenRecent(p) => self.request_from_ui(PendingAction::Open(p), intents),
             Cmd::Save => self.core.save_or_save_as(&snap, intents),
             Cmd::SaveAs => self.core.begin_new_session(
                 format!("{} copy", bubble_core::view::session_name(&snap)),
@@ -4150,7 +4519,7 @@ impl App {
             Cmd::ToggleEditMode => self.toggle_edit_mode(),
             Cmd::AddPage => intents.push(Intent::AddPage),
             // Delete Page… asks first.
-            Cmd::RemovePage => self.delete_page = Some(snap.page),
+            Cmd::RemovePage => self.delete_page = self.page_at(snap.page),
             Cmd::ClearPage => intents.push(Intent::ClearPage(snap.page)),
             Cmd::RenamePage => self.start_rename(snap.page),
             Cmd::PlaySelected => {
@@ -4169,11 +4538,7 @@ impl App {
                     bubble_core::dialogs::reveal(&d.join("bubble.log"));
                 }
             }
-            Cmd::RestoreBackup(i) => {
-                if let Some((file, _)) = self.core.backup_versions.get(i).cloned() {
-                    self.request_from_ui(PendingAction::Restore(file), intents);
-                }
-            }
+            Cmd::RestoreBackup(file) => self.core.request_restore(file, &snap, intents),
             Cmd::OpenBubbleFiles => {
                 self.core.prefs.no_file_link = !self.core.prefs.no_file_link;
                 self.core.save_prefs();
@@ -4196,14 +4561,7 @@ impl App {
             Cmd::Appearance(a) => {
                 self.prefs.appearance = a;
                 self.core.save_prefs();
-                if let Some(ui) = self.ui.upgrade() {
-                    ui.global::<Theme>().set_appearance(appearance_index(a));
-                    window::set_title_bar_theme(&ui, a);
-                    if let Some(dark) = window::system_dark(&ui).filter(|_| a == Appearance::System)
-                    {
-                        ui.global::<Theme>().set_system_dark(dark);
-                    }
-                }
+                self.show_appearance(a);
             }
             Cmd::AudioSetup => {
                 if let Some(id) = sel {
@@ -4240,6 +4598,8 @@ impl App {
 
     /// New/Open: asks about unsaved changes first.
     fn request_from_ui(&mut self, a: PendingAction, intents: &mut Vec<Intent>) {
+        let edited = self.setup_edited();
+        self.core.tile_setup_edited(edited);
         let snap = self.core.snapshot();
         self.core.request(a, &snap, intents);
     }
@@ -4259,14 +4619,9 @@ impl App {
             .to_logical(ui.window().scale_factor())
             .width;
         let (x, w) = (ui.invoke_cell_x(idx), ui.invoke_cell_w());
-        // The panel's width: keep in step with `width` in quickedit.slint (QuickEditPanel).
-        let panel = 296.0;
-        // The arrow's tip (12 px out from the panel) meets the cart's selection ring,
-        // which stands 4 px outside the cart.
-        let right = x + w + 16.0;
-        let fits_right = right + panel <= width - 8.0;
-        ui.set_qe_x(if fits_right { right } else { x - panel - 16.0 });
-        ui.set_qe_arrow_left(fits_right);
+        let (qe_x, on_right) = places::quick_edit_x(x, w, width);
+        ui.set_qe_x(qe_x);
+        ui.set_qe_arrow_left(on_right);
         let y = ui.invoke_cell_y(idx);
         ui.set_qe_y(y);
         ui.set_qe_point_y(y + ui.invoke_cell_h() / 2.0);
@@ -4296,12 +4651,10 @@ impl App {
         let Some(ui) = self.ui.upgrade() else { return };
         let began = Instant::now();
         self.stall_expected_until = Some(began + Duration::from_millis(1500));
-        let undo_mark = self.lock().undo_len();
         window::set_enabled(ui.window(), false);
         // Whatever goes wrong from here until Cart Setup is up (an error, a panic), the
         // main window is turned back on when this goes out of scope.
         let mut main_off = EnableOnDrop { ui: ui.as_weak(), armed: true };
-        window::remember_menu();
         // Test aid: "1" makes the window fail to open, "hang" makes it never draw.
         let test_fail = std::env::var("BUBBLE_TEST_FAIL_TOOL_OPEN").unwrap_or_default();
         let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4324,9 +4677,10 @@ impl App {
         win.set_window_icon(window::icon());
         wire_setup(&win, &self.me);
         // Every opening at the default size, settings shown (the window is made new each
-        // time, so nothing carries over): 860 × 652 dp.
-        win.window().set_size(slint::LogicalSize::new(860.0, 652.0));
-        window::place_over(win.window(), ui.window(), 860.0, 652.0);
+        // time, so nothing carries over): 860 × 652 dp, over the main window. Shorter only
+        // on a screen that cannot hold it; under 616 its buttons would be cut off.
+        let put = window::open_over(win.window(), ui.window(), (860.0, 652.0), (860.0, 616.0));
+        win.set_least_height(put.map_or(652.0, |p| p.size.height));
         if win.show().is_err() {
             log_info("Cart Setup could not be shown; main window re-enabled");
             self.core.hold_error(
@@ -4343,6 +4697,9 @@ impl App {
         // Hidden from the screen until its first frame is drawn: no white window first.
         window::cloak(win.window(), true);
         window::finish_fixed_tool(&win, &ui);
+        if let Some(put) = put {
+            window::settle(&win, put);
+        }
         let mut stage = 0;
         let close_qe = std::mem::take(&mut self.close_qe_after_setup);
         let (me, weak) = (self.me.clone(), win.as_weak());
@@ -4430,10 +4787,8 @@ impl App {
                 }
             });
         });
-        let mut setup = cartsetup::Setup::new(win, cart);
-        setup.undo_mark = undo_mark;
-        setup.bindings = self.lock().bindings_for(id).into_iter().cloned().collect();
-        self.setup = Some(setup);
+        self.setup = Some(cartsetup::Setup::new(win, cart));
+        self.core.tile_setup_opened(id);
         main_off.armed = false;
     }
 
@@ -4445,9 +4800,11 @@ impl App {
             return;
         }
         let Some(s) = self.setup.take() else { return };
+        self.core.tile_setup = None;
         log_info("Cart Setup didn't open in 4 s; main window re-enabled");
         self.lock().edit_in_memory(None);
         self.setup_close_ask = false;
+        self.core.prompts.confirm_setup = None;
         let _ = s.win.hide();
         drop(s);
         if let Some(ui) = self.ui.upgrade() {
@@ -4511,17 +4868,28 @@ impl App {
         self.setup.as_ref().is_some_and(|s| s.changed()) || self.setup_bindings_changed()
     }
 
+    /// Closes Tile setup as its close button does: edits not kept are asked about.
+    fn close_setup_asking(&mut self, intents: &mut Vec<Intent>) {
+        if self.setup_edited() {
+            self.setup_close_ask = true;
+        } else {
+            self.close_setup(false, intents);
+        }
+    }
+
     fn setup_bindings_changed(&self) -> bool {
-        let Some(s) = &self.setup else { return false };
+        let (Some(s), Some(was)) = (&self.setup, &self.core.tile_setup) else { return false };
         let key = |b: &bubble_project::Binding| (b.id, b.source.clone(), b.action);
         let mut now: Vec<_> = self.lock().bindings_for(s.id).into_iter().map(key).collect();
-        let mut was: Vec<_> = s.bindings.iter().map(key).collect();
+        let mut was: Vec<_> = was.bindings().iter().map(key).collect();
         now.sort_by_key(|k| k.0);
         was.sort_by_key(|k| k.0);
         now != was
     }
 
     fn close_setup(&mut self, keep: bool, intents: &mut Vec<Intent>) {
+        // Nothing is kept for a session that has gone.
+        let keep = keep && self.core.tile_setup.is_some();
         // OK with a play delay that cannot be used: Cart Setup stays, showing why.
         if keep && self.setup.as_ref().is_some_and(|s| s.delay_error.is_some()) {
             if let Some(s) = &self.setup {
@@ -4529,7 +4897,11 @@ impl App {
             }
             return;
         }
+        if keep && self.setup_edited() {
+            self.core.tile_setup_kept();
+        }
         let Some(s) = self.setup.take() else { return };
+        let was = self.core.tile_setup.take();
         self.lock().edit_in_memory(None);
         let snap = self.core.snapshot();
         let playing = snap
@@ -4540,17 +4912,19 @@ impl App {
         // here stops: nothing else could set it going again.
         let paused = playing && snap.runtime.get(&s.id).is_some_and(|r| r.speed < 0.005);
         if keep && s.changed() {
-            intents.push(Intent::ReplaceCart(s.draft.clone()));
+            let (was, now) = (Box::new(s.base.clone()), Box::new(s.draft.clone()));
+            intents.push(Intent::ReplaceCartOf(was, now, s.file.clone().map(Box::new)));
         }
-        if !keep && s.replaced {
-            // The old file back; what played was the new one.
+        let replaced = was.as_ref().is_some_and(|w| w.replaced());
+        if !keep && let Some(was) = &was {
+            // The old file back, also if the new one is still on its way.
+            intents.extend(self.core.cancel_tile_setup(was));
+        }
+        if !keep && replaced {
+            // What played was the new one.
             if playing {
                 log_info("Tile setup stopped the cart: closed with its file replaced");
                 intents.push(Intent::KillCart(s.id));
-            }
-            let mut c = self.lock();
-            while c.undo_len() > s.undo_mark {
-                c.undo();
             }
         } else if paused {
             log_info("Tile setup stopped the cart: closed while it was held paused");
@@ -4562,15 +4936,16 @@ impl App {
             intents.push(Intent::CancelLearn);
         }
         // Learn and ✕ went straight to the session: Cancel takes them back (B-108).
-        // Not when a session coming in closed it: these belong to the old one.
-        if !keep && !self.core.session_loading() {
-            intents.push(Intent::RestoreBindings(s.id, s.bindings.clone()));
+        // In line behind edits still waiting, which may be some of those.
+        if !keep && let Some(was) = &was {
+            intents.push(Intent::RestoreBindings(s.id, was.bindings().to_vec()));
         }
         if self.picker_setup {
             self.picker.close();
             self.picker_setup = false;
         }
         self.setup_close_ask = false;
+        self.core.prompts.confirm_setup = None;
         let Some(ui) = self.ui.upgrade() else {
             let _ = s.win.hide();
             return;
@@ -4607,8 +4982,8 @@ impl App {
     /// Opens Settings at a page if given (0 Appearance, 1 Playback, 2 Audio, 3 Controllers, 4 Pages,
     /// 5 Groups, 6 Session), or brings it to the
     /// front. One window for this computer's settings and the session's (D-74): it
-    /// opens at 920 × 620 with its title bar, smaller on a smaller screen, and keeps the
-    /// main window off until it closes.
+    /// opens at 920 × 620 with its title bar, shorter only on a screen that cannot hold
+    /// that, and keeps the main window off until it closes.
     fn open_settings(&mut self, section: Option<i32>) {
         // Quick edit closes behind Settings: what Settings changes (outputs, groups)
         // would not show in it until reopened (owner, 2026-12-19).
@@ -4631,7 +5006,6 @@ impl App {
         if let Some(i) = section {
             win.set_section(i);
         }
-        window::remember_menu();
         wire_settings(&win, &self.me);
         wire_session_settings(&win, &self.me);
         self.core.scan_devices();
@@ -4642,12 +5016,8 @@ impl App {
         let mut s = settings::Settings::new(win, &self.core);
         s.show(&self.core, &snap);
         // 920 × 620 with the title bar (owner, 2026-12-17), never kept; a long page
-        // scrolls. Centred on the screen every time.
-        const TITLE: f32 = 32.0;
-        const W: f32 = 920.0;
-        let h = window::settings_height(ui.window(), 620.0 - TITLE, 620.0 - TITLE);
-        s.win.window().set_size(slint::LogicalSize::new(W, h));
-        window::centre_on_screen(s.win.window(), ui.window(), W, h);
+        // scrolls. Over the main window every time, as Tile setup.
+        let put = window::open_over(s.win.window(), ui.window(), (920.0, 588.0), (920.0, 420.0));
         if let Err(e) = s.win.show() {
             // As Tile setup: no window, so the main window stays on.
             log_info(&format!("Settings could not be shown: {e}"));
@@ -4658,6 +5028,9 @@ impl App {
             return;
         }
         window::finish_fixed_tool(&s.win, &ui);
+        if let Some(put) = put {
+            window::settle(&s.win, put);
+        }
         // The main window stays off while Settings is open (as for Cart Setup); hot
         // keys and MIDI still play, as from every window (D-56).
         window::set_enabled(ui.window(), false);
@@ -4692,7 +5065,7 @@ impl App {
             || (self.dialog.is_none()
                 && !self.confirm_close
                 && !self.confirm_quit
-                && !self.setup_close_ask)
+                && !self.setup_asked())
     }
 
     /// Settings did not open in time: drops it and turns the main window back on, with a
@@ -4728,7 +5101,7 @@ impl App {
     fn close_playout_log(&mut self) {
         if let Some(l) = self.playout_log.take() {
             let w = l.win.window();
-            self.log_place = Some((w.position(), w.size().to_logical(w.scale_factor())));
+            self.log_place = Some(window::keep(w));
             let v = &l.win;
             self.log_columns = Some([
                 v.get_col_cart(),
@@ -4752,7 +5125,6 @@ impl App {
         Trail::attach(&win);
         settings::share_theme!(ui, win);
         win.set_window_icon(window::icon());
-        window::remember_menu();
         wire_playout_log(&win, &self.me);
         if let Some([cart, started, duration, source, result]) = self.log_columns {
             win.set_col_cart(cart);
@@ -4767,22 +5139,44 @@ impl App {
         let mut l = playoutlog::PlayoutLog::new(win);
         l.show(&self.core, &self.core.snapshot());
         // Where it was last closed, if that is still on a screen; else over the window.
-        match self.log_place.filter(|(p, _)| window::on_a_screen(ui.window(), *p)) {
-            Some((p, z)) => {
-                // Placed first, then sized: on a screen of another scale Windows
-                // rescales a window as it moves there.
-                l.win.window().set_position(p);
-                l.win.window().set_size(z);
-            }
-            None => window::place_over(l.win.window(), ui.window(), 640.0, 480.0),
-        }
+        let w = l.win.window();
+        let put = self
+            .log_place
+            .and_then(|kept| window::put_back(w, ui.window(), kept))
+            // Its size in playoutlog.slint, and the least it can be made.
+            .or_else(|| window::open_over(w, ui.window(), (940.0, 480.0), (620.0, 260.0)));
         let _ = l.win.show();
         window::finish_tool(&l.win, &ui);
+        if let Some(put) = put {
+            window::settle(&l.win, put);
+        }
         self.playout_log = Some(l);
     }
 
-    /// Opens a cart's Speed Bar, or brings it to the front. With four open, the oldest
-    /// closes first.
+    /// A tile, if it is on the page shown, in the main window's coordinates.
+    fn tile_area(&self, ui: &MainWindow, id: Uuid) -> Option<Area> {
+        self.ids.iter().position(|c| *c == Some(id)).map(|i| Area {
+            x: ui.invoke_cell_x(i as i32),
+            y: ui.invoke_cell_y(i as i32),
+            w: ui.invoke_cell_w(),
+            h: ui.invoke_cell_h(),
+        })
+    }
+
+    /// Where quick edit is while it is open, likewise.
+    fn quick_edit_area(&self, ui: &MainWindow) -> Option<Area> {
+        let tile = self.tile_area(ui, self.quick_edit?)?;
+        let wall = Area {
+            x: 0.0,
+            y: ui.get_wall_top(),
+            w: ui.window().size().to_logical(ui.window().scale_factor()).width,
+            h: ui.get_wall_h(),
+        };
+        Some(places::quick_edit(&tile, &wall))
+    }
+
+    /// Opens a cart's Speed Bar below or above its tile (`places::speed_bar`), or brings
+    /// it to the front where it is. With four open, the oldest closes first.
     fn open_speed_bar(&mut self, id: Uuid) {
         if let Some(b) = self.speed_bars.iter().find(|b| b.id == id) {
             let _ = b.win.show();
@@ -4798,21 +5192,23 @@ impl App {
         }
         settings::share_theme!(ui, win);
         win.set_window_icon(window::icon());
-        window::remember_menu();
         wire_speed_bar(&win, &self.me, id);
         let mut b = speedbar::SpeedBar::new(win, id);
         b.show(&self.core.snapshot());
-        // Side by side across the main window's lower part, one place per bar.
-        let n = self.speed_bars.len() as f32;
-        let s = ui.window().scale_factor();
-        let (pos, size) = (ui.window().position(), ui.window().size());
-        let x = pos.x as f32 / s + 24.0 + n * 380.0;
-        let y = (pos.y as f32 + size.height as f32) / s - 200.0 - 120.0;
-        b.win
-            .window()
-            .set_position(slint::LogicalPosition::new(x, y.max(0.0)));
+        let put = window::place_speed_bar(
+            b.win.window(),
+            ui.window(),
+            (360.0, b.win.get_full_height()),
+            self.tile_area(&ui, id),
+            self.quick_edit_area(&ui),
+            self.speed_bars.iter().map(|o| (o.win.window(), o.opened_at)),
+        );
+        b.opened_at = put.map(|(at, _)| at);
         let _ = b.win.show();
         window::finish_fixed_tool(&b.win, &ui);
+        if let Some((_, put)) = put {
+            window::settle(&b.win, put);
+        }
         self.speed_bars.push(b);
     }
 
@@ -4884,19 +5280,18 @@ impl App {
             }
             return;
         };
-        // The hotkey, MIDI note and Learn: shown as they change, without rebuilding the panel.
-        let (k, m) = bubble_core::view::key_and_midi_names(&cart, &snap.project);
-        let keys = (
-            k.join("  "),
-            m.join("  "),
-            snap.learning.is_some_and(|l| l.cart == cart.id),
-        );
-        if keys != self.qe_keys {
-            self.qe_keys = keys.clone();
+        // What the session says of the tile (its hotkeys, its group's name): shown as it
+        // changes, without rebuilding the panel.
+        let around = model::QeAround::of(&self.core, snap, &cart);
+        if around != self.qe_around {
             let mut q = ui.get_qe();
-            q.hotkey = keys.0.into();
-            q.midi = keys.1.into();
-            q.learning = keys.2;
+            around.clone().show_in(&mut q);
+            // The panel does not say here what is typed in it: that stays.
+            if let Some(c) = &self.qe_cart {
+                q.label = c.label.as_str().into();
+                q.gain = c.gain_db;
+            }
+            self.qe_around = around;
             ui.set_qe(q);
         }
         if self.qe_soft && self.qe_cart.as_ref() == Some(&cart) {
@@ -4928,37 +5323,29 @@ impl App {
         f(&mut c);
         if c != cart {
             self.qe_cart = Some(c.clone());
-            intents.push(Intent::ReplaceCart(c));
+            intents.push(Intent::ReplaceCart(Box::new(cart), Box::new(c)));
         }
     }
 
-    fn qe_choice(&mut self, field: &str, idx: i32, intents: &mut Vec<Intent>) {
-        let Some(cart) = self.qe_cart.clone() else {
-            return;
-        };
-        let idx = idx.max(0) as usize;
-        match field {
-            "output" => self.qe_edit(intents, |c| c.output = bubble_project::output_letter(idx)),
-            "fade" => {
-                let default = self.lock().project().settings.default_fade_out_ms;
-                let (_, values, _) = model::fade_choices(&cart, default);
-                if let Some(v) = values.get(idx).copied() {
-                    let curve = cart.fade_out.map(|f| f.curve).unwrap_or_default();
-                    self.qe_edit(intents, |c| {
-                        c.fade_out = v.map(|ms| FadeSpec {
-                            curve,
-                            ..FadeSpec::ms(ms)
-                        })
-                    });
+    fn qe_choice(&mut self, pick: QePick, intents: &mut Vec<Intent>) {
+        match pick {
+            QePick::Output(i) => {
+                self.qe_edit(intents, |c| c.output = bubble_project::output_letter(i));
+            }
+            QePick::FadeOut(v) => self.qe_edit(intents, |c| {
+                let curve = c.fade_out.map(|f| f.curve).unwrap_or_default();
+                c.fade_out = v.map(|ms| FadeSpec {
+                    curve,
+                    ..FadeSpec::ms(ms)
+                });
+            }),
+            QePick::Group(g) => {
+                // Deleted while the list was open: the tile stays as it is.
+                let there = |g| self.lock().project().groups.iter().any(|x| x.id == g);
+                if g.is_none_or(there) {
+                    self.qe_edit(intents, |c| c.group = g);
                 }
             }
-            "group" => {
-                let group = (idx > 0)
-                    .then(|| self.lock().project().groups.get(idx - 1).map(|g| g.id))
-                    .flatten();
-                self.qe_edit(intents, |c| c.group = group);
-            }
-            _ => {}
         }
     }
 
@@ -4990,12 +5377,7 @@ impl App {
             "clear-midi" => intents.push(Intent::ClearBindings(id, Some(false))),
             "replace" => {
                 if let Some((page, row, col)) = at {
-                    self.files.request(Purpose::Assign {
-                        page,
-                        row,
-                        col,
-                        many: false,
-                    });
+                    self.ask_for_files(page, row, col, false);
                 }
                 self.close_quick_edit();
             }
@@ -5037,6 +5419,7 @@ impl App {
                 if let (Some(ui), Some(cart)) = (self.ui.upgrade(), self.qe_cart.as_ref()) {
                     let [r, g, b] = model::parse_rgb(cart.color.as_deref())
                         .unwrap_or(model::DEFAULT_CART_COLOR);
+                    self.picker_cart = self.quick_edit;
                     self.picker.open((r, g, b), ui.window());
                 }
             }
@@ -5050,14 +5433,15 @@ impl App {
         let p = &self.core.prompts;
         if p.error.is_some() {
             Some(Dialog::Error)
-        } else if self.setup_close_ask {
+        } else if self.setup_asked() {
             Some(Dialog::SetupClose)
         } else if self.confirm_close {
             Some(Dialog::ConfirmClose)
         } else if self.confirm_quit {
             Some(Dialog::ConfirmQuit)
-        } else if !p.recover.is_empty() {
-            Some(Dialog::Recover)
+        } else if !p.recover.is_empty() && !self.core.change_under_way() {
+            // Restoring changes the session too: one at a time.
+            self.core.recover_ready().then_some(Dialog::Recover)
         } else if p.confirm_discard.is_some() {
             Some(Dialog::ConfirmDiscard)
         } else if p.confirm_change.is_some() {
@@ -5112,7 +5496,7 @@ impl App {
     fn start_in_progress(&self) -> bool {
         self.core.opening.is_some()
             || self.core.open_at_start.is_some()
-            || self.core.job.is_some()
+            || self.core.has_jobs()
             || self.core.session_loading()
             || self.core.files.in_progress()
             || self.core.prompts.new_session.is_some()
@@ -5141,25 +5525,79 @@ impl App {
         }
     }
 
+    /// Alerts nobody asked for (low volume after a device came back, a background check's
+    /// warning) and late questions wait until nothing has played for a couple of seconds
+    /// and no session is loading: a modal then would lock the tiles mid-show. Meanwhile
+    /// the alerts in the page bar carry them.
+    fn quiet(&self, snap: &Snapshot) -> bool {
+        playing_count(snap) == 0
+            && self.last_playing.elapsed() >= Duration::from_secs(2)
+            && !self.core.session_loading()
+    }
+
+    /// The button of an alert's row. Nothing if the row has gone meanwhile.
+    fn alert_action(&mut self, id: u64) {
+        let Some(action) = self.core.alerts().find(|a| a.id == id).and_then(|a| a.action) else {
+            return;
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_alerts_open(false);
+        }
+        match action {
+            Action::AudioSettings => self.open_settings(Some(2)),
+            Action::Relink => self.relink = true,
+            Action::Locate(asset) => {
+                let snap = self.core.snapshot();
+                self.locate(&snap, asset);
+            }
+        }
+    }
+
+    /// Opens the Open panel to choose another file for this one.
+    fn locate(&mut self, snap: &Snapshot, asset: Uuid) {
+        let name = |path: &str| {
+            let name = std::path::Path::new(path).file_name();
+            name.map_or(path.into(), |n| n.to_string_lossy().to_string())
+        };
+        let file = snap.project.asset(asset).map(|a| name(&a.path)).unwrap_or_default();
+        self.core.files.request_titled(
+            Purpose::Relink(asset),
+            format!("Locate \u{201c}{file}\u{201d}"),
+        );
+    }
+
+    /// The alerts, their button in the page bar, and their list: opened by that button only,
+    /// it closes when its last row goes.
+    fn show_alerts(&mut self, ui: &MainWindow, snap: &Snapshot) {
+        let open = ui.get_alerts_open();
+        let side = if self.prefs.bar_top { Open::Downwards } else { Open::Upwards };
+        self.core.update_alerts(snap, open.then_some(side));
+        let rows = model::alert_rows(&self.core);
+        ui.set_alert_level(model::alert_level(&self.core));
+        ui.set_alerts_open(open && !rows.is_empty());
+        keep_places(&self.alert_rows, rows.len(), side);
+        sync(&self.alert_rows, rows);
+    }
+
     fn show_dialog(&mut self, ui: &MainWindow, snap: &Snapshot) {
         self.rearm_start();
         // A session set to Convert to WAV converts without asking (chosen with it).
-        if let Some(files) = self.core.prompts.convert_offer.take() {
+        if !self.on_the_way_out()
+            && let Some(files) = self.core.prompts.convert_offer.take()
+        {
             self.core.start_conversion(files);
         }
-        // Alerts nobody asked for (low volume after a device came back, a background
-        // check's warning) wait until nothing has played for a couple of seconds and no
-        // session is loading: a modal then would lock the tiles mid-show. Meanwhile the
-        // status line carries them.
-        let playing = snap
-            .runtime
-            .values()
-            .any(|r| matches!(r.state, Cs::Playing | Cs::Stopping));
-        let quiet = !playing
-            && self.last_playing.elapsed() >= Duration::from_secs(2)
-            && !self.core.session_loading();
+        let quiet = self.quiet(snap);
         if quiet {
             self.core.release_held();
+        }
+        self.core.poll_recover_times();
+        // The page asked about has gone, or its session: the question goes by itself.
+        if self.delete_page.is_some_and(|at| self.page_now(at).is_none()) {
+            self.delete_page = None;
+            if self.alert_for == Some(Dialog::DeletePage) && self.alerts.withdraw() {
+                log_info("the page to delete has gone: the question is taken down");
+            }
         }
         let d = self.current_dialog(quiet);
         self.dialog = d;
@@ -5167,6 +5605,18 @@ impl App {
         // another dialog's turn): keys follow the dialog again.
         if self.alerts.waiting() && d != self.alert_for {
             self.alerts.forget_failure();
+        }
+        // A session came in while the Start box was up (a file opened from the Finder or
+        // Explorer as Bubble started, say): the box goes by itself. Left up, it locked the
+        // tiles behind a question that no longer applied. So it does for an error, which
+        // would wait behind it unseen (a dropped file that failed to open before this looked,
+        // B-186); the box comes back after that by itself.
+        if self.alert_for == Some(Dialog::Start)
+            && self.alerts.is_open()
+            && (self.session_open() || self.start_in_progress() || d == Some(Dialog::Error))
+            && self.alerts.withdraw()
+        {
+            log_info("a session is opening or open, or an error is due: the Start box is taken down");
         }
         let busy = self.alerts.is_open() || self.save_open || self.core.files.is_open();
         // New Session, Save As, Import: the system Save panel.
@@ -5187,7 +5637,7 @@ impl App {
                 self.save_open = true;
                 let tx = self.save_tx.clone();
                 let wake = self.core.repaint.clone();
-                savepanel::show(
+                (self.save_panel)(
                     req,
                     ui.window(),
                     Box::new(move |c| {
@@ -5232,17 +5682,7 @@ impl App {
                 }
             }
             Dialog::ConfirmQuit => {
-                let playing = snap
-                    .runtime
-                    .values()
-                    .filter(|r| {
-                        matches!(
-                            r.state,
-                            bubble_control::CartState::Playing
-                                | bubble_control::CartState::Stopping
-                        )
-                    })
-                    .count();
+                let playing = playing_count(snap);
                 // "Quit" on a Mac, "Exit" on Windows, as each names closing an app.
                 let quit = if cfg!(target_os = "macos") {
                     "Quit"
@@ -5251,11 +5691,7 @@ impl App {
                 };
                 Alert {
                     title: format!("{quit} BubbleWorks?"),
-                    info: match playing {
-                        0 => String::new(),
-                        1 => "1 tile is playing and will stop.".into(),
-                        n => format!("{n} tiles are playing and will stop."),
-                    },
+                    info: will_stop(playing),
                     buttons: buttons(&[quit.into(), "Cancel".into()]),
                     // Nothing will be lost: Bubble's logo, not a warning sign. Carts
                     // playing keep the warning (they will stop).
@@ -5268,31 +5704,15 @@ impl App {
                 // The question is always about this session (it closes first) and the
                 // button is the verb, so they agree.
                 let (title, button) = match p.confirm_change.as_ref() {
-                    Some(PendingAction::Restore(_)) => (
-                        format!("Replace \u{201c}{s}\u{201d} with the backup?"),
+                    Some(PendingAction::Restore(b)) => (
+                        b.question(&s, jiff::Zoned::now().date()),
                         "Restore".into(),
                     ),
                     _ => (format!("Close \u{201c}{s}\u{201d}?"), name("Close", "Close")),
                 };
-                let playing = snap
-                    .runtime
-                    .values()
-                    .filter(|r| {
-                        matches!(
-                            r.state,
-                            bubble_control::CartState::Playing
-                                | bubble_control::CartState::Stopping
-                        )
-                    })
-                    .count();
-                let playing = match playing {
-                    0 => String::new(),
-                    1 => "1 tile is playing and will stop.".into(),
-                    n => format!("{n} tiles are playing and will stop."),
-                };
                 Alert {
                     title,
-                    info: playing,
+                    info: will_stop(playing_count(snap)),
                     buttons: buttons(&[button, "Cancel".into()]),
                     ..Default::default()
                 }
@@ -5306,10 +5726,20 @@ impl App {
                 } else {
                     format!("Do you want to save changes to {}?", session())
                 },
-                info: name(
-                    "Your changes will be lost if you don\u{2019}t save them.",
-                    "",
-                ),
+                info: {
+                    let lost = name(
+                        "Your changes will be lost if you don\u{2019}t save them.",
+                        "",
+                    );
+                    // Which backup comes next: there is no other question about it.
+                    let next = match p.confirm_discard.as_ref() {
+                        Some(PendingAction::Restore(b)) if d == Dialog::ConfirmDiscard => {
+                            b.after_changes(jiff::Zoned::now().date())
+                        }
+                        _ => String::new(),
+                    };
+                    sentences(&[next, will_stop(playing_count(snap)), lost])
+                },
                 buttons: buttons(&[
                     "Save".into(),
                     "Cancel".into(),
@@ -5327,9 +5757,14 @@ impl App {
                     .unwrap_or_default();
                 Alert {
                     title: format!("Restore unsaved changes to \u{201c}{n}\u{201d}?"),
-                    info: "BubbleWorks closed before they were saved. Restoring doesn\u{2019}t change \
-                           the session file until you save."
-                        .into(),
+                    info: sentences(&[
+                        "BubbleWorks closed before they were saved.".into(),
+                        self.core.recover_time().map_or(String::new(), |at| {
+                            let at = bubble_core::backups::label(at, jiff::Zoned::now().date());
+                            format!("They are from {at}.")
+                        }),
+                        "Restoring doesn\u{2019}t change the session file until you save.".into(),
+                    ]),
                     buttons: buttons(&[
                         "Restore".into(),
                         name("Discard Changes", "Discard changes"),
@@ -5341,8 +5776,8 @@ impl App {
             Dialog::ImportChoice => {
                 let n = p
                     .import_choice
-                    .as_deref()
-                    .and_then(|p| p.file_name())
+                    .as_ref()
+                    .and_then(|c| c.file.file_name())
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 Alert {
@@ -5454,11 +5889,9 @@ impl App {
                 ..Default::default()
             },
             Dialog::DeletePage => {
-                let page = self.delete_page.unwrap_or(0);
-                let n = snap
-                    .project
-                    .pages
-                    .get(page)
+                let n = self
+                    .delete_page
+                    .and_then(|at| snap.project.pages.iter().find(|p| p.id == at.id))
                     .map(|p| p.name.clone())
                     .unwrap_or_default();
                 Alert {
@@ -5562,7 +5995,7 @@ impl App {
     /// The Save panel closed: create the session there, or ask Audio files first.
     fn save_chosen(&mut self, choice: Option<savepanel::Choice>, intents: &mut Vec<Intent>) {
         let Some(c) = choice else {
-            self.core.prompts.new_session = None;
+            self.core.new_session_cancelled();
             return;
         };
         let Some(dir) = c.path.parent().map(|p| p.to_path_buf()) else {
@@ -5594,12 +6027,13 @@ impl App {
     /// Creates the session; if that fails (a session already there), says why.
     fn create_new_session(&mut self, intents: &mut Vec<Intent>) {
         self.core.create_session(intents);
-        if let Some(ns) = self.core.prompts.new_session.take() {
-            let why = ns.error.unwrap_or_default();
+        if let Some(ns) = &self.core.prompts.new_session {
+            let why = ns.error.as_deref().unwrap_or_default();
             self.core.prompts.error = Some(format!(
                 "BubbleWorks couldn\u{2019}t create the session \u{201c}{}\u{201d}.\n{why}",
                 ns.name
             ));
+            self.core.new_session_cancelled();
         }
     }
 
@@ -5618,11 +6052,32 @@ impl App {
             }
             Dialog::Recover => self.dialog_row(0, i, intents),
             Dialog::SetupClose => {
-                self.setup_close_ask = false;
+                let own = std::mem::take(&mut self.setup_close_ask);
+                let then = self.core.prompts.confirm_setup.take();
                 match i {
                     0 => self.close_setup(true, intents),
                     2 => self.close_setup(false, intents),
                     _ => {}
+                }
+                let Some(then) = then else { return };
+                // Cancelled, or it stays open to show what cannot be kept.
+                if self.setup.is_some() {
+                    // The close button's question was up already: the answer was not about a
+                    // file opened behind it.
+                    if own {
+                        self.core.offer_again(then);
+                    }
+                    return;
+                }
+                // What it closed for goes on, asking about the session as always.
+                self.apply_intents(std::mem::take(intents));
+                match then {
+                    AfterSave::Perform(a) => {
+                        let snap = self.core.snapshot();
+                        self.core.after_setup(a, &snap, intents);
+                    }
+                    AfterSave::Quit => self.ask_to_quit(),
+                    AfterSave::Assign(..) => {}
                 }
             }
             Dialog::Start => {
@@ -5634,10 +6089,9 @@ impl App {
                     log_info("Start box answered while a session was opening or open: answer ignored");
                 } else {
                     match i {
-                        0 => self
-                            .core
-                            .begin_new_session(String::new(), AfterCreate::Empty),
-                        1 => self.core.files.request(Purpose::Open),
+                        // An untitled session without tiles may still have work in it.
+                        0 => self.request_from_ui(PendingAction::New, intents),
+                        1 => self.core.files.request(Purpose::Open(None)),
                         _ => self.quit_after_apply(),
                     }
                 }
@@ -5651,25 +6105,13 @@ impl App {
             }
             Dialog::Relink => {
                 // Locate… opens the Open panel for the first missing file; whatever is
-                // still missing after it stays in the status line (click to come back).
+                // still missing after it stays in the alerts (Locate file… comes back here).
                 self.relink = false;
                 let snap = self.core.snapshot();
                 if i == 0
                     && let Some(a) = snap.missing.first()
                 {
-                    let file = snap
-                        .project
-                        .asset(*a)
-                        .map(|x| {
-                            std::path::Path::new(&x.path)
-                                .file_name()
-                                .map_or(x.path.clone(), |n| n.to_string_lossy().to_string())
-                        })
-                        .unwrap_or_default();
-                    self.core.files.request_titled(
-                        Purpose::Relink(*a),
-                        format!("Locate \u{201c}{file}\u{201d}"),
-                    );
+                    self.locate(&snap, *a);
                 }
             }
             _ => self.dialog_button(i, intents),
@@ -5685,14 +6127,8 @@ impl App {
             (Dialog::ConfirmClose, 0) => {
                 log_info("unsaved changes question answered: save");
                 self.confirm_close = false;
-                if snap.path.is_some() {
-                    // Quits once it is safely written (`tick`), and not if that fails.
-                    intents.push(Intent::Save);
-                    self.core.after_save = Some(AfterSave::Quit);
-                } else {
-                    // Untitled: Save As first; quitting is left to the operator.
-                    self.core.save_or_save_as(&snap, intents);
-                }
+                // Quits once it is safely written (`tick`), and not if that fails.
+                self.core.save_first(AfterSave::Quit, &snap, intents);
             }
             (Dialog::ConfirmClose, 2) => {
                 log_info("unsaved changes question answered: don't save");
@@ -5717,7 +6153,7 @@ impl App {
                 if let Some(action) = p.confirm_change.take()
                     && i == 0
                 {
-                    self.core.perform(action, intents);
+                    self.core.close_agreed(action, &snap, intents);
                 }
             }
             (Dialog::ConfirmDiscard, i) => {
@@ -5725,39 +6161,22 @@ impl App {
                 if let Some(action) = action {
                     match i {
                         0 => {
-                            // An untitled session goes to the Save panel first; it is
-                            // not closed meanwhile.
-                            let untitled = snap.path.is_none();
-                            self.core.save_or_save_as(&snap, intents);
-                            if !untitled {
-                                // Follows once it is safely written, and not if that
-                                // fails, so the changes are still there.
-                                self.core.after_save = Some(AfterSave::Perform(action));
-                            } else if !matches!(
-                                action,
-                                PendingAction::Close | PendingAction::Browse
-                            ) {
-                                self.core.perform(action, intents);
-                            }
+                            // Follows once it is safely written, and not if that
+                            // fails, so the changes are still there.
+                            self.core
+                                .save_first(AfterSave::Perform(action), &snap, intents);
                         }
-                        2 => self.core.perform(action, intents),
+                        2 => self.core.leave_unsaved(action, intents),
                         _ => {}
                     }
                 }
             }
             (Dialog::ImportChoice, i) => {
-                if let Some(path) = p.import_choice.take() {
+                if let Some(choice) = p.import_choice.take() {
                     match i {
-                        0 => {
-                            self.core.end_change();
-                            self.core.import_into_current(path);
-                        }
-                        2 => self.core.request_chosen(
-                            PendingAction::Import(path),
-                            &snap,
-                            intents,
-                        ),
-                        _ => self.core.end_change(),
+                        0 => self.core.import_into_current(choice.file),
+                        2 => self.core.import_as_new(choice, &snap, intents),
+                        _ => {}
                     }
                 }
             }
@@ -5810,17 +6229,13 @@ impl App {
                     && i == 0
                     && self.settings.is_some()
                 {
-                    let snap = self.core.snapshot();
-                    let mut groups = snap.project.groups.clone();
-                    if let Some(row) = groups.iter().position(|g| g.id == id) {
-                        groups.remove(row);
-                        intents.push(Intent::SetGroups(groups));
-                    }
+                    intents.push(Intent::RemoveGroup(id));
                 }
             }
             (Dialog::DeletePage, i) => {
-                if let Some(p) = self.delete_page.take()
+                if let Some(at) = self.delete_page.take()
                     && i == 0
+                    && let Some(p) = self.page_now(at)
                 {
                     intents.push(Intent::RemovePage(p));
                 }
@@ -5832,29 +6247,8 @@ impl App {
     fn dialog_row(&mut self, row: usize, action: usize, _intents: &mut Vec<Intent>) {
         match self.dialog {
             Some(Dialog::Recover) => {
-                let Some((file, project)) = self.core.prompts.recover.get(row).cloned() else {
-                    return;
-                };
-                if action == 0 {
-                    match bubble_project::io::load(file.as_path()) {
-                        Ok(p) => {
-                            let mut c = self.lock();
-                            c.replace_project(p, project.clone());
-                            c.set_dirty();
-                            drop(c);
-                            self.core.note_session();
-                        }
-                        Err(e) => self.core.prompts.error = Some(format!("Could not restore: {e}")),
-                    }
-                    self.selected = None;
-                } else {
-                    let _ = std::fs::remove_file(&file);
-                }
-                self.core.prompts.recover.remove(row);
-                // A restored untitled recovery file is no longer needed once loaded.
-                if action == 0 && project.is_none() {
-                    let _ = std::fs::remove_file(&file);
-                }
+                let snap = self.core.snapshot();
+                self.core.answer_recover(row, action == 0, &snap);
             }
             Some(Dialog::Relink) => {
                 let snap = self.core.snapshot();
@@ -5863,6 +6257,84 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The window is to close: whether it stays for now, as something is asked or waited for.
+    fn close_requested(&mut self) -> bool {
+        // A job still running (converting to WAV, copying files) finishes first: its
+        // files would otherwise be made but not in the saved session, and made again
+        // when it next opens. Its progress stays shown and it can be cancelled.
+        // Asked again meanwhile: closing goes ahead now (a job that never ends, a
+        // share that stopped answering, must not keep Bubble open).
+        if let Some(label) = self.core.waited_job().filter(|_| !self.allow_close) {
+            if self.quit_after_job {
+                log_info(&format!(
+                    "close requested again while \"{}\" runs: closing now",
+                    label
+                ));
+                self.core.cancel_jobs();
+            } else {
+                log_info(&format!(
+                    "close requested while \"{}\" runs: closing once it is done",
+                    label
+                ));
+                self.quit_after_job = true;
+                self.core.closing_after_job = Some(label);
+                self.tick();
+                return true;
+            }
+        }
+        if !self.allow_close {
+            self.quit_after_job = false;
+            self.core.closing_after_job = None;
+            self.core.newer_choice();
+            self.ask_to_quit();
+            self.tick();
+            true
+        } else {
+            self.on_exit();
+            false
+        }
+    }
+
+    /// Quitting is waiting for a job, asked about or agreed: Bubble starts nothing by itself
+    /// that changes the session.
+    fn on_the_way_out(&self) -> bool {
+        self.quit_after_job
+            || self.confirm_close
+            || self.confirm_quit
+            || self.quit_asks_setup()
+            || self.allow_close
+    }
+
+    /// Quitting was asked for, and Tile setup's edits are asked about first.
+    fn quit_asks_setup(&self) -> bool {
+        matches!(self.core.prompts.confirm_setup, Some(AfterSave::Quit))
+    }
+
+    /// Whether Tile setup's close question is up, or is to be.
+    fn setup_asked(&self) -> bool {
+        self.setup_close_ask || self.core.prompts.confirm_setup.is_some()
+    }
+
+    /// Quitting is always asked about: the save question when something is unsaved.
+    fn ask_to_quit(&mut self) {
+        // What was typed in Tile setup has its own question, and then this one.
+        let edited = self.setup_edited();
+        self.core.tile_setup_edited(edited);
+        if self.core.ask_about_setup(AfterSave::Quit) {
+            return;
+        }
+        // Edits still on their way in (a slow folder being checked) count as unsaved.
+        let dirty = self.lock().is_dirty() || self.core.has_unapplied_work();
+        if dirty {
+            log_info("close requested: asking about unsaved changes");
+            self.confirm_close = true;
+        } else {
+            // Nothing to save, but quitting is still asked: a show may be on.
+            log_info("close requested: asking whether to quit");
+            self.confirm_quit = true;
         }
     }
 
@@ -5916,7 +6388,7 @@ impl App {
     /// the MIDI light, a window place to save), else the idle second.
     fn other_wake(&self, snap: &Snapshot) -> Duration {
         if snap.pending > 0
-            || self.core.job.is_some()
+            || self.core.has_jobs()
             || self.core.is_preparing()
             || self.core.opening.is_some()
             || self.picker.is_open()
@@ -5993,7 +6465,10 @@ impl App {
     /// loading, as a click would not.
     fn drag_over_tabs(&mut self, ui: &MainWindow, snap: &Snapshot, intents: &mut Vec<Intent>) {
         const HOLD: Duration = Duration::from_millis(500);
-        let tab = (self.drag_hover && !ui.get_blocked() && !self.core.session_loading())
+        let tab = (self.drag_hover
+            && !ui.get_blocked()
+            && self.takes_drops()
+            && !self.core.session_loading())
             .then(|| window::pointer_in_window(ui))
             .flatten()
             .map(|(x, y)| ui.invoke_tab_at(x, y))
@@ -6022,6 +6497,12 @@ impl App {
     /// assigned from the cell under the pointer, or the first empty cell: of the page
     /// whose tab it is dropped on, else of the page shown.
     fn finish_drop(&mut self, intents: &mut Vec<Intent>) {
+        let at = self.ui.upgrade().and_then(|ui| window::pointer_in_window(&ui));
+        self.finish_drop_at(at, intents);
+    }
+
+    /// The same, with the point in the window they are dropped at, if it is known.
+    fn finish_drop_at(&mut self, at: Option<(f32, f32)>, intents: &mut Vec<Intent>) {
         self.drag_hover = false;
         self.drag_tab = None;
         let dropped = std::mem::take(&mut self.drops);
@@ -6031,7 +6512,15 @@ impl App {
         if dropped.is_empty() {
             return;
         }
+        if !self.takes_drops() {
+            log_info("files dropped while the main window is off: not taken");
+            return;
+        }
         let Some(ui) = self.ui.upgrade() else { return };
+        if at.is_some_and(|(x, y)| ui.invoke_on_alert_list(x, y)) {
+            log_info("files dropped on the list of alerts: not taken");
+            return;
+        }
         let snap = self.core.snapshot();
         let ext_in = |p: &PathBuf, list: &[&str]| {
             p.extension()
@@ -6050,9 +6539,8 @@ impl App {
         if files.is_empty() {
             return;
         }
-        let at = window::pointer_in_window(&ui);
         let target = at
-            .map(|(x, y)| ui.invoke_cell_at(x, y))
+            .map(|at| drop_cell(&ui, at))
             .and_then(|idx| self.cell_pos(idx));
         // On a page tab: that page's first empty cells (not while the window is blocked,
         // where a click on a tab does nothing either).
@@ -6155,6 +6643,19 @@ fn time_to_change(rt: &bubble_control::CartRuntime, steps: u32, warn: f32) -> (f
     (next.max(0.0), step)
 }
 
+/// Makes the list of alerts as long as it is to be at the end that moves, for [`sync`] to
+/// fill in: what is drawn under the pointer stays there, so a press on it that was begun
+/// is not lost when a row comes or goes.
+fn keep_places(model: &VecModel<AlertRow>, len: usize, side: Open) {
+    let end = |len: usize| if side == Open::Upwards { 0 } else { len };
+    while model.row_count() > len {
+        model.remove(end(model.row_count() - 1));
+    }
+    while model.row_count() < len {
+        model.insert(end(model.row_count()), AlertRow::default());
+    }
+}
+
 fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     if model.row_count() != rows.len() {
         model.set_vec(rows);
@@ -6190,21 +6691,32 @@ fn open_acknowledgements() {
     }
 }
 
-/// The unused audio files row: "12 files, 340 MB", "Counting…" or "None", and whether
+/// The unused audio files row: "12 files, 340 MB (3 kept for backups)", "Counting…" or "None",
+/// or why it is not known, and whether
 /// Clean up… has anything to do.
 fn unused_text(state: Option<&UnusedState>) -> (String, bool) {
     match state {
         None | Some(UnusedState::Counting) => ("Counting\u{2026}".into(), false),
-        Some(UnusedState::Counted(u)) if u.files.is_empty() => ("None".into(), false),
+        Some(UnusedState::Counted(u)) if u.files.is_empty() => {
+            (format!("None{}", for_backups(u)), false)
+        }
         Some(UnusedState::Counted(u)) => {
             let n = u.files.len();
             let what = if n == 1 { "file" } else { "files" };
-            (format!("{n} {what}, {}", size_text(u.bytes)), true)
+            (format!("{n} {what}, {}{}", size_text(u.bytes), for_backups(u)), true)
         }
-        Some(UnusedState::Failed(e)) => (
-            format!("Could not check: {}", e.lines().next().unwrap_or_default()),
-            false,
-        ),
+        // What could not be read is said whole: nothing is offered.
+        Some(UnusedState::Failed(e)) => {
+            (e.lines().next().unwrap_or_default().trim_end_matches(':').into(), false)
+        }
+    }
+}
+
+/// Said after the unused files: how many more stay because a backup uses them.
+fn for_backups(u: &bubble_core::app::cleanup::Unused) -> String {
+    match u.for_backups {
+        0 => String::new(),
+        n => format!(" ({n} kept for backups)"),
     }
 }
 
@@ -6226,8 +6738,27 @@ fn size_text(bytes: u64) -> String {
 }
 
 #[cfg(test)]
+mod alert_tests;
+#[cfg(test)]
+mod leave_tests;
+#[cfg(test)]
+mod page_menu_tests;
+#[cfg(test)]
+mod quick_edit_tests;
+#[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
+mod setup_tests;
+#[cfg(test)]
+mod start_tests;
+#[cfg(test)]
+mod menu_tests;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod menu_bar_tests;
+
+#[cfg(test)]
 mod wake_tests {
-    use super::time_to_change;
+    use super::{sentences, time_to_change, will_stop};
     use bubble_control::{CartRuntime, CartState};
 
     fn rt(remaining: f32, duration: f32) -> CartRuntime {
@@ -6239,6 +6770,21 @@ mod wake_tests {
             speed: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_question_says_which_tiles_stop_only_when_some_play() {
+        let (next, lost) = ("Next.".to_string(), "Lost.".to_string());
+        assert_eq!(sentences(&[String::new(), will_stop(0), String::new()]), "");
+        assert_eq!(sentences(&[next.clone(), will_stop(0), lost.clone()]), "Next. Lost.");
+        assert_eq!(
+            sentences(&[next, will_stop(1), String::new()]),
+            "Next. 1 tile is playing and will stop."
+        );
+        assert_eq!(
+            sentences(&[String::new(), will_stop(3), lost]),
+            "3 tiles are playing and will stop. Lost."
+        );
     }
 
     #[test]

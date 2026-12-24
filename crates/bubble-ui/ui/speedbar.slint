@@ -338,6 +338,8 @@ export component SpeedBarWindow inherits Window {
     width: 360px;
     // As tall as what it holds.
     height: body.preferred-height;
+    // The same, for placing it before it is shown.
+    out property <length> full-height: body.preferred-height;
     background: Theme.cart-panel;
     default-font-family: Theme.ui-font;
     default-font-size: Theme.mac ? 13px : 14px;

@@ -538,10 +538,11 @@ export component SettingsWindow inherits Window {
     in property <image> window-icon;
     title: Theme.mac ? "" : "Settings";
     icon: window-icon;
-    // Opened at 920 × 620 with its title bar (src/app.rs, open_settings); never kept.
+    // Opened at 920 × 620 with its title bar, shorter on a screen that cannot hold that
+    // (src/app.rs, open_settings); never kept. Never narrower: Pages would be cut off.
     preferred-width: 920px;
     preferred-height: 588px;
-    min-width: 760px;
+    min-width: 920px;
     min-height: 420px;
     background: Theme.mac ? Theme.window-bg.darker(4%) : Theme.window-bg;
     default-font-family: Theme.ui-font;

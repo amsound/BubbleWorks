@@ -1148,6 +1148,21 @@ mod tests {
     }
 
     #[test]
+    fn a_test_does_not_start_with_what_another_one_switched_off() {
+        let _home = quiet_core();
+        // As the last save of another test. One running now may write over it: again.
+        let mut saved = crate::prefs::Prefs::default();
+        saved.toggle_midi("Pad");
+        let until = Instant::now() + Duration::from_secs(20);
+        while crate::prefs::Prefs::load().midi_on("Pad") {
+            assert!(Instant::now() < until, "the preferences were never saved");
+            let _ = saved.save();
+        }
+        let (core, _dir) = quiet_core();
+        assert!(core.prefs.midi_on("Pad"), "switched off by another test");
+    }
+
+    #[test]
     fn switching_on_opens_afresh_after_a_removal_cancelled_the_opening() {
         let (mut core, _dir) = quiet_core();
         core.prefs.midi_seen.push("Pad".into());

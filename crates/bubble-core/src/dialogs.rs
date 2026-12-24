@@ -21,17 +21,20 @@ pub const AUDIO_EXTS: &[&str] = &[
 ];
 
 /// What the chosen file(s) will be used for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Purpose {
     Assign {
-        page: usize,
+        page: crate::app::PageAt,
         row: u16,
         col: u16,
+        /// The tile there, whose file is replaced: it may move meanwhile.
+        tile: Option<Uuid>,
         many: bool,
     },
     Relink(Uuid),
-    /// A Bubble session, or a reference session (.dta) or package (.pkg) to import.
-    Open,
+    /// A Bubble session, or a reference session (.dta) or package (.pkg) to import, and
+    /// the agreement to leave the open session if it was asked for before the panel.
+    Open(Option<crate::app::Agreement>),
     /// Where new sessions are created.
     ChooseFolder,
 }
@@ -41,6 +44,8 @@ pub const OPEN_EXTS: &[&str] = &["bubble", "dta", "pkg"];
 
 pub struct FileDialogs {
     queue: Vec<Purpose>,
+    /// What the open dialog is for, until its answer is taken in.
+    current: Option<Purpose>,
     /// The next dialog's heading (the message line of a Mac panel).
     title: Option<String>,
     busy: Arc<Mutex<bool>>,
@@ -54,6 +59,7 @@ impl FileDialogs {
         let (tx, rx) = channel();
         FileDialogs {
             queue: Vec::new(),
+            current: None,
             title: None,
             busy: Arc::new(Mutex::new(false)),
             tx,
@@ -73,6 +79,11 @@ impl FileDialogs {
         self.queue.push(p);
     }
 
+    /// What was asked for last and is not shown yet.
+    pub fn asked(&self) -> Option<&Purpose> {
+        self.queue.last()
+    }
+
     pub fn is_open(&self) -> bool {
         *self.busy.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -80,6 +91,14 @@ impl FileDialogs {
     /// A dialog is asked for or open.
     pub fn in_progress(&self) -> bool {
         !self.queue.is_empty() || self.is_open()
+    }
+
+    /// File ▸ Open's panel is asked for or open, or its answer has not been taken in yet.
+    pub fn choosing_session(&self) -> bool {
+        self.queue
+            .iter()
+            .chain(&self.current)
+            .any(|p| matches!(p, Purpose::Open(_)))
     }
 
     /// Shows the next queued dialog (one at a time). Call from the UI thread.
@@ -95,6 +114,7 @@ impl FileDialogs {
         }
         let purpose = self.queue.remove(0);
         self.queue.clear();
+        self.current = Some(purpose.clone());
         let title = self.title.take();
         *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
 
@@ -128,7 +148,7 @@ impl FileDialogs {
                         .collect()
                 })
             }
-            Purpose::Open => {
+            Purpose::Open(_) => {
                 let f = rfd::AsyncFileDialog::new()
                     .set_parent(parent)
                     .add_filter("BubbleWorks session or SpotOn session/package", OPEN_EXTS)
@@ -184,7 +204,18 @@ impl FileDialogs {
     /// Finished dialogs, with the paths chosen (none when cancelled).
     pub fn poll(&mut self) -> Vec<(Purpose, Vec<PathBuf>)> {
         // Cancelled dialogs too (no paths), so a caller can end what waited on them.
-        self.rx.try_iter().collect()
+        let done: Vec<_> = self.rx.try_iter().collect();
+        // The next dialog may be up by now: only its own answer ends it.
+        self.current.take_if(|c| done.iter().any(|(p, _)| p == c));
+        done
+    }
+
+    /// Answers the dialog asked for as if it had been shown (no paths: cancelled).
+    #[cfg(test)]
+    pub(crate) fn answer(&mut self, paths: Vec<PathBuf>) {
+        let purpose = self.queue.remove(0);
+        self.current = Some(purpose.clone());
+        self.tx.send((purpose, paths)).unwrap();
     }
 }
 
@@ -244,5 +275,24 @@ pub fn reveal(path: &std::path::Path) {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if let Some(dir) = path.parent() {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_ends_only_its_own_dialog() {
+        let mut f = FileDialogs::new(Arc::new(|| {}));
+        let relink = Purpose::Relink(Uuid::new_v4());
+        // Another dialog's answer is taken in while the Open panel is up.
+        f.current = Some(Purpose::Open(None));
+        f.tx.send((relink, Vec::new())).unwrap();
+        assert_eq!(f.poll().len(), 1);
+        assert!(f.choosing_session(), "the Open panel no longer counts as open");
+        f.tx.send((Purpose::Open(None), Vec::new())).unwrap();
+        assert_eq!(f.poll().len(), 1);
+        assert!(!f.choosing_session());
     }
 }

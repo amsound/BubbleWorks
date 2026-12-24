@@ -139,6 +139,32 @@ component StateRing inherits Rectangle {
     }
 }
 
+// The text of a chip (group, MIDI note, hotkey, output, speed, "+N", MISSING), centred on
+// its capitals and figures rather than on its line. Centring the line (ascent above the
+// baseline, descent below) puts the capitals' middle (ascent + descent - cap height) / 2
+// below the box's middle (descent counts negative), and the faces differ: Segoe UI
+// Variable's ascent (2210 of 2048 units) leaves room for accents far above its capitals
+// (1434), so its chips' text sat 0.064 em low (1.4 px at 200 %); Selawik's is 0.040 em,
+// San Francisco's 0.026 em. So the baseline goes where the font's own metrics put the
+// capitals in the middle: half the box plus half the cap height from the top, in whole
+// device pixels. The renderer rounds the text's origin and its baseline each on its
+// own, so the origin is placed by the baseline's rounded place in the text: two
+// roundings of the whole could leave it a pixel off at 125 or 150 %.
+component ChipText inherits Text {
+    // The chip's height.
+    in property <length> box;
+    // The baseline in the text: its line is centred in the text's height (which Slint
+    // rounds up to a whole pixel), the face's line gap split above and below.
+    property <length> baseline: (self.preferred-height + self.font-metrics.ascent + self.font-metrics.descent) / 2;
+    // A face without a cap height: the line centred, as before.
+    property <length> cap: self.font-metrics.cap-height > 0 ? self.font-metrics.cap-height : self.font-metrics.ascent + self.font-metrics.descent;
+    property <length> want: (root.box + self.cap) / 2;
+    y: (round(self.want / 1phx) - round(self.baseline / 1phx)) * 1phx;
+    height: self.preferred-height;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
 // How cart labels look (Session Settings ▸ Display).
 export struct LabelStyle {
     font: string,
@@ -256,6 +282,9 @@ export component TileView inherits Rectangle {
             root.hide-tip();
         }
     }
+    // The chips' ChipText sets its own y, so Slint leaves it out of the row's size: the row
+    // (and every chip box) takes its height from the tile number. Fine while chips use the
+    // number's size and face; a larger chip font would need its height counted here.
     property <length> top-h: max(small + 4px, chips.preferred-height);
 
     border-radius: 8px;
@@ -313,13 +342,12 @@ export component TileView inherits Rectangle {
                 background: root.ink.transparentize(80%);
                 horizontal-stretch: 0;
                 min-width: group-text.preferred-width + 12px;
-                group-text := Text {
+                group-text := ChipText {
+                    box: parent.height;
                     text: tile.group;
                     font-size: small * 0.92;
                     color: root.ink;
                     overflow: elide;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
             Rectangle {
@@ -332,13 +360,12 @@ export component TileView inherits Rectangle {
                 border-color: root.ink.transparentize(15%);
                 horizontal-stretch: 0;
                 min-width: midi-text.preferred-width + 12px;
-                midi-text := Text {
+                midi-text := ChipText {
+                    box: parent.height;
                     text: tile.midi;
                     font-size: small;
                     font-weight: 600;
                     color: root.ink;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
             // A prominent "keycap", so the operator can read the hotkey at a glance.
@@ -347,13 +374,12 @@ export component TileView inherits Rectangle {
                 background: root.ink.transparentize(12%);
                 horizontal-stretch: 0;
                 min-width: key-text.preferred-width + 12px;
-                key-text := Text {
+                key-text := ChipText {
+                    box: parent.height;
                     text: tile.triggers;
                     font-size: small;
                     font-weight: 600;
                     color: tile.bg.transparentize(root.dim);
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
         }
@@ -375,13 +401,12 @@ export component TileView inherits Rectangle {
                 horizontal-stretch: 0;
                 border-radius: 4px;
                 background: tile.rerouted ? Theme.rerouted.transparentize(root.dim) : root.ink.transparentize(76%);
-                out-text := Text {
+                out-text := ChipText {
+                    box: parent.height;
                     text: tile.output;
                     font-size: small * 0.92;
                     font-weight: 700;
                     color: tile.rerouted ? #000000.transparentize(root.dim) : root.ink;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
             if tile.speed != "": Rectangle {
@@ -391,13 +416,12 @@ export component TileView inherits Rectangle {
                 horizontal-stretch: 0;
                 border-radius: 4px;
                 background: root.ink.transparentize(80%);
-                speed-text := Text {
+                speed-text := ChipText {
+                    box: parent.height;
                     text: tile.speed;
                     font-size: small * 0.92;
                     font-weight: 600;
                     color: root.ink;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
             // The icons that fit, then "+N" for the rest.
@@ -428,13 +452,12 @@ export component TileView inherits Rectangle {
                     height: small + 4px;
                     border-radius: 4px;
                     background: root.ink.transparentize(80%);
-                    Text {
+                    ChipText {
+                        box: parent.height;
                         text: "+" + icon-box.hidden;
                         font-size: small * 0.92;
                         font-weight: 600;
                         color: root.ink;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
                     }
                 }
             }
@@ -459,14 +482,13 @@ export component TileView inherits Rectangle {
                 horizontal-stretch: 0;
                 border-radius: 4px;
                 background: #00000059.transparentize(root.dim);
-                tag := Text {
+                tag := ChipText {
+                    box: parent.height;
                     text: tile.state == CartState.missing ? "MISSING" : "ERROR";
                     font-size: small * 0.92;
                     font-weight: 700;
                     letter-spacing: 0.6px;
                     color: #ffb4a8.transparentize(root.dim);
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
             // The loop icon, as in the icon row, while Main will start again. It comes

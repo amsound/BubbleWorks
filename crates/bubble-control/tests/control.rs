@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use bubble_control::*;
 use bubble_engine::{EndReason, Engine, EngineConfig, Mixer};
 use bubble_project::{
-    Action, BindingSource, MidiChannel, MidiMessage, OutroStart, Retrigger, Section, Sections,
+    Action, BindingSource, Cart, MidiChannel, MidiMessage, OutroStart, Retrigger, Section, Sections,
     StepScope, StopScope, Trim,
 };
 use uuid::Uuid;
@@ -40,6 +40,19 @@ fn wait_ready(c: &mut Controller) {
         std::thread::sleep(Duration::from_millis(5));
     }
     c.tick();
+}
+
+/// Moves a folder of audio the session uses. Windows renames no folder with a file open
+/// in it, so its files are loaded and closed first, and something else that has one open
+/// for a moment (a virus scan) is waited for.
+fn move_folder(c: &mut Controller, from: &Path, to: &Path) {
+    wait_ready(c);
+    let t = Instant::now();
+    while let Err(e) = std::fs::rename(from, to) {
+        assert!(t.elapsed() < Duration::from_secs(10), "audio folder not moved: {e}");
+        c.tick();
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Advances the engine by `frames` and processes events.
@@ -165,7 +178,7 @@ fn step_session() -> (Controller, Mixer, Vec<Uuid>, tempfile::TempDir) {
     tone_wav(&wav, 1.0);
     let (mut c, m) = setup();
     c.resize_page(0, 2, 3).unwrap();
-    let mut ids: Vec<Uuid> = (0..4).map(|i| c.assign_file(0, 0, i, &wav).unwrap()).collect();
+    let mut ids: Vec<Uuid> = (0..4).map(|i| c.assign_file(0, i / 3, i % 3, &wav).unwrap()).collect();
     let p2 = c.add_page("Two", 2, 3).unwrap();
     ids.push(c.assign_file(p2, 0, 0, &wav).unwrap());
     ids.push(c.assign_file(p2, 0, 1, &wav).unwrap());
@@ -568,16 +581,8 @@ fn missing_file_is_rejected_then_relinked() {
         "stored relative"
     );
     c.save().unwrap();
-    // Loaded and closed first: Windows renames no folder with a file open in it.
-    wait_ready(&mut c);
-
     // Move the audio folder (outside the project's search paths): both carts go missing.
-    let t = Instant::now();
-    while let Err(e) = std::fs::rename(&audio, dir.path().join("Sounds")) {
-        assert!(t.elapsed() < Duration::from_secs(10), "audio folder not moved: {e}");
-        c.tick();
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    move_folder(&mut c, &audio, &dir.path().join("Sounds"));
     let mut p = c.project().clone();
     p.assets.iter_mut().for_each(|a| a.absolute_hint = None);
     c.replace_project(p, Some(path.clone()));
@@ -687,6 +692,78 @@ fn grid_edits_are_validated() {
     assert!(c.project().pages[0].cell(0, 0).is_some());
     c.clear_cell(0, 0, 0);
     assert!(c.project().assets.is_empty(), "unused asset pruned");
+}
+
+#[test]
+fn no_tile_is_put_outside_the_grid() {
+    let (mut c, _m) = setup();
+    let file = test_file("ding_16_48_AB.wav");
+    c.assign_file(0, 0, 0, &file).unwrap();
+    let (rows, cols) = (c.project().pages[0].rows, c.project().pages[0].cols);
+    let before = c.project().clone();
+    let steps = c.undo_len();
+    let inside = (0, 0, 0);
+    for outside in [(0, rows, 0), (0, 0, cols), (1, 0, 0)] {
+        c.move_cell(inside, outside);
+        c.move_cell(outside, inside);
+        assert_eq!(c.undo_len(), steps, "{outside:?}: a step for nothing");
+        let (p, row, col) = outside;
+        assert!(c.assign_files(p, row, col, &[file.clone(), file.clone()]).is_empty());
+        assert!(c.assign_file(p, row, col, &file).is_err());
+        assert!(*c.project() == before, "{outside:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    c.save_as(&dir.path().join("Show.bubble")).unwrap();
+}
+
+#[test]
+fn another_project_starts_with_no_undo_and_a_cancelled_one_gives_it_back() {
+    let (mut c, _m) = setup();
+    let name = |c: &Controller| c.project().name.clone();
+    c.assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav"))
+        .unwrap();
+    c.add_page("Two", 4, 6);
+    c.undo();
+    assert!(c.can_undo() && c.can_redo());
+    let (was, no) = (c.project_shared(), c.session_no());
+
+    let old = c.replace_project(Controller::new_project("B"), None);
+    assert!(!c.can_undo() && !c.can_redo());
+    assert_ne!(c.session_no(), no);
+    assert!(!c.undo() && !c.redo());
+    assert_eq!(name(&c), "B");
+    assert_eq!(old.projects().count(), 2);
+
+    // Called off: as it was, one step each way.
+    c.put_back(was, None, old);
+    assert_eq!(c.session_no(), no);
+    assert_eq!((name(&c), c.project().pages.len()), ("Test".to_string(), 1));
+    assert!(c.redo());
+    assert_eq!(c.project().pages.len(), 2);
+    assert!(c.undo() && c.undo());
+    assert_eq!(c.project().carts().count(), 0);
+    assert!(!c.can_undo());
+    // A session that comes in after that is not taken for the one called off.
+    let b = no + 1;
+    c.replace_project(Controller::new_project("C"), None);
+    assert!(c.session_no() != no && c.session_no() != b);
+}
+
+#[test]
+fn the_first_edit_after_another_project_came_in_is_its_own_undo_step() {
+    let (mut c, _m) = setup();
+    let cart = c
+        .assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav"))
+        .unwrap();
+    c.edit_cart(cart, |x| x.gain_db = -1.0);
+    // The same session once more (a backup): the same tile, edited within the second.
+    let same = c.project().clone();
+    c.replace_project(same, None);
+    c.edit_cart(cart, |x| x.gain_db = -2.0);
+    assert_eq!(c.undo_len(), 1);
+    assert!(c.undo());
+    assert_eq!(c.project().cart(cart).unwrap().gain_db, -1.0);
+    assert!(!c.can_undo());
 }
 
 #[test]
@@ -1290,6 +1367,803 @@ fn converting_to_wav_keeps_the_trimmed_duration() {
     let rt = c.runtime()[&a];
     assert!((rt.duration_s - 0.1).abs() < 0.001, "{}", rt.duration_s);
     assert_eq!(state(&c, a), CartState::Playing);
+}
+
+/// The tile's trim and the points of its sections, in milliseconds of its file.
+fn points_ms(c: &Controller, tile: Uuid, rate: u32) -> Vec<u64> {
+    let cart = c.project().cart(tile).unwrap();
+    let s = cart.sections;
+    let parts = [
+        cart.trim,
+        s.map(|s| s.main),
+        s.and_then(|s| s.intro).map(Section::trim),
+        s.and_then(|s| s.outro).map(Section::trim),
+    ];
+    let ms = |f: u64| (f as f64 * 1000.0 / rate as f64).round() as u64;
+    parts.into_iter().flatten().flat_map(|t| [ms(t.in_frames), ms(t.out_frames)]).collect()
+}
+
+#[test]
+fn undo_and_redo_keep_a_converted_file_s_points_at_the_same_times() {
+    // Converted as it was last edited, and with two steps there to be redone.
+    for undone in [0, 2] {
+        converted_with(undone);
+    }
+}
+
+fn converted_with(undone: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _m) = setup();
+    let tile = c.assign_file(0, 0, 0, &test_file("1kHz_16_44_AB_0.wav")).unwrap();
+    wait_ready(&mut c);
+    let part = |a: u64, b: u64| Trim { in_frames: a * 441 / 10, out_frames: b * 441 / 10 };
+    let section = |t: Trim| Section { in_frames: t.in_frames, out_frames: t.out_frames, on: true };
+    let mut seen = vec![points_ms(&c, tile, 44_100)];
+    c.edit_cart(tile, |x| x.trim = Some(part(100, 200)));
+    seen.push(points_ms(&c, tile, 44_100));
+    // (Two edits of one tile in a row are one undo step.)
+    c.add_page("Two", 4, 4);
+    seen.push(points_ms(&c, tile, 44_100));
+    c.edit_cart(tile, |x| {
+        x.trim = Some(part(150, 300));
+        x.sections = Some(Sections {
+            on: true,
+            intro: Some(section(part(10, 50))),
+            main: part(50, 250),
+            outro: Some(section(part(250, 400))),
+            outro_starts: OutroStart::EndOfMain,
+            outro_trigger: false,
+        });
+    });
+    seen.push(points_ms(&c, tile, 44_100));
+    assert_eq!(seen[3], [150, 300, 50, 250, 10, 50, 250, 400]);
+    c.add_page("Three", 4, 4);
+    seen.push(points_ms(&c, tile, 44_100));
+    for _ in 0..undone {
+        assert!(c.undo());
+    }
+
+    let asset = c.project().cart(tile).unwrap().asset.unwrap();
+    let src = c.asset_files()[0].1.clone();
+    let wav = dir.path().join("tone.wav");
+    let info = bubble_engine::loader::convert_to_wav(&src, &wav, SR).unwrap();
+    c.apply_conversions(&[Conversion {
+        asset,
+        file: wav.clone(),
+        from_rate: info.sample_rate,
+        to_rate: SR,
+    }]);
+    wait_ready(&mut c);
+    let check = |c: &Controller, at: usize| {
+        assert_eq!(points_ms(c, tile, SR), seen[at], "state {at}");
+        assert_eq!(c.asset_files()[0].1, wav, "state {at}: not the WAV that is played");
+    };
+    check(&c, 4 - undone);
+    for at in 5 - undone..=4 {
+        assert!(c.redo());
+        check(&c, at);
+    }
+    // And a step made since.
+    c.edit_cart(tile, |x| x.trim = Some(Trim { in_frames: 48, out_frames: 96 }));
+    for at in [4, 3, 2, 1, 0] {
+        assert!(c.undo());
+        check(&c, at);
+    }
+    for at in 1..=4 {
+        assert!(c.redo());
+        check(&c, at);
+    }
+}
+
+#[test]
+fn a_tile_plays_its_first_file_again_once_locate_is_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    // (Its name with an accent, as a Mac may write it.)
+    let (a, b, c2) = (dir.path().join("Cafe\u{301}.wav"), dir.path().join("b.wav"), dir.path().join("c.wav"));
+    for (i, f) in [&a, &b, &c2].into_iter().enumerate() {
+        relink_wav(f, i as u32 + 1);
+    }
+    let (mut c, _m) = setup();
+    let tile = c.assign_file(0, 0, 0, &a).unwrap();
+    let other = c.assign_file(0, 0, 1, &c2).unwrap();
+    wait_ready(&mut c);
+    let asset = c.project().cart(tile).unwrap().asset.unwrap();
+    c.relink(asset, &b).unwrap();
+    wait_ready(&mut c);
+    let plays = |c: &Controller| match c.asset_state(asset) {
+        Some(AssetState::Ready { path, .. }) => path.clone(),
+        x => panic!("not ready: {x:?}"),
+    };
+    assert_eq!(plays(&c), b);
+    for _ in 0..2 {
+        for (undo, file) in [(true, &a), (false, &b)] {
+            assert!(if undo { c.undo() } else { c.redo() });
+            // The other tile can be played all the while.
+            assert_eq!(state(&c, other), CartState::Ready);
+            wait_ready(&mut c);
+            assert_eq!(plays(&c), *file, "undo: {undo}");
+        }
+    }
+    // A file that has gone since: the tile says so.
+    std::fs::remove_file(&a).unwrap();
+    assert!(c.undo());
+    wait_ready(&mut c);
+    assert_eq!(state(&c, tile), CartState::Missing);
+}
+
+#[test]
+fn a_press_stops_a_playing_tile_whatever_became_of_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // How the file is no longer ready, with the tile playing.
+    for way in ["undo", "undo, first file gone", "locate", "locate, file gone", "converted", "gone"] {
+        for toggle in [true, false] {
+            let (mut c, mut m) = setup();
+            let file = |name: &str| {
+                let f = dir.path().join(name);
+                tone_wav(&f, 2.0);
+                f
+            };
+            let (a, b) = (file("a.wav"), file("b.wav"));
+            let tile = c.assign_file(0, 0, 0, &a).unwrap();
+            let on = if toggle { Retrigger::ToggleStop } else { Retrigger::Restart };
+            c.edit_cart(tile, |x| x.retrigger = Some(on));
+            c.set_binding(tile, BindingSource::Key { key: "KeyA".into(), modifiers: vec![] }, Action::Play);
+            let asset = c.project().cart(tile).unwrap().asset.unwrap();
+            wait_ready(&mut c);
+            if way.starts_with("undo") {
+                c.relink(asset, &b).unwrap();
+                wait_ready(&mut c);
+            }
+            c.handle_input(&key("KeyA", true, false));
+            c.handle_input(&key("KeyA", false, false));
+            run(&mut c, &mut m, 4800);
+            assert_eq!(state(&c, tile), CartState::Playing);
+            match way {
+                "undo" => assert!(c.undo()),
+                "undo, first file gone" => {
+                    std::fs::remove_file(&a).unwrap();
+                    assert!(c.undo());
+                    wait_ready(&mut c);
+                }
+                "locate" => _ = c.relink(asset, &b).unwrap(),
+                "locate, file gone" => {
+                    c.relink(asset, &b).unwrap();
+                    std::fs::remove_file(&b).unwrap();
+                    c.refresh_assets();
+                    wait_ready(&mut c);
+                }
+                "converted" => c.apply_conversions(&[Conversion {
+                    asset,
+                    file: b,
+                    from_rate: SR,
+                    to_rate: SR,
+                }]),
+                _ => {
+                    std::fs::remove_file(&a).unwrap();
+                    c.refresh_assets();
+                    wait_ready(&mut c);
+                }
+            }
+            let what = format!("{way}, {toggle}");
+            let ready = matches!(c.asset_state(asset), Some(AssetState::Ready { .. }));
+            assert!(!ready, "{what}: nothing to see");
+            // It plays on. (No tick: the file is not ready before the press.)
+            let mut out = vec![0.0; 960];
+            m.process(&mut out);
+            assert!(out.iter().any(|s| s.abs() > 0.01), "{what}: cut off");
+            assert_eq!(state(&c, tile), CartState::Playing, "{what}");
+            c.handle_input(&key("KeyA", true, false));
+            run(&mut c, &mut m, 48_000);
+            let plays = state(&c, tile) == CartState::Playing;
+            // (A press that would start it again is refused.)
+            assert_eq!(plays, !toggle, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_press_reaches_a_tile_that_plays_on_another_device_than_its_output_now_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.wav");
+    tone_wav(&file, 5.0);
+    use Retrigger::{Ignore, Overlap, Restart, ToggleStop};
+    // How its output became another one as it played.
+    for way in ["edited", "moved", "undone", "redone", "being tested", "not there", "just started"] {
+        for on in [ToggleStop, Restart, Overlap, Ignore] {
+            let what = format!("{way}, {on:?}");
+            let (ha, mut ma) = Engine::new(EngineConfig::new(SR, 2));
+            let (hb, mut mb) = Engine::new(EngineConfig::new(SR, 2));
+            let mut c = Controller::new(Controller::new_project("Test"), None);
+            let route = |engine| Route { engine, offset: 0, channels: 2 };
+            c.attach_outputs(vec![ha, hb], vec![route(0), route(1), route(2)]);
+            let tile = c.assign_file(0, 0, 0, &file).unwrap();
+            c.edit_cart(tile, |x| x.retrigger = Some(on));
+            c.set_binding(tile, BindingSource::Key { key: "KeyA".into(), modifiers: vec![] }, Action::Play);
+            let to = |c: &mut Controller, output: &str| c.edit_cart(tile, |x| x.output = output.into());
+            match way {
+                "undone" => {
+                    to(&mut c, "B");
+                    c.rename_page(0, "Between");
+                    to(&mut c, "A");
+                }
+                "redone" => {
+                    to(&mut c, "B");
+                    assert!(c.undo());
+                }
+                _ => {}
+            }
+            wait_ready(&mut c);
+            // Whether each device has something to hear, after `frames` of both.
+            let mut hear = |c: &mut Controller, frames: usize| {
+                let mut heard = [false; 2];
+                for _ in 0..frames / 480 {
+                    for (i, m) in [&mut ma, &mut mb].into_iter().enumerate() {
+                        let mut out = vec![0.0; 960];
+                        m.process(&mut out);
+                        heard[i] = out.iter().any(|s| s.abs() > 0.01);
+                    }
+                    c.tick();
+                }
+                heard
+            };
+            let press = |c: &mut Controller| {
+                c.handle_input(&key("KeyA", true, false));
+                c.handle_input(&key("KeyA", false, false));
+            };
+            press(&mut c);
+            if way != "just started" {
+                assert_eq!(hear(&mut c, 4800), [true, false], "{what}");
+            }
+            match way {
+                "edited" => to(&mut c, "B"),
+                "moved" => _ = c.reassign_outputs(Some("A"), "B", &ReassignScope::All),
+                "undone" => assert!(c.undo()),
+                "redone" => assert!(c.redo()),
+                "being tested" => {
+                    to(&mut c, "B");
+                    assert!(c.start_output_test(1, bubble_engine::TestSignal::Tone));
+                }
+                "not there" => to(&mut c, "C"),
+                _ => {}
+            }
+            press(&mut c);
+            hear(&mut c, 960);
+            c.stop_output_test();
+            let plays = hear(&mut c, 48_000);
+            let want = match (way, on) {
+                (_, ToggleStop) => [false, false],
+                // It cannot start where it should: it plays on.
+                ("being tested" | "not there" | "just started", _) => [true, false],
+                (_, Restart) => [false, true],
+                (_, Overlap) => [true, true],
+                (_, Ignore) => [true, false],
+            };
+            assert_eq!(plays, want, "{what}");
+            // It plays at its output from the next press on.
+            if on == ToggleStop && !matches!(way, "not there" | "just started") {
+                press(&mut c);
+                assert_eq!(hear(&mut c, 4800), [false, true], "{what}");
+                press(&mut c);
+                assert_eq!(hear(&mut c, 48_000), [false, false], "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_outro_starts_at_its_place_in_the_file_that_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    for way in ["the same", "locate undone", "located", "converted"] {
+        for goes in [false, true] {
+            let (mut c, mut m) = setup();
+            let first = dir.path().join("first.wav");
+            tone_wav(&first, 1.0);
+            // At 44.1 kHz, on an engine at 48.
+            let a = dir.path().join("a.wav");
+            std::fs::copy(test_file("1kHz_16_44_AB_M18.wav"), &a).unwrap();
+            let other = dir.path().join("other.wav");
+            tone_wav(&other, 1.0);
+            let tile = c.assign_file(0, 0, 0, if way == "locate undone" { &first } else { &a }).unwrap();
+            let asset = c.project().cart(tile).unwrap().asset.unwrap();
+            // Main from the start, and an Outro of 100 ms.
+            let outro = Section { in_frames: 22_050, out_frames: 26_460, on: true };
+            c.edit_cart(tile, |x| {
+                x.sections = Some(Sections {
+                    on: true,
+                    intro: None,
+                    main: Trim { in_frames: 0, out_frames: 13_230 },
+                    outro: Some(outro),
+                    outro_starts: OutroStart::Instantly,
+                    outro_trigger: true,
+                })
+            });
+            wait_ready(&mut c);
+            if way == "locate undone" {
+                c.relink(asset, &a).unwrap();
+                wait_ready(&mut c);
+            }
+            c.trigger(tile, TriggerSource::Key, None);
+            run(&mut c, &mut m, 960);
+            assert_eq!(section(&c, tile), VoiceSection::Main);
+            let now = match way {
+                "locate undone" => first,
+                "the same" => a,
+                _ => other,
+            };
+            if way == "converted" {
+                let done = Conversion { asset, file: now.clone(), from_rate: 44_100, to_rate: SR };
+                c.apply_conversions(&[done]);
+            } else if way == "located" {
+                c.relink(asset, &now).unwrap();
+            } else if way == "locate undone" {
+                assert!(c.undo());
+            }
+            if goes {
+                std::fs::remove_file(&now).unwrap();
+                c.refresh_assets();
+            }
+            wait_ready(&mut c);
+            assert!(c.start_outro(tile));
+            run(&mut c, &mut m, 480);
+            let now = c.runtime()[&tile];
+            assert_eq!(now.section, VoiceSection::Outro, "{way}, {goes}");
+            assert!((now.duration_s - 0.1).abs() < 0.0005, "{way}, {goes}: {} s", now.duration_s);
+        }
+    }
+}
+
+#[test]
+fn a_tile_whose_new_file_is_not_used_can_be_played_all_the_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _m) = setup();
+    let file = |i: u32| {
+        let f = dir.path().join(format!("{i}.wav"));
+        relink_wav(&f, i);
+        f
+    };
+    let tiles: Vec<Uuid> =
+        (0..4).map(|i| c.assign_file(0, 0, i, &file(i as u32)).unwrap()).collect();
+    let id = |c: &Controller, i: usize| c.project().cart(tiles[i]).unwrap().asset.unwrap();
+    // Work begins on all of them; then one is given another file. Of another nothing was
+    // made, and one has its file already.
+    let of = c.project_shared();
+    c.relink(id(&c, 1), &file(11)).unwrap();
+    wait_ready(&mut c);
+    let gone = dir.path().join("not there.wav");
+    let moves = [
+        (id(&c, 0), file(20)),
+        (id(&c, 1), file(21)),
+        (id(&c, 2), gone),
+        (id(&c, 3), dir.path().join("3.wav")),
+    ];
+    let ready = Controller::prepare_moves(c.project_dir().as_deref(), &moves).made_of(of);
+    c.retarget_prepared(ready);
+    let states: Vec<_> = tiles.iter().map(|t| state(&c, *t)).collect();
+    use CartState::{Loading, Ready};
+    assert_eq!(states, [Loading, Ready, Ready, Ready]);
+    wait_ready(&mut c);
+    assert_eq!(c.asset_files()[0].1, dir.path().join("20.wav"));
+}
+
+#[test]
+fn a_tile_copied_before_its_file_was_converted_is_pasted_with_its_points_at_the_same_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Controller::new(Controller::new_project("Show"), None);
+    c.save_as(&dir.path().join("Show").join("Show.bubble")).unwrap();
+    let file = |i: u32| {
+        let f = dir.path().join("Show").join("Audio").join(format!("{i}.wav"));
+        relink_wav(&f, i);
+        f
+    };
+    let tile = c.assign_file(0, 0, 0, &file(1)).unwrap();
+    c.edit_cart(tile, |x| {
+        x.trim = Some(Trim { in_frames: 480, out_frames: 960 });
+        x.sections = Some(Sections {
+            on: true,
+            intro: None,
+            main: Trim { in_frames: 960, out_frames: 1440 },
+            outro: Some(Section { in_frames: 1440, out_frames: 1920, on: true }),
+            outro_starts: OutroStart::EndOfMain,
+            outro_trigger: false,
+        });
+    });
+    let asset = c.project().cart(tile).unwrap().asset.unwrap();
+    let mut clips = vec![c.copy_cart(tile).unwrap()];
+    let mut pages = vec![c.copy_page(0).unwrap()];
+    let ms = points_ms(&c, tile, SR);
+    assert_eq!(ms, [10, 20, 20, 30, 30, 40]);
+    // To another rate, to WAV at the same one, and on to a third.
+    let mut rate = SR;
+    for (i, to_rate) in [(2, 2 * SR), (3, 2 * SR), (4, SR / 2)] {
+        c.apply_conversions(&[Conversion { asset, file: file(i), from_rate: rate, to_rate }]);
+        rate = to_rate;
+        assert_eq!(points_ms(&c, tile, rate), ms);
+        // Whenever it was copied.
+        for clip in &clips {
+            let new = c.paste_cart(0, 1, 1, clip).unwrap();
+            assert_eq!(points_ms(&c, new, rate), ms, "converted to {i}");
+            assert_eq!(c.project().cart(new).unwrap().asset, Some(asset));
+        }
+        for page in &pages {
+            c.add_page("Copy", 4, 4);
+            let at = c.project().pages.len() - 1;
+            c.paste_page(at, page);
+            let new = c.project().pages[at].cell(0, 0).unwrap().cart.id;
+            assert_eq!(points_ms(&c, new, rate), ms, "converted to {i}");
+        }
+        clips.push(c.copy_cart(tile).unwrap());
+        pages.push(c.copy_page(0).unwrap());
+    }
+}
+
+/// Undoes and redoes everything there is, and back again: at each state the session is
+/// `name`, and every one of its files is found in `dir`.
+fn stays(c: &mut Controller, name: &str, dir: &Path) {
+    let check = |c: &Controller, what: &str| {
+        let p = c.project();
+        assert_eq!(p.name, name, "{what}");
+        let files = c.asset_files();
+        assert_eq!(files.len(), p.assets.len(), "{what}: not found: {:?}", p.assets);
+        for (id, file) in files {
+            assert!(file.starts_with(dir), "{what}: {}", file.display());
+            // By its own path, not by where it was once.
+            let path = &p.asset(id).unwrap().path;
+            assert!(path.starts_with("Audio/"), "{what}: {path}");
+        }
+        let issues = bubble_project::validate::validate(p);
+        assert!(issues.is_empty(), "{what}: {issues:?}");
+    };
+    check(c, "at first");
+    while c.redo() {
+        check(c, "redone");
+    }
+    while c.undo() {
+        check(c, "undone");
+    }
+    while c.redo() {
+        check(c, "redone again");
+    }
+}
+
+#[test]
+fn undo_and_redo_after_a_save_as_stay_in_the_session_that_was_saved() {
+    // `late`: something is edited while the new file is made.
+    for late in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (old, new) = (root.join("Old"), root.join("New"));
+        for d in [&old, &new] {
+            std::fs::create_dir_all(d.join("Audio")).unwrap();
+        }
+        let mut c = Controller::new(Controller::new_project("Old"), None);
+        c.save_as(&old.join("Old.bubble")).unwrap();
+        let mut moves = Vec::new();
+        for (col, name) in ["a.wav", "b.wav"].into_iter().enumerate() {
+            let file = old.join("Audio").join(name);
+            relink_wav(&file, col as u32 + 1);
+            let id = c.assign_file(0, 0, col as u16, &file).unwrap();
+            let copy = new.join("Audio").join(name);
+            std::fs::copy(&file, &copy).unwrap();
+            moves.push((c.project().cart(id).unwrap().asset.unwrap(), copy));
+        }
+        let tile = c.project().pages[0].cell(0, 0).unwrap().cart.id;
+        c.edit_cart(tile, |x| x.gain_db = -3.0);
+        c.rename_page(0, "Mine");
+        c.add_page("Two", 4, 4);
+        assert!(c.undo() && c.undo());
+        let path = new.join("New.bubble");
+        let done = c.save_as_plan(&path).unwrap().encode(&moves).unwrap();
+        if late {
+            c.edit_cart(tile, |x| x.gain_db = -6.0);
+        }
+        let bytes = c.finish_save_as_encoded(done);
+        std::fs::write(&path, bytes).unwrap();
+        // Nothing is left where it was.
+        std::fs::remove_dir_all(&old).unwrap();
+        stays(&mut c, "New", &new);
+        assert_eq!(c.path(), Some(path.as_path()));
+        // The edits themselves are undone and done again.
+        while c.undo() {}
+        assert!(c.project().carts().next().is_none());
+        while c.redo() {}
+        let gain = c.project().cart(tile).unwrap().gain_db;
+        assert_eq!(gain, if late { -6.0 } else { -3.0 });
+        assert_eq!(c.project().pages.len(), if late { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn a_tile_deleted_before_a_save_as_comes_back_with_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Controller::new(Controller::new_project("Old"), None);
+    c.save_as(&dir.path().join("Old").join("Old.bubble")).unwrap();
+    let file = dir.path().join("Old").join("Audio").join("a.wav");
+    relink_wav(&file, 1);
+    let tile = c.assign_file(0, 0, 0, &file).unwrap();
+    c.clear_cell(0, 0, 0);
+    c.save_as(&dir.path().join("New").join("New.bubble")).unwrap();
+    assert!(c.undo());
+    // The new session was made without it: it plays from where it is.
+    let asset = c.project().cart(tile).unwrap().asset.unwrap();
+    assert_eq!(c.project().asset(asset).unwrap().path, "../Old/Audio/a.wav");
+    assert_eq!(c.asset_files().len(), 1);
+}
+
+#[test]
+fn undo_and_redo_after_a_file_was_copied_into_the_session_play_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (out, show) = (root.join("Out"), root.join("Show"));
+    for d in [out.clone(), show.join("Audio")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut c = Controller::new(Controller::new_project("Show"), None);
+    c.save_as(&show.join("Show.bubble")).unwrap();
+    let file = out.join("a.wav");
+    relink_wav(&file, 1);
+    let tile = c.assign_file(0, 0, 0, &file).unwrap();
+    c.edit_cart(tile, |x| x.gain_db = -3.0);
+    c.rename_page(0, "Mine");
+    c.add_page("Two", 4, 4);
+    assert!(c.undo());
+    let copy = show.join("Audio").join("a.wav");
+    std::fs::copy(&file, &copy).unwrap();
+    let asset = c.project().assets[0].id;
+    c.retarget_assets(&[(asset, copy)]);
+    std::fs::remove_dir_all(&out).unwrap();
+    stays(&mut c, "Show", &show);
+}
+
+#[test]
+fn an_undo_or_redo_between_making_ready_and_putting_in_loses_nothing() {
+    for job in ["copied", "converted", "saved as"] {
+        for between in ["undo", "redo", "undo twice", "undo and an edit", "nothing"] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = |name: &str| {
+                let f = dir.path().join(name);
+                std::fs::create_dir_all(f.join("Audio")).unwrap();
+                f
+            };
+            let (out, show, new) = (folder("Out"), folder("Show"), folder("New"));
+            let mut c = Controller::new(Controller::new_project("Show"), None);
+            c.save_as(&show.join("Show.bubble")).unwrap();
+            let name = "Caf\u{e9}.wav";
+            relink_wav(&out.join(name), 1);
+            let to = if job == "saved as" { &new } else { &show };
+            let copy = to.join("Audio").join(name);
+            std::fs::copy(out.join(name), &copy).unwrap();
+            let tile = c.assign_file(0, 0, 0, &out.join(name)).unwrap();
+            c.edit_cart(tile, |x| x.trim = Some(Trim { in_frames: 480, out_frames: 960 }));
+            // (Four steps: two of a kind in a row would be one.)
+            c.add_page("Two", 4, 4);
+            c.rename_page(0, "One");
+            c.edit_cart(tile, |x| x.gain_db = -3.0);
+            c.rename_page(1, "Second");
+            assert!(c.undo() && c.undo());
+            let asset = c.project().assets[0].id;
+            let states = c.projects_kept().len();
+            assert_eq!(states, 7);
+
+            let done = [Conversion { asset, file: copy.clone(), from_rate: SR, to_rate: 2 * SR }];
+            let moves = [(asset, copy)];
+            let here = c.project_dir();
+            let put_in = |c: &Controller, converted: &[Conversion]| {
+                Controller::prepare_moves(here.as_deref(), &moves).put_in(c.projects_kept(), converted)
+            };
+            let mut plan = None;
+            let ready = match job {
+                "copied" => Some(put_in(&c, &[])),
+                "converted" => Some(put_in(&c, &done)),
+                _ => {
+                    let path = new.join("New.bubble");
+                    plan = Some(c.save_as_plan(&path).unwrap().encode(&moves).unwrap());
+                    None
+                }
+            };
+            match between {
+                "undo" => assert!(c.undo()),
+                "redo" => assert!(c.redo()),
+                "undo twice" => assert!(c.undo() && c.undo()),
+                "undo and an edit" => {
+                    assert!(c.undo());
+                    c.rename_page(0, "Mine");
+                }
+                _ => {}
+            }
+            match (ready, plan) {
+                (Some(ready), _) if job == "copied" => c.retarget_prepared(ready),
+                (Some(ready), _) => c.apply_conversions_prepared(&done, ready),
+                (_, plan) => _ = c.finish_save_as_encoded(plan.unwrap()),
+            }
+            let what = format!("{job}, {between}");
+            let kept = c.projects_kept();
+            let left = if between == "undo and an edit" { states - 2 } else { states };
+            assert_eq!(kept.len(), left, "{what}");
+            let trim = if job == "converted" { 960 } else { 480 };
+            for p in kept.iter().filter(|p| !p.assets.is_empty()) {
+                assert_eq!(p.assets[0].path, format!("Audio/{name}"), "{what}");
+                let cart = p.cart(tile).unwrap();
+                assert!(cart.trim.is_none_or(|t| t.in_frames == trim), "{what}: {:?}", cart.trim);
+                assert_eq!(p.name, if job == "saved as" { "New" } else { "Show" }, "{what}");
+            }
+        }
+    }
+}
+
+/// Pages pasted from another session, whose files have been copied into this one: as for
+/// [`what_becomes_of_many_files_is_put_into_every_undo_step_in_one_go`].
+#[test]
+fn the_files_of_pasted_pages_are_put_into_every_undo_step_in_one_go() {
+    const FILES: usize = 500;
+    let dir = tempfile::tempdir().unwrap();
+    let place = |folder: &str| {
+        let audio = dir.path().join(folder).join("Audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        move |i: usize| audio.join(format!("Tile number {i}.wav"))
+    };
+    let (from, to) = (place("From"), place("To"));
+    let (mut a, _m) = setup();
+    a.save_as(&dir.path().join("From/From.bubble")).unwrap();
+    for page in ["Two", "Three", "Four"] {
+        a.add_page(page, 10, 20);
+    }
+    for i in 0..FILES {
+        relink_wav(&from(i), i as u32);
+        std::fs::copy(from(i), to(i)).unwrap();
+        a.assign_file(1 + i / 200, (i % 200 / 20) as u16, (i % 20) as u16, &from(i)).unwrap();
+    }
+    let clips: Vec<_> = (1..4).map(|p| a.copy_page(p).unwrap()).collect();
+
+    // Made ready before the lock is taken, against gone through under it. (Three times each:
+    // the machine may be busy.)
+    let mut took = [Duration::MAX; 2];
+    for ready in [false, true, false, true, false, true] {
+        let (mut c, _m) = setup();
+        c.save_as(&dir.path().join("To/To.bubble")).unwrap();
+        for page in ["Two", "Three", "Four"] {
+            c.add_page(page, 4, 4);
+        }
+        for (i, clip) in clips.iter().enumerate() {
+            c.paste_page(1 + i, clip);
+        }
+        let pasted = c.take_pasted();
+        assert_eq!(pasted.len(), FILES);
+        let tiles: Vec<Uuid> = c.project().carts().map(|(_, cell)| cell.cart.id).collect();
+        for tile in &tiles[..100] {
+            c.edit_cart(*tile, |x| x.gain_db = -3.0);
+        }
+        let number = |p: &PathBuf| -> usize {
+            let name = p.file_stem().unwrap().to_str().unwrap();
+            name.rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        let moves: Vec<_> = pasted.iter().map(|p| (p.asset, to(number(&p.places[0])))).collect();
+        let moves = Controller::prepare_moves(c.project_dir().as_deref(), &moves);
+        let mut arrived = Arrived { moves, others: Vec::new() };
+        if ready {
+            arrived = arrived.put_in(c.project_dir().as_deref(), &c.projects_kept());
+            // A step made since.
+            c.edit_cart(tiles[0], |x| x.gain_db = -4.0);
+        }
+        assert_eq!(c.to_be_copied(pasted).len(), FILES);
+        let t = Instant::now();
+        c.arrive(arrived);
+        let at = &mut took[usize::from(ready)];
+        *at = t.elapsed().min(*at);
+        assert_eq!(c.steps_put_in_late(), if ready { 1 } else { 100 });
+        assert_eq!(c.projects_kept().len(), 101);
+        for p in c.projects_kept() {
+            assert_eq!(p.assets.len(), FILES);
+            assert!(p.assets.iter().all(|a| !a.pasted && a.path.starts_with("Audio/")));
+        }
+    }
+    println!("{took:?}");
+    let [under, ready] = took;
+    assert!(ready < under, "{ready:?} made ready, {under:?} under the lock");
+}
+
+/// Copying, converting and Save As of a big session with a full undo history: a trigger
+/// waits for the lock while the result is put in, so all of it is put in at once.
+#[test]
+fn what_becomes_of_many_files_is_put_into_every_undo_step_in_one_go() {
+    const FILES: usize = 500;
+    let dir = tempfile::tempdir().unwrap();
+    let place = |folder: &str| {
+        let audio = dir.path().join(folder).join("Audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        move |i: usize| audio.join(format!("Tile number {i}.wav"))
+    };
+    let (out, show, wavs, new) = (place("Out"), place("Show"), place("Wavs"), place("New"));
+    let (mut c, _m) = setup();
+    c.save_as(&dir.path().join("Show/Show.bubble")).unwrap();
+    for page in ["Two", "Three", "Four"] {
+        c.add_page(page, 10, 20);
+    }
+    for i in 0..FILES {
+        relink_wav(&out(i), i as u32);
+        c.assign_file(1 + i / 200, (i % 200 / 20) as u16, (i % 20) as u16, &out(i)).unwrap();
+        for copy in [show(i), wavs(i), new(i)] {
+            std::fs::copy(out(i), copy).unwrap();
+        }
+    }
+    let tiles: Vec<Uuid> = c.project().carts().map(|(_, cell)| cell.cart.id).collect();
+    assert_eq!(tiles.len(), FILES);
+    for tile in &tiles {
+        c.edit_cart(*tile, |x| x.trim = Some(Trim { in_frames: 480, out_frames: 1920 }));
+    }
+    wait_ready(&mut c);
+    let ids: Vec<Uuid> = c.project().assets.iter().map(|a| a.id).collect();
+    let moves = |to: &dyn Fn(usize) -> PathBuf| -> Vec<(Uuid, PathBuf)> {
+        ids.iter().enumerate().map(|(i, id)| (*id, to(i))).collect()
+    };
+    let steps = |c: &Controller, path: &str, trim: u64| {
+        for p in c.projects_kept() {
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(p.asset(*id).unwrap().path, format!("{path}{i}.wav"));
+            }
+            // (Not yet trimmed, some of them.)
+            for (_, cell) in p.carts() {
+                assert!(cell.cart.trim.is_none_or(|t| t.in_frames == trim));
+            }
+        }
+    };
+    assert_eq!(c.projects_kept().len(), 101);
+
+    // Made ready before the lock is taken, against gone through under it.
+    let mut took: Vec<(&str, Duration)> = Vec::new();
+    let timed = |what: &'static str, took: &mut Vec<_>, f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        took.push((what, t.elapsed()));
+    };
+    // (Three times each: the machine may be busy.)
+    for (round, tile) in tiles[..3].iter().enumerate() {
+        let late = c.steps_put_in_late();
+        let ready = Controller::prepare_moves(c.project_dir().as_deref(), &moves(&show));
+        timed("under the lock", &mut took, &mut || c.retarget_prepared(ready.clone()));
+        assert_eq!(c.steps_put_in_late() - late, 100);
+        steps(&c, "Audio/Tile number ", 480 << round);
+
+        let ready = Controller::prepare_moves(c.project_dir().as_deref(), &moves(&out))
+            .put_in(c.projects_kept(), &[]);
+        // A step made since.
+        c.edit_cart(*tile, |x| x.gain_db = -3.0);
+        let late = c.steps_put_in_late();
+        let mut ready = Some(ready);
+        timed("copied", &mut took, &mut || c.retarget_prepared(ready.take().unwrap()));
+        assert_eq!(c.steps_put_in_late() - late, 1);
+        steps(&c, "../Out/Audio/Tile number ", 480 << round);
+
+        let done: Vec<Conversion> = moves(&wavs)
+            .into_iter()
+            .map(|(asset, file)| Conversion { asset, file, from_rate: SR, to_rate: 2 * SR })
+            .collect();
+        let ready = Controller::prepare_conversions(c.project_dir().as_deref(), &done)
+            .put_in(c.projects_kept(), &done);
+        let late = c.steps_put_in_late();
+        let mut ready = Some(ready);
+        timed("converted", &mut took, &mut || {
+            c.apply_conversions_prepared(&done, ready.take().unwrap())
+        });
+        steps(&c, "../Wavs/Audio/Tile number ", 960 << round);
+
+        let (to, file) = if round % 2 == 0 { ("New", &new) } else { ("Show", &show) };
+        let plan = c.save_as_plan(&dir.path().join(to).join("Show.bubble")).unwrap();
+        let mut ready = Some(plan.encode(&moves(file)).unwrap());
+        timed("saved as", &mut took, &mut || {
+            c.finish_save_as_encoded(ready.take().unwrap());
+        });
+        steps(&c, "Audio/Tile number ", 960 << round);
+        assert_eq!(c.steps_put_in_late(), late);
+        // Back in Show, where the next round begins.
+        c.save_as(&dir.path().join("Show/Show.bubble")).unwrap();
+        c.retarget_prepared(Controller::prepare_moves(c.project_dir().as_deref(), &moves(&out)));
+    }
+    println!("{took:?}");
+    let least = |what: &str| took.iter().filter(|t| t.0 == what).map(|t| t.1).min().unwrap();
+    for what in ["copied", "converted", "saved as"] {
+        let (ready, under) = (least(what), least("under the lock"));
+        assert!(ready < under, "{what}: {ready:?}, and {under:?} under the lock");
+    }
 }
 
 /// A 2 s stereo tone at `path` (16-bit), for tests that need real audio.
@@ -2492,7 +3366,7 @@ fn session_with_moved_audio(root: &Path) -> (Controller, Vec<Uuid>, PathBuf) {
     c.save().unwrap();
     let ids: Vec<Uuid> = c.project().assets.iter().map(|a| a.id).collect();
     std::fs::create_dir_all(root.join("Moved")).unwrap();
-    std::fs::rename(&audio, root.join("Moved/Sounds")).unwrap();
+    move_folder(&mut c, &audio, &root.join("Moved/Sounds"));
     let mut p = c.project().clone();
     p.assets.iter_mut().for_each(|a| a.absolute_hint = None);
     c.replace_project(p, Some(path.clone()));
@@ -2816,4 +3690,678 @@ fn adding_a_session_past_twelve_pages_adds_nothing_and_says_why() {
     other.pages.truncate(2);
     assert_eq!(c.append_project(other), Ok(10));
     assert_eq!(c.project().pages.len(), 12);
+}
+
+#[test]
+fn no_edit_leaves_a_tile_with_a_file_or_a_group_the_session_does_not_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let wavs = ["a", "b"].map(|n| dir.path().join(format!("{n}.wav")));
+    std::fs::copy(test_file("1kHz_16_48_AB_M18.wav"), &wavs[0]).unwrap();
+    std::fs::copy(test_file("1kHz_16_48_AB_M18.wav"), &wavs[1]).unwrap();
+    for way in ["replaced", "taken back", "undone", "pasted attributes", "group gone"] {
+        let (mut c, _m) = setup();
+        let id = c.assign_file(0, 0, 0, &wavs[0]).unwrap();
+        c.add_group();
+        let group = c.project().groups[0].id;
+        c.edit_cart(id, |x| {
+            x.group = Some(group);
+            x.trim = Some(Trim { in_frames: 1, out_frames: 900 });
+        });
+        let first = c.project().cart(id).unwrap().clone();
+        let mark = c.undo_mark();
+        c.assign_file(0, 0, 0, &wavs[1]).unwrap();
+        let second = c.project().cart(id).unwrap().clone();
+        // The one the edit below was made on, and the file the tile has by then.
+        let (was, plays) = match way {
+            "replaced" => (first, second.asset),
+            "taken back" => {
+                let asset = first.asset;
+                c.take_back_file(mark, &first, None);
+                (second, asset)
+            }
+            "undone" => {
+                let asset = first.asset;
+                assert!(c.undo());
+                (second, asset)
+            }
+            "pasted attributes" => {
+                let what = AttrSet {
+                    gain: false,
+                    pan: false,
+                    fades: false,
+                    colour: false,
+                    looping: false,
+                    behaviour: true,
+                };
+                c.paste_attributes(&first, &[id], what);
+                (first, second.asset)
+            }
+            _ => {
+                c.set_groups(Vec::new());
+                (second.clone(), second.asset)
+            }
+        };
+        let mut now = was.clone();
+        now.color = Some("#112233".into());
+        now.trim = Some(Trim { in_frames: 5, out_frames: 70 });
+        // As the interface does it, and any other way.
+        let mut other = Controller::new(c.project().clone(), None);
+        other.edit_cart(id, |x| *x = now.clone());
+        c.replace_cart(&was, now);
+        for c in [&c, &other] {
+            let issues = bubble_project::validate::validate(c.project());
+            assert!(issues.is_empty(), "{way}: {issues:?}");
+            let cart = c.project().cart(id).unwrap();
+            assert_eq!(cart.asset, plays, "{way}");
+            assert_eq!(cart.color.as_deref(), Some("#112233"), "{way}");
+        }
+    }
+}
+
+/// Two edits made from the same look at a tile, as when the first waits for the disk: the
+/// second changes only what it was made for.
+#[test]
+fn an_edit_of_a_tile_leaves_what_another_edit_changed() {
+    type Edit = (&'static str, fn(&mut Cart));
+    let edits: [Edit; 22] = [
+        ("label", |c| c.label = "Sting".into()),
+        ("colour", |c| c.color = Some("#112233".into())),
+        ("output", |c| c.output = "b".into()),
+        ("volume", |c| c.gain_db = -6.0),
+        ("mute", |c| c.muted = true),
+        ("pan", |c| c.pan = 0.5),
+        ("trim", |c| c.trim = Some(Trim { in_frames: 5, out_frames: 70 })),
+        ("fade in", |c| c.fade_in = Some(bubble_project::FadeSpec::ms(100))),
+        ("fade out", |c| c.fade_out = Some(bubble_project::FadeSpec::ms(200))),
+        ("loop", |c| c.looping = true),
+        ("retrigger", |c| c.retrigger = Some(Retrigger::Restart)),
+        ("stops others", |c| c.on_play.stop = StopScope::All),
+        ("with a fade", |c| c.on_play.stop_fade = false),
+        ("play next", |c| c.play_next = Some("next".into())),
+        ("hold to play", |c| c.hold_to_play = true),
+        ("delay", |c| c.play_delay_ms = 300),
+        ("speed", |c| c.speed = 2.0),
+        ("slow-down", |c| (c.slowdown_ms, c.speedup_ms) = (7, 8)),
+        ("notes", |c| c.notes = "Read this".into()),
+        ("group", |c| c.group = Some(Uuid::from_u128(1))),
+        ("sections", |c| {
+            c.sections = Some(Sections {
+                on: true,
+                intro: None,
+                main: Trim { in_frames: 5, out_frames: 70 },
+                outro: None,
+                outro_starts: OutroStart::EndOfMain,
+                outro_trigger: false,
+            })
+        }),
+        ("control", |c| c.control = Some(bubble_project::Control::StopPage)),
+    ];
+    for (first, a) in edits {
+        for (second, b) in edits.iter().filter(|e| e.0 != first) {
+            let mut c = Controller::new(Controller::new_project("x"), None);
+            let mut groups = c.project().groups[..1].to_vec();
+            groups[0].id = Uuid::from_u128(1);
+            c.set_groups(groups);
+            let id = c.assign_file(0, 0, 0, &test_file("ding_16_48_AB.wav")).unwrap();
+            let was = c.project().cart(id).unwrap().clone();
+            let of = |f: &fn(&mut Cart)| {
+                let mut now = was.clone();
+                f(&mut now);
+                assert_ne!(now, was);
+                now
+            };
+            c.replace_cart(&was, of(&a));
+            c.replace_cart(&was, of(b));
+            let mut both = of(&a);
+            b(&mut both);
+            assert_eq!(c.project().cart(id).unwrap(), &both, "{first}, then {second}");
+        }
+    }
+}
+
+#[test]
+fn a_file_taken_back_has_the_trims_it_had_just_before_it_was_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let wavs = ["a", "b"].map(|n| dir.path().join(format!("{n}.wav")));
+    std::fs::copy(test_file("1kHz_16_48_AB_M18.wav"), &wavs[0]).unwrap();
+    std::fs::copy(test_file("1kHz_16_48_AB_M18.wav"), &wavs[1]).unwrap();
+    for others in [false, true] {
+        let (mut c, _m) = setup();
+        let id = c.assign_file(0, 0, 0, &wavs[0]).unwrap();
+        c.add_group();
+        let group = c.project().groups[0].id;
+        c.edit_cart(id, |x| {
+            x.group = Some(group);
+            x.trim = Some(Trim { in_frames: 441, out_frames: 4410 });
+        });
+        // As Tile setup opens; then the file is converted.
+        let was = c.project().cart(id).unwrap().clone();
+        let asset = c.project().asset(was.asset.unwrap()).cloned();
+        let mark = c.undo_mark();
+        c.apply_conversions(&[Conversion {
+            asset: was.asset.unwrap(),
+            file: wavs[0].clone(),
+            from_rate: 44_100,
+            to_rate: 48_000,
+        }]);
+        c.assign_file(0, 0, 0, &wavs[1]).unwrap();
+        if others {
+            // Too much has changed to go back by undoing.
+            c.rename_page(0, "Mine");
+            c.set_groups(Vec::new());
+        }
+        c.take_back_file(mark, &was, asset.as_ref());
+        let cart = c.project().cart(id).unwrap();
+        assert_eq!(cart.asset, was.asset, "{others}");
+        assert_eq!(cart.trim, Some(Trim { in_frames: 480, out_frames: 4800 }), "{others}");
+        let issues = bubble_project::validate::validate(c.project());
+        assert!(issues.is_empty(), "{others}: {issues:?}");
+    }
+}
+
+/// Every other setting of a tile, for Paste Attributes.
+const BEHAVIOUR: AttrSet = AttrSet {
+    gain: false,
+    pan: false,
+    fades: false,
+    colour: false,
+    looping: false,
+    behaviour: true,
+};
+
+#[test]
+fn a_stop_group_button_is_given_another_group_but_never_none() {
+    use bubble_project::Control;
+    let mut c = Controller::new(Controller::new_project("x"), None);
+    let [g1, g2] = [0, 1].map(|i| c.project().groups[i].id);
+    let stop = c.create_control(0, 0, 0, Control::StopGroup, Some(g1)).unwrap();
+    let group = |c: &Controller, id| c.project().cart(id).unwrap().group;
+    let tile = c.assign_file(0, 0, 1, &test_file("ding_16_48_AB.wav")).unwrap();
+    let plain = c.project().cart(tile).unwrap().clone();
+    for what in [BEHAVIOUR, AttrSet::ALL] {
+        c.paste_attributes(&plain, &[stop], what);
+        assert_eq!(group(&c, stop), Some(g1), "the button lost its group");
+    }
+    let of_two = Cart { group: Some(g2), ..plain.clone() };
+    c.paste_attributes(&of_two, &[stop, tile], BEHAVIOUR);
+    assert_eq!([group(&c, stop), group(&c, tile)], [Some(g2); 2]);
+    // Ordinary tiles can be in none.
+    c.paste_attributes(&plain, &[tile], BEHAVIOUR);
+    assert_eq!(group(&c, tile), None);
+    let mut none = c.project().cart(stop).unwrap().clone();
+    none.group = None;
+    c.edit_cart(stop, |x| *x = none);
+    assert_eq!(group(&c, stop), Some(g2));
+    // No button for a group that is gone by the time it is made.
+    assert!(c.create_control(0, 2, 2, Control::StopGroup, Some(Uuid::new_v4())).is_none());
+    assert!(bubble_project::validate::validate(c.project()).is_empty());
+}
+
+#[test]
+fn a_session_with_a_stop_group_button_without_a_group_opens_and_saves_as_it_is() {
+    use bubble_project::Control;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Show.bubble");
+    let mut c = Controller::new(Controller::new_project("Show"), None);
+    let g1 = c.project().groups[0].id;
+    let stop = c.create_control(0, 0, 0, Control::StopGroup, Some(g1)).unwrap();
+    // Its group is deleted.
+    let rest = c.project().groups[1..].to_vec();
+    c.set_groups(rest);
+    assert_eq!(c.project().cart(stop).unwrap().group, None);
+    c.save_as(&file).unwrap();
+    let saved = c.project().clone();
+    let mut again = Controller::new(Controller::new_project("x"), None);
+    again.open(&file).unwrap();
+    assert_eq!(again.project(), &saved);
+    assert!(!again.is_dirty());
+    // Its other settings can be changed, and it can be given a group.
+    again.edit_cart(stop, |x| x.label = "Quiet".into());
+    let c = again.project().cart(stop).unwrap();
+    assert_eq!((c.label.as_str(), c.group), ("Quiet", None));
+    again.save().unwrap();
+    let g = again.project().groups[0].id;
+    again.edit_cart(stop, |x| x.group = Some(g));
+    assert_eq!(again.project().cart(stop).unwrap().group, Some(g));
+}
+
+/// "Old" on the first tile, and on the row below Stop Group (for group 1), Stop Page and
+/// Stop All. Returns those three, copied, and the page.
+fn control_buttons(c: &mut Controller) -> ([CartClip; 3], PageClip) {
+    use bubble_project::Control;
+    let g1 = c.project().groups[0].id;
+    let tile = c.assign_file(0, 0, 0, &test_file("1kHz_16_48_AB_M18.wav")).unwrap();
+    c.edit_cart(tile, |x| x.group = Some(g1));
+    let kinds = [(Control::StopGroup, Some(g1)), (Control::StopPage, None), (Control::StopAll, None)];
+    let mut col = 0;
+    let clips = kinds.map(|(k, g)| {
+        let id = c.create_control(0, 1, col, k, g).unwrap();
+        col += 1;
+        c.copy_cart(id).unwrap()
+    });
+    (clips, c.copy_page(0).unwrap())
+}
+
+#[test]
+fn a_stop_group_button_is_not_pasted_into_another_session() {
+    let (mut c, mut m) = setup();
+    let ([group, ..], page) = control_buttons(&mut c);
+    let copy_of_it = c.project().clone();
+    // One that has lost its group is not pasted there either.
+    let id = c.project().pages[0].cell(1, 0).unwrap().cart.id;
+    let rest = c.project().groups[1..].to_vec();
+    c.set_groups(rest);
+    let lost = c.copy_cart(id).unwrap();
+    assert!(lost.cart.group.is_none() && c.can_paste(&lost));
+
+    c.replace_project(Controller::new_project("Other"), None);
+    let mine = c.assign_file(0, 2, 2, &test_file("ding_16_48_AB.wav")).unwrap();
+    c.edit_cart(mine, |x| x.looping = true);
+    wait_ready(&mut c);
+    c.trigger(mine, TriggerSource::Ui, None);
+    run(&mut c, &mut m, 960);
+    let before = c.project().clone();
+    let (edits, undo) = (c.edit_count(), c.undo_len());
+    for clip in [&group, &lost] {
+        assert!(!c.can_paste(clip));
+        // Neither on a tile that plays nor in an empty cell.
+        assert_eq!(c.paste_cart(0, 2, 2, clip), None);
+        assert_eq!(c.paste_cart(0, 3, 3, clip), None);
+    }
+    run(&mut c, &mut m, 960);
+    assert_eq!(state(&c, mine), CartState::Playing);
+    assert_eq!(c.project(), &before);
+    assert_eq!((c.edit_count(), c.undo_len()), (edits, undo));
+    // A page comes with all else, and that cell stays empty.
+    c.paste_page(0, &page);
+    let p = &c.project().pages[0];
+    assert!(p.cell(1, 0).is_none());
+    assert_eq!(p.cells.len(), 3);
+    assert_eq!(p.cell(0, 0).unwrap().cart.group, None);
+    assert!(bubble_project::validate::validate(c.project()).is_empty());
+
+    // A copy of its own session has the group.
+    c.replace_project(copy_of_it, None);
+    let g1 = c.project().groups[0].id;
+    let id = c.paste_cart(0, 3, 3, &group).unwrap();
+    assert_eq!(c.project().cart(id).unwrap().group, Some(g1));
+}
+
+#[test]
+fn control_buttons_pasted_in_their_own_session_work_as_the_first() {
+    let (mut c, mut m) = setup();
+    let ([group, ..], _) = control_buttons(&mut c);
+    let tile = c.project().pages[0].cell(0, 0).unwrap().cart.id;
+    c.edit_cart(tile, |x| x.looping = true);
+    wait_ready(&mut c);
+    for col in 0..3 {
+        let stop = c.paste_cart(0, 3, col, &group).unwrap();
+        c.trigger(tile, TriggerSource::Ui, None);
+        run(&mut c, &mut m, 960);
+        assert_eq!(state(&c, tile), CartState::Playing);
+        c.pointer_down(stop, MouseButton::Primary);
+        run(&mut c, &mut m, 48_000);
+        assert_eq!(state(&c, tile), CartState::Ready, "button {col}");
+    }
+}
+
+#[test]
+fn stop_page_and_stop_all_work_in_the_session_they_are_pasted_into() {
+    let (mut c, mut m) = setup();
+    let ([_, page, all], _) = control_buttons(&mut c);
+    c.replace_project(Controller::new_project("Other"), None);
+    c.add_page("Two", 4, 6).unwrap();
+    let wav = test_file("1kHz_16_48_AB_M18.wav");
+    let tiles = [0, 1].map(|p| c.assign_file(p, 0, 0, &wav).unwrap());
+    for t in tiles {
+        c.edit_cart(t, |x| x.looping = true);
+    }
+    wait_ready(&mut c);
+    let page = c.paste_cart(1, 1, 1, &page).unwrap();
+    let all = c.paste_cart(1, 1, 2, &all).unwrap();
+    for (button, left) in [(page, CartState::Playing), (all, CartState::Ready)] {
+        for t in tiles {
+            c.trigger(t, TriggerSource::Ui, None);
+        }
+        run(&mut c, &mut m, 960);
+        c.pointer_down(button, MouseButton::Primary);
+        run(&mut c, &mut m, 48_000);
+        assert_eq!(tiles.map(|t| state(&c, t)), [left, CartState::Ready]);
+    }
+}
+
+/// Pages "1", "2" and "3", each with a looping tile (0, 0) and a Stop Page button (1, 0).
+struct Pages {
+    c: Controller,
+    m: Mixer,
+    tiles: [Uuid; 3],
+    stops: [Uuid; 3],
+}
+
+impl Pages {
+    fn new() -> Self {
+        let (mut c, m) = setup();
+        for name in ["2", "3"] {
+            c.add_page(name, 4, 6).unwrap();
+        }
+        let wav = test_file("1kHz_16_48_AB_M18.wav");
+        let tiles = [0, 1, 2].map(|p| c.assign_file(p, 0, 0, &wav).unwrap());
+        let stops = [0, 1, 2].map(|p| {
+            c.create_control(p, 1, 0, bubble_project::Control::StopPage, None).unwrap()
+        });
+        for t in tiles {
+            c.edit_cart(t, |x| x.looping = true);
+        }
+        wait_ready(&mut c);
+        Pages { c, m, tiles, stops }
+    }
+
+    /// Plays all three (again).
+    fn play(&mut self) {
+        for t in self.tiles {
+            if self.c.project().cart(t).is_some() {
+                self.c.trigger(t, TriggerSource::Ui, None);
+            }
+        }
+        run(&mut self.c, &mut self.m, 4800);
+    }
+
+    /// Which of the three play once what was stopped has faded.
+    fn playing(&mut self) -> [bool; 3] {
+        run(&mut self.c, &mut self.m, 48_000);
+        self.tiles.map(|t| {
+            self.c.project().cart(t).is_some() && state(&self.c, t) == CartState::Playing
+        })
+    }
+
+    /// The page tile `i` is on.
+    fn page_of(&self, i: usize) -> usize {
+        self.c.project().cart_position(self.tiles[i]).unwrap().0
+    }
+}
+
+/// Something done to the session, by name.
+type Change = (&'static str, fn(&mut Controller));
+
+/// Ways the pages change while all three tiles play.
+fn page_changes() -> Vec<Change> {
+    vec![
+        ("dragged to the end", |c| c.move_page(0, 2)),
+        ("dragged to the front", |c| c.move_page(2, 0)),
+        ("a drag undone", |c| {
+            c.move_page(0, 2);
+            assert!(c.undo());
+        }),
+        ("a drag redone", |c| {
+            c.move_page(0, 1);
+            assert!(c.undo() && c.redo());
+        }),
+        ("a page before deleted", |c| c.remove_page(0).unwrap()),
+        ("a page added", |c| {
+            c.add_page("4", 4, 6).unwrap();
+            c.move_page(3, 0);
+        }),
+        ("pages appended", |c| {
+            c.append_project(Controller::new_project("Other")).unwrap();
+            c.move_page(3, 1);
+        }),
+        ("a page pasted", |c| {
+            c.add_page("4", 4, 6).unwrap();
+            let clip = c.copy_page(2).unwrap();
+            c.paste_page(3, &clip);
+            c.move_page(3, 0);
+        }),
+        ("the tiles moved to other pages", |c| c.move_cell((1, 0, 0), (2, 0, 0))),
+        ("a tile moved and back", |c| {
+            c.move_cell((1, 0, 0), (0, 3, 3));
+            assert!(c.undo());
+        }),
+    ]
+}
+
+#[test]
+fn stop_page_stops_the_sounds_now_on_that_page_however_the_pages_changed() {
+    for (what, change) in page_changes() {
+        for on in [1, 2] {
+            let mut s = Pages::new();
+            s.play();
+            change(&mut s.c);
+            // Pressed right after, before the engine has run again.
+            let page = s.page_of(on);
+            s.c.stop_page(page);
+            let there = |i: usize| s.c.project().cart(s.tiles[i]).is_some();
+            let want = [0, 1, 2].map(|i| there(i) && i != on);
+            assert_eq!(s.playing(), want, "{what}, tile {on}");
+        }
+    }
+}
+
+#[test]
+fn a_tile_that_stops_others_on_its_page_goes_by_the_pages_as_they_are() {
+    for (what, change) in page_changes() {
+        let mut s = Pages::new();
+        s.play();
+        change(&mut s.c);
+        // A tile beside tile 2, on its page by now.
+        let page = s.page_of(2);
+        let wav = test_file("ding_16_48_AB.wav");
+        let ding = s.c.assign_file(page, 2, 2, &wav).unwrap();
+        s.c.edit_cart(ding, |x| {
+            x.on_play.stop = StopScope::Page;
+            x.on_play.stop_fade = false;
+        });
+        wait_ready(&mut s.c);
+        s.c.trigger(ding, TriggerSource::Ui, None);
+        let there = |i: usize| s.c.project().cart(s.tiles[i]).is_some();
+        let want = [there(0), there(1), false];
+        assert_eq!(s.playing(), want, "{what}");
+    }
+}
+
+#[test]
+fn a_sound_started_just_before_its_page_moves_is_stopped_with_it() {
+    let mut s = Pages::new();
+    // The engine has not run: nothing says yet that it plays.
+    s.c.trigger(s.tiles[0], TriggerSource::Ui, None);
+    s.c.move_cell((0, 0, 0), (1, 3, 3));
+    s.c.trigger(s.tiles[2], TriggerSource::Ui, None);
+    s.c.stop_page(1);
+    assert_eq!(s.playing(), [false, false, true]);
+}
+
+#[test]
+fn a_stop_page_button_stops_the_page_it_is_on() {
+    // Pasted to another page.
+    let mut s = Pages::new();
+    let clip = s.c.copy_cart(s.stops[0]).unwrap();
+    let pasted = s.c.paste_cart(2, 3, 3, &clip).unwrap();
+    s.play();
+    s.c.pointer_down(pasted, MouseButton::Primary);
+    assert_eq!(s.playing(), [true, true, false]);
+    // Its page dragged, and a page before it deleted.
+    let ways: [Change; 2] = [
+        ("dragged", |c| c.move_page(1, 2)),
+        ("one before deleted", |c| c.remove_page(0).unwrap()),
+    ];
+    for (what, change) in ways {
+        let mut s = Pages::new();
+        s.play();
+        change(&mut s.c);
+        s.c.pointer_down(s.stops[1], MouseButton::Primary);
+        assert_eq!(s.playing(), [what == "dragged", false, true], "{what}");
+    }
+}
+
+#[test]
+fn a_page_of_a_session_that_came_in_has_no_sounds_of_the_one_before() {
+    let mut s = Pages::new();
+    s.play();
+    let same = s.c.project().clone();
+    s.c.replace_project(same, None);
+    wait_ready(&mut s.c);
+    s.c.trigger(s.tiles[1], TriggerSource::Ui, None);
+    s.c.move_page(1, 0);
+    s.c.stop_page(1);
+    assert_eq!(s.playing(), [false, true, false]);
+    s.c.stop_page(0);
+    assert_eq!(s.playing(), [false; 3]);
+}
+
+#[test]
+fn where_a_tile_went_waits_its_turn_when_the_engine_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("a.wav");
+    tone_wav(&wav, 4.0);
+    let (mut c, mut m) = setup_small_ring(8);
+    c.add_page("Two", 4, 6).unwrap();
+    let tiles = [(0, 0), (1, 0), (1, 1)].map(|(p, x)| c.assign_file(p, 0, x, &wav).unwrap());
+    wait_ready(&mut c);
+    run(&mut c, &mut m, 64);
+    for t in tiles {
+        assert!(c.trigger(t, TriggerSource::Ui, None));
+    }
+    run(&mut c, &mut m, 480);
+    let mut sends = 0;
+    while busy_count(&c) == 0 {
+        c.stop_page(5);
+        sends += 1;
+        assert!(sends <= 64, "the ring never filled");
+    }
+    // Page 1 is stopped while the first tile is on page 2, and again once it is back:
+    // the second is not the same stop. Then once more with the second tile there too.
+    c.move_cell((0, 0, 0), (1, 2, 2));
+    c.stop_page(0);
+    c.move_cell((1, 2, 2), (0, 0, 0));
+    c.stop_page(0);
+    c.move_cell((1, 0, 0), (0, 2, 2));
+    c.stop_page(0);
+    run(&mut c, &mut m, 480);
+    run(&mut c, &mut m, 480);
+    let states = tiles.map(|t| state(&c, t));
+    assert_eq!(states, [CartState::Stopping, CartState::Stopping, CartState::Playing]);
+}
+
+/// Ways the groups change while a tile of each of groups 1 to 3 plays.
+fn group_changes() -> Vec<Change> {
+    vec![
+        ("nothing", |_| {}),
+        ("the first deleted", |c| {
+            let rest = c.project().groups[1..].to_vec();
+            c.set_groups(rest);
+        }),
+        ("one deleted and undone", |c| {
+            let rest = c.project().groups[1..].to_vec();
+            c.set_groups(rest);
+            assert!(c.undo());
+        }),
+        ("in another order", |c| {
+            let mut all = c.project().groups.clone();
+            all.reverse();
+            c.set_groups(all);
+        }),
+        ("the tiles of two changed over", |c| {
+            let [a, b] = [1, 2].map(|col| c.project().pages[0].cell(0, col).unwrap().cart.clone());
+            c.edit_cart(a.id, |x| x.group = b.group);
+            c.edit_cart(b.id, |x| x.group = a.group);
+        }),
+    ]
+}
+
+/// A looping tile in each of groups 1 to 3 playing, then `change`.
+fn playing_groups(change: fn(&mut Controller)) -> (Controller, Mixer, [Uuid; 3]) {
+    let (mut c, mut m) = setup();
+    let wav = test_file("1kHz_16_48_AB_M18.wav");
+    let tiles = [0, 1, 2].map(|i| {
+        let id = c.assign_file(0, 0, i, &wav).unwrap();
+        let group = c.project().groups[i as usize].id;
+        c.edit_cart(id, |x| (x.group, x.looping) = (Some(group), true));
+        id
+    });
+    wait_ready(&mut c);
+    for t in tiles {
+        assert!(c.trigger(t, TriggerSource::Ui, None));
+    }
+    run(&mut c, &mut m, 4800);
+    change(&mut c);
+    (c, m, tiles)
+}
+
+#[test]
+fn stop_group_stops_the_tiles_now_in_that_group_however_the_groups_changed() {
+    use bubble_project::Control;
+    for (what, change) in group_changes() {
+        for on in [1, 2] {
+            let (mut c, mut m, tiles) = playing_groups(change);
+            let group = c.project().cart(tiles[on]).unwrap().group;
+            let stop = c.create_control(0, 1, 0, Control::StopGroup, group).unwrap();
+            c.pointer_down(stop, MouseButton::Primary);
+            run(&mut c, &mut m, 48_000);
+            let playing = tiles.map(|t| state(&c, t) == CartState::Playing);
+            assert_eq!(playing, [0, 1, 2].map(|i| i != on), "{what}, tile {on}");
+        }
+    }
+}
+
+#[test]
+fn a_tile_that_starts_stops_the_others_now_in_its_group() {
+    let wav = test_file("ding_16_48_AB.wav");
+    for (what, change) in group_changes() {
+        let (mut c, mut m, tiles) = playing_groups(change);
+        let group = c.project().cart(tiles[2]).unwrap().group;
+        let ding = c.assign_file(0, 2, 2, &wav).unwrap();
+        c.edit_cart(ding, |x| x.group = group);
+        wait_ready(&mut c);
+        c.trigger(ding, TriggerSource::Ui, None);
+        run(&mut c, &mut m, 48_000);
+        let playing = tiles.map(|t| state(&c, t) == CartState::Playing);
+        assert_eq!(playing, [true, true, false], "{what}");
+    }
+}
+
+#[test]
+fn a_tile_taken_out_of_its_group_plays_on() {
+    // By hand, and as its group is deleted: a new group is not the deleted one.
+    let ways: [Change; 2] = [
+        ("by hand", |c| {
+            let id = c.project().pages[0].cell(0, 0).unwrap().cart.id;
+            c.edit_cart(id, |x| x.group = None);
+        }),
+        ("deleted", |c| {
+            let rest = c.project().groups[1..].to_vec();
+            c.set_groups(rest);
+        }),
+    ];
+    for (what, change) in ways {
+        let (mut c, mut m, tiles) = playing_groups(change);
+        for g in c.project().groups.clone() {
+            let stop = c.create_control(0, 1, 0, bubble_project::Control::StopGroup, Some(g.id));
+            c.pointer_down(stop.unwrap(), MouseButton::Primary);
+        }
+        run(&mut c, &mut m, 48_000);
+        let playing = tiles.map(|t| state(&c, t) == CartState::Playing);
+        assert_eq!(playing, [true, false, false], "{what}");
+    }
+}
+
+#[test]
+fn a_group_not_saved_yet_counts_while_tile_setup_plays_the_tile() {
+    let (mut c, mut m, tiles) = playing_groups(|_| {});
+    let [g2, g3] = [1, 2].map(|i| c.project().groups[i].id);
+    // The first tile is auditioned in group 2: that stops the second tile now, and the
+    // second tile started again stops it.
+    let mut draft = c.project().cart(tiles[0]).unwrap().clone();
+    draft.group = Some(g2);
+    assert!(c.preview(&draft));
+    run(&mut c, &mut m, 48_000);
+    let playing = |c: &Controller| tiles.map(|t| state(c, t) == CartState::Playing);
+    assert_eq!(playing(&c), [true, false, true]);
+    assert!(c.trigger(tiles[1], TriggerSource::Ui, None));
+    run(&mut c, &mut m, 48_000);
+    assert_eq!(playing(&c), [false, true, true]);
+    // Saved in group 3 while it plays: it is in that one from then on.
+    assert!(c.preview(&draft));
+    c.edit_cart(tiles[0], |x| x.group = Some(g3));
+    assert!(c.trigger(tiles[1], TriggerSource::Ui, None));
+    run(&mut c, &mut m, 48_000);
+    assert_eq!(playing(&c), [true, true, true]);
 }

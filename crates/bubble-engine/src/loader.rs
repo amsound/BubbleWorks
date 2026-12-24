@@ -321,16 +321,18 @@ pub fn load_for_engine_limited(
 }
 
 /// Whether `path` would load without decoding or resampling at `engine_rate`: a
-/// WAV file already at that rate. Unreadable files count as not needing it.
-pub fn needs_wav_conversion(path: &Path, engine_rate: u32) -> bool {
+/// WAV file already at that rate. A file that cannot be opened (its drive has dropped out,
+/// say) is an error, and not one to convert: that could only fail.
+pub fn needs_wav_conversion(path: &Path, engine_rate: u32) -> std::io::Result<bool> {
+    let file = std::fs::File::open(path)?;
     let is_wav = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"));
     if !is_wav {
-        return true;
+        return Ok(true);
     }
-    match hound::WavReader::open(path) {
+    Ok(match hound::WavReader::new(std::io::BufReader::new(file)) {
         // Another rate, or 32-bit float: not every tool reads those.
         Ok(r) => {
             let spec = r.spec();
@@ -339,7 +341,7 @@ pub fn needs_wav_conversion(path: &Path, engine_rate: u32) -> bool {
         // hound reads plain PCM and float WAVs; anything else (e.g. compressed WAV)
         // is converted too, as long as symphonia can decode it.
         Err(_) => true,
-    }
+    })
 }
 
 /// Decodes `src`, resamples it to `engine_rate` and writes it to `dst` as a 24-bit WAV,

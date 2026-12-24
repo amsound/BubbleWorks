@@ -519,9 +519,14 @@ impl PlayoutLog {
                 [cart.as_str(), &l[2], &l[3], &l[4], &l[5], &l[6]].join("\t")
             })
             .collect();
-        if !text.is_empty()
-            && let Ok(mut c) = arboard::Clipboard::new()
-        {
+        if text.is_empty() {
+            return;
+        }
+        // A test leaves this computer's clipboard alone.
+        #[cfg(test)]
+        TEST_COPIED.set(text.join("\n"));
+        #[cfg(not(test))]
+        if let Ok(mut c) = arboard::Clipboard::new() {
             let _ = c.set_text(text.join("\n"));
         }
     }
@@ -538,6 +543,12 @@ impl PlayoutLog {
         self.win.set_following(true);
         self.refresh(core, snap);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what `copy` put on the clipboard, last.
+    pub static TEST_COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 #[cfg(test)]

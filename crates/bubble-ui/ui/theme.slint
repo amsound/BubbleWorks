@@ -41,6 +41,14 @@ export global Theme {
     out property <color> danger-text: dark ? #ff8d86 : #b3202a;
     out property <color> danger-border: dark ? #cf6a70 : #d99ba0;
     out property <color> warning: dark ? #ffb340 : #9a5b00;
+    // Alerts, in the page bar and its list: red for what needs doing now, yellow for what is
+    // worth knowing. The ink is the icon's and the button's line: 5.8:1 (red) and 8.6:1
+    // (yellow) or better on dark, 5.8:1 and 4.7:1 or better on light; 3.1:1 or better
+    // against the bar.
+    out property <color> alert-red: danger-text;
+    out property <color> alert-red-fill: dark ? #4a2225 : #fdecec;
+    out property <color> alert-yellow: dark ? #ffd54a : warning;
+    out property <color> alert-yellow-fill: dark ? #3d3518 : #ffedb8;
     // Something going well (the Playout Log's "Playing"): Windows' success green.
     out property <color> ok-text: dark ? #6ccb5f : #0f7b0f;
     // The waveform: its background, the trim flags and the readouts (LCD panels stay
@@ -71,8 +79,6 @@ export global Theme {
     out property <color> bar-button: dark ? #2b2f36 : #cdd4de;
     out property <color> bar-button-text: dark ? #e8ebf0 : #15171b;
     out property <color> bar-button-line: dark ? #626a79 : #5f6b80;
-    // Status warnings in the bar keep the amber they had as EDIT's label.
-    out property <color> edit-off-text: dark ? #f0a030 : #6b3c00;
     out property <color> edit-on: #f0a030;
     out property <color> edit-held: #d9820f;
     out property <color> edit-on-text: #1a1200;
@@ -326,6 +332,17 @@ export global ThemeIcons {
         f20: @image-url("icons/fluent/chevron_down_20_regular.svg"),
         f24: @image-url("icons/fluent/chevron_down_24_regular.svg"),
     };
+    // Fluent's filled error circle and warning triangle: an alert's level.
+    out property <IconFiles> alert-red: {
+        f16: @image-url("icons/fluent/error_circle_16_filled.svg"),
+        f20: @image-url("icons/fluent/error_circle_20_filled.svg"),
+        f24: @image-url("icons/fluent/error_circle_24_filled.svg"),
+    };
+    out property <IconFiles> alert-yellow: {
+        f16: @image-url("icons/fluent/warning_16_filled.svg"),
+        f20: @image-url("icons/fluent/warning_20_filled.svg"),
+        f24: @image-url("icons/fluent/warning_24_filled.svg"),
+    };
     // Fluent's hand (outline), on Page and All.
     out property <IconFiles> hand-right: {
         f16: @image-url("icons/fluent/hand_right_16_regular.svg"),
@@ -378,18 +395,31 @@ export component PopButton inherits Rectangle {
             dp: 16px;
             colour: Theme.warning;
         }
-        // Mac: the up/down chevron of a pop-up button, drawn; Windows: Fluent's
-        // drop-down chevron.
-        if mac: Path {
+        // Mac: Fluent's chevrons, up over down, the sign of a pop-up button; Windows:
+        // Fluent's drop-down chevron.
+        // (Full strength: at this size Fluent's line is thin.)
+        if mac: Rectangle {
             width: 9px;
             height: 12px;
-            y: (parent.height - self.height) / 2;
-            viewbox-width: 9;
-            viewbox-height: 12;
-            commands: "M1.5 4.5L4.5 1.5L7.5 4.5M1.5 7.5L4.5 10.5L7.5 7.5";
-            stroke: Theme.text.transparentize(25%);
-            stroke-width: 1.3px;
-            fill: transparent;
+            y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+            SvgIcon {
+                x: round(-1.5px / 1phx) * 1phx;
+                y: -round(2.5px / 1phx) * 1phx;
+                files: ThemeIcons.chevron-up;
+                dp: 12px;
+                has12: true;
+                shrink: 0.75;
+                colour: Theme.text;
+            }
+            SvgIcon {
+                x: round(-1.5px / 1phx) * 1phx;
+                y: round(2.5px / 1phx) * 1phx;
+                files: ThemeIcons.chevron-down;
+                dp: 12px;
+                has12: true;
+                shrink: 0.75;
+                colour: Theme.text;
+            }
         }
         if !mac: SvgIcon {
             y: round((parent.height - self.height) / 2 / 1phx) * 1phx;

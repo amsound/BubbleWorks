@@ -4,6 +4,7 @@
 pub mod fingerprint;
 pub mod io;
 pub mod model;
+pub mod names;
 pub mod resolve;
 pub mod session;
 pub mod validate;

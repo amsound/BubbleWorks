@@ -186,6 +186,7 @@ impl PathTranslator {
                 path: parts.last().expect("non-empty").clone(),
                 absolute_hint: None,
                 fingerprint: None,
+                pasted: false,
                 meta: None,
                 extra: Extra::new(),
             };

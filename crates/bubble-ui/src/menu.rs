@@ -149,7 +149,6 @@ fn keys_for(accel: &str) -> Option<Keys> {
     let lower = key.to_ascii_lowercase();
     let k: &str = match *key {
         "Comma" => ",",
-        "Period" => ".",
         _ => &lower,
     };
     out.push(k);
@@ -160,6 +159,26 @@ fn keys_for(accel: &str) -> Option<Keys> {
             None
         }
     }
+}
+
+/// The keys pressed with ⌘ (with Shift too, and what they type) for the items `of` fits, on
+/// or off, and for Settings… in the Mac's app menu.
+pub fn mac_keys(menu: &Menu, of: impl Fn(&Cmd) -> bool) -> Vec<(bool, char)> {
+    let mut keys = vec![(false, ',')];
+    let mut lists: Vec<&[Item]> = menu.tops.iter().map(|t| t.items.as_slice()).collect();
+    while let Some(items) = lists.pop() {
+        for it in items {
+            match it {
+                Item::Sub { items, .. } => lists.push(items),
+                Item::Action { cmd, accel: Some(a), .. } if of(cmd) => {
+                    let key = a.rsplit('+').next().unwrap_or_default();
+                    keys.extend(key.chars().next().map(|c| (a.contains("Shift+"), c.to_ascii_lowercase())));
+                }
+                _ => {}
+            }
+        }
+    }
+    keys
 }
 
 /// The menu shortcuts Bubble runs itself (all platforms but macOS).
@@ -265,7 +284,94 @@ mod tests {
     #[test]
     fn shortcuts_become_slint_keys() {
         assert!(keys_for("CmdOrCtrl+Shift+S").is_some());
-        assert!(keys_for("CmdOrCtrl+Period").is_some());
         assert!(keys_for("CmdOrCtrl+Comma").is_some());
+    }
+
+    // The Mac menu bar's change of layout (vendored winit backend, B-137).
+    #[cfg(any(windows, target_os = "macos"))]
+    mod layout {
+        use i_slint_backend_winit::menu_plan::{Row, Settle, find_again};
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn waits_for_an_open_menu_and_a_moment_after() {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut s = Settle::default();
+            assert!(!s.may_change(true, at(0)));
+            assert!(!s.may_change(true, at(500)));
+            assert!(!s.may_change(false, at(600)), "a click may be on its way");
+            // More looks do not shorten the wait.
+            assert!(!s.may_change(false, at(601)));
+            assert!(!s.may_change(false, at(699)));
+            assert!(s.may_change(false, at(700)));
+            // The next change starts again; so does a menu opened in between.
+            assert!(!s.may_change(false, at(701)));
+            assert!(!s.may_change(true, at(790)));
+            assert!(!s.may_change(false, at(801)));
+            s.cancel();
+            assert!(!s.may_change(false, at(950)));
+            assert!(s.may_change(false, at(1050)));
+        }
+
+        fn row(title: &str, depth: usize) -> Row<'_> {
+            Row {
+                title,
+                depth,
+                active: true,
+            }
+        }
+
+        #[test]
+        fn a_click_on_the_old_layout_finds_the_same_item() {
+            let old = [
+                row("File", 0),
+                row("Backups", 1),
+                row("10:00", 2),
+                row("Save", 1),
+                row("Edit", 0),
+                row("Clear", 1),
+            ];
+            let mut now = vec![
+                row("File", 0),
+                row("Backups", 1),
+                row("10:05", 2),
+                row("10:00", 2),
+                row("Save", 1),
+                row("Edit", 0),
+                row("Clear", 1),
+            ];
+            assert_eq!(find_again(&old, 2, &now), Some(3));
+            assert_eq!(find_again(&old, 3, &now), Some(4));
+            assert_eq!(find_again(&old, 5, &now), Some(6));
+            assert_eq!(find_again(&old, 9, &now), None);
+            // Off by now, there twice, or only in another menu: nothing rather than a guess.
+            now[4].active = false;
+            assert_eq!(find_again(&old, 3, &now), None);
+            now[2].title = "10:00";
+            assert_eq!(find_again(&old, 2, &now), None);
+            now.remove(6);
+            now.insert(5, row("Clear", 1));
+            assert_eq!(find_again(&old, 5, &now), None);
+        }
+
+        #[test]
+        fn a_click_in_a_full_backup_list_keeps_to_its_title() {
+            // A new version came in and the oldest went: as many rows, each one down.
+            let old = [row("Backups", 0), row("11:00", 1), row("10:00", 1), row("09:00", 1)];
+            let now = [row("Backups", 0), row("12:00", 1), row("11:00", 1), row("10:00", 1)];
+            assert_eq!(find_again(&old, 1, &now), Some(2));
+            assert_eq!(find_again(&old, 2, &now), Some(3));
+            assert_eq!(find_again(&old, 3, &now), None);
+        }
+
+        #[test]
+        fn two_items_with_one_title_work_while_nothing_moves() {
+            let mut rows = [row("Backups", 0), row("11:00", 1), row("11:00", 1)];
+            assert_eq!(find_again(&rows, 2, &rows), Some(2));
+            let old = rows.clone();
+            rows[2].active = false;
+            assert_eq!(find_again(&old, 2, &rows), None);
+        }
     }
 }

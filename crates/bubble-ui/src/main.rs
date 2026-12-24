@@ -15,6 +15,9 @@ use bubble_core::{instance, log};
 mod alerts;
 mod app;
 mod audit;
+mod awake;
+#[cfg(test)]
+mod link_watch;
 mod cartsetup;
 mod colour;
 mod fonts;
@@ -22,7 +25,10 @@ mod hotkeys;
 mod published;
 mod keys;
 mod menu;
+#[cfg(test)]
+mod own_process;
 mod model;
+mod places;
 mod playoutlog;
 mod savepanel;
 mod settings;
@@ -77,8 +83,7 @@ fn main() {
         return;
     }
 
-    no_power_throttling();
-    above_normal_priority();
+    ready_the_computer();
     let ui_font = fonts::prepare();
     let renderer = renderer();
     // wgpu on Windows: Direct3D 12, not Vulkan, which it would otherwise prefer (Intel's
@@ -115,6 +120,13 @@ fn main() {
     }
     // Everything logged is on the disk before the process ends.
     log::flush();
+}
+
+/// At start-up, before anything is shown: the computer stays awake and gives Bubble its due.
+fn ready_the_computer() {
+    no_power_throttling();
+    above_normal_priority();
+    awake::keep();
 }
 
 /// What a relaunch is given to open. Once the interface has been running, that is the
@@ -166,38 +178,8 @@ fn no_power_throttling() {
     });
 }
 
-/// macOS: App Nap slows the timers and threads of an app it thinks nobody is watching
-/// (hidden, or behind other windows) when it is not playing, which is just when the next
-/// trigger must not wait. Bubble tells the system its work is user-initiated and
-/// latency-critical for as long as it runs, and so is never napped. Idle sleep of the
-/// whole system is still allowed, as on Windows.
-#[cfg(target_os = "macos")]
-fn no_power_throttling() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
-    // NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical.
-    const OPTIONS: u64 = (0x00FF_FFFF & !(1 << 20)) | 0xFF_0000_0000;
-    let Some(class) = AnyClass::get(c"NSProcessInfo") else {
-        return log::info("could not opt out of App Nap (no NSProcessInfo)");
-    };
-    let reason = NSString::from_str("BubbleWorks plays live audio on cue");
-    // SAFETY: documented NSProcessInfo calls with their declared argument types; the
-    // activity token is kept (leaked) so the activity lasts as long as the process.
-    let token: Option<Retained<AnyObject>> = unsafe {
-        let info: *mut AnyObject = objc2::msg_send![class, processInfo];
-        objc2::msg_send![info, beginActivityWithOptions: OPTIONS, reason: &*reason]
-    };
-    match token {
-        Some(t) => {
-            std::mem::forget(t);
-            log::info("App Nap off for Bubble");
-        }
-        None => log::info("could not opt out of App Nap"),
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
+/// macOS: `awake::keep` opts out of App Nap.
+#[cfg(not(windows))]
 fn no_power_throttling() {}
 
 /// Windows: the process runs above normal priority, so a busy browser, a virus scan or an

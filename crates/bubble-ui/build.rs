@@ -29,7 +29,10 @@ fn main() {
     slint_build::compile_with_config("ui/main.slint", config).expect("Slint UI failed to compile");
     check_icon_colours(Path::new("ui/icons"));
 
-    let svg = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/logo.svg");
+    // The folder is read when the script runs, not baked in when it was compiled: a build
+    // script compiled in another checkout of the code can otherwise point at that one.
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let svg = format!("{dir}/../../assets/logo.svg");
     println!("cargo:rerun-if-changed={svg}");
     println!("cargo:rerun-if-changed=build.rs");
     let data = std::fs::read(svg).expect("assets/logo.svg");

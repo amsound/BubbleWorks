@@ -9,7 +9,7 @@ use crate::{
 };
 
 mod opengl;
-pub use opengl::OpenGl;
+pub use opengl::{OpenGl, SharedPrograms};
 
 #[cfg(feature = "wgpu")]
 mod wgpu;

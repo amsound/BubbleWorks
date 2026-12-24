@@ -111,20 +111,37 @@ fn refuses_files_over_the_memory_limit() {
 }
 
 #[test]
+fn a_file_that_cannot_be_opened_is_not_one_to_convert() {
+    use bubble_engine::loader::needs_wav_conversion;
+    // (Its own: another test counts what is in the shared one.)
+    let dir = std::env::temp_dir().join(format!("bubble-not-opened-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["gone.wav", "gone.mp3"] {
+        assert!(needs_wav_conversion(&dir.join(name), 48_000).is_err(), "{name}");
+    }
+    // One that opens and is no plain WAV still is: it may be a compressed one.
+    let odd = dir.join("odd.wav");
+    std::fs::write(&odd, b"RIFF, or not").unwrap();
+    assert!(needs_wav_conversion(&odd, 48_000).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn converts_to_wav_at_the_engine_rate() {
     use bubble_engine::loader::{convert_to_wav, needs_wav_conversion};
     let dir = tempfile_dir();
     let src = test_file("1kHz_16_44_AB_M18.wav");
-    assert!(needs_wav_conversion(&src, 48_000), "44.1 kHz WAV");
+    assert!(needs_wav_conversion(&src, 48_000).unwrap(), "44.1 kHz WAV");
     assert!(!needs_wav_conversion(
         &test_file("1kHz_16_48_AB_M18.wav"),
         48_000
-    ));
+    )
+    .unwrap());
     let dst = dir.join("tone.wav");
     let info = convert_to_wav(&src, &dst, 48_000).unwrap();
     assert_eq!((info.sample_rate, info.channels), (44_100, 2));
     assert!(
-        !needs_wav_conversion(&dst, 48_000),
+        !needs_wav_conversion(&dst, 48_000).unwrap(),
         "converted file is ready"
     );
     let a = decode_file(&dst).unwrap();

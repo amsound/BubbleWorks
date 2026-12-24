@@ -103,6 +103,8 @@ pub struct Engine;
 impl Engine {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(config: EngineConfig) -> (EngineHandle, Mixer) {
+        // The shared clock starts here at the latest, never on the audio thread.
+        crate::clock::origin();
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(config.command_capacity);
         let (ev_tx, ev_rx) = rtrb::RingBuffer::new(config.event_capacity);
         let garbage_cap = config.voices * 4 + config.command_capacity * 2;

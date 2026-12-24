@@ -7,7 +7,7 @@
 //! x1 wait for it to play. The times are the cart's own, chosen here.
 
 use bubble_control::CartState as Cs;
-use bubble_core::{Intent, Snapshot};
+use bubble_core::{Intent, Snapshot, SpeedField};
 use slint::{Color, ModelRc, SharedString, VecModel};
 use uuid::Uuid;
 
@@ -24,6 +24,8 @@ const TIMES_MS: [u32; 5] = [500, 1000, 2000, 3000, 5000];
 pub struct SpeedBar {
     pub win: crate::SpeedBarWindow,
     pub id: Uuid,
+    /// Where it opened, until its window can say where it is.
+    pub opened_at: Option<crate::places::Area>,
     /// x1 was pressed and the cart is on its way back to normal.
     returning: bool,
     /// The slider shows this until the cart's speed moves on its own.
@@ -49,6 +51,7 @@ impl SpeedBar {
         SpeedBar {
             win,
             id,
+            opened_at: None,
             returning: false,
             shown_speed: None,
         }
@@ -72,9 +75,8 @@ impl SpeedBar {
         self.shown_speed = Some(v);
         if self.playing(snap).is_some() {
             intents.push(Intent::LiveSpeed(self.id, v));
-        } else if let Some(mut c) = snap.project.cart(self.id).cloned() {
-            c.speed = v;
-            intents.push(Intent::ReplaceCart(c));
+        } else {
+            intents.push(Intent::SetSpeed(self.id, SpeedField::Preset(v)));
         }
     }
 
@@ -109,7 +111,7 @@ impl SpeedBar {
     }
 
     /// A time from the chooser: its index into the times.
-    pub fn time_chosen(&mut self, i: i32, snap: &Snapshot, intents: &mut Vec<Intent>) {
+    pub fn time_chosen(&mut self, i: i32, intents: &mut Vec<Intent>) {
         let x0 = self.win.get_picking() == 0;
         let Some(ms) = usize::try_from(i)
             .ok()
@@ -117,14 +119,8 @@ impl SpeedBar {
         else {
             return;
         };
-        if let Some(mut c) = snap.project.cart(self.id).cloned() {
-            if x0 {
-                c.slowdown_ms = ms;
-            } else {
-                c.speedup_ms = ms;
-            }
-            intents.push(Intent::ReplaceCart(c));
-        }
+        let field = if x0 { SpeedField::SlowDown(ms) } else { SpeedField::SpeedUp(ms) };
+        intents.push(Intent::SetSpeed(self.id, field));
         self.win.set_picking(-1);
     }
 

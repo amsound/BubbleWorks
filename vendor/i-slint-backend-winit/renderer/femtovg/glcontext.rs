@@ -23,6 +23,11 @@ pub struct OpenGLContext {
     context: std::rc::Rc<glutin::context::PossiblyCurrentContext>,
     surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
     winit_window: Arc<winit::window::Window>,
+    // Bubble: the programs shared with the other windows (macOS, see `sharing`), until the
+    // renderer takes them. Not kept here: the last to let go of them deletes them, which must
+    // be a renderer, while a context is current.
+    #[cfg(target_os = "macos")]
+    programs: std::cell::RefCell<Option<std::rc::Rc<i_slint_renderer_femtovg::opengl::SharedPrograms>>>,
 }
 
 unsafe impl i_slint_renderer_femtovg::opengl::OpenGLInterface for OpenGLContext {
@@ -62,6 +67,72 @@ unsafe impl i_slint_renderer_femtovg::opengl::OpenGLInterface for OpenGLContext 
     fn get_proc_address(&self, name: &std::ffi::CStr) -> *const std::ffi::c_void {
         self.context.display().get_proc_address(name)
     }
+
+    #[cfg(target_os = "macos")]
+    fn shared_programs(&self) -> Option<std::rc::Rc<i_slint_renderer_femtovg::opengl::SharedPrograms>> {
+        self.programs.take()
+    }
+}
+
+/// Bubble (B-133): on macOS the windows' OpenGL contexts share their objects, so that a shader
+/// program is compiled once and not again for every window. Apple's OpenGL keeps what it made
+/// of each program until the process ends, even with the program, its context and its window
+/// deleted: about 0.3 MB for every tool window opened. Each window keeps a context of its own,
+/// with its own state; only the programs are used by more than one.
+///
+/// A context is made to share with that of any window still open. With none open the next one
+/// starts afresh, and compiles its programs again. A context that cannot be made to share is
+/// made without, as before, and its window compiles its own. All on the interface thread, as
+/// is every OpenGL call: the contexts and programs are `Rc`s, which cannot leave it.
+#[cfg(target_os = "macos")]
+mod sharing {
+    use glutin::context::PossiblyCurrentContext;
+    use i_slint_renderer_femtovg::opengl::SharedPrograms;
+    use std::cell::RefCell;
+    use std::rc::{Rc, Weak};
+
+    #[derive(Default)]
+    struct Group {
+        contexts: Vec<Weak<PossiblyCurrentContext>>,
+        programs: Weak<SharedPrograms>,
+    }
+
+    thread_local! {
+        static GROUP: RefCell<Group> = RefCell::default();
+    }
+
+    /// A context to share with, if a window has one.
+    pub(super) fn context() -> Option<Rc<PossiblyCurrentContext>> {
+        // Test aid: every window on its own, as when macOS refuses to share.
+        if std::env::var_os("BUBBLE_TEST_FAIL_GL_SHARE").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        GROUP.with_borrow(|g| g.contexts.iter().find_map(Weak::upgrade))
+    }
+
+    /// Takes in a window's new context, made to share with `with`, and returns the programs it
+    /// may use. None if it could not share with the windows there are.
+    pub(super) fn join(
+        new: &Rc<PossiblyCurrentContext>,
+        with: Option<&Rc<PossiblyCurrentContext>>,
+    ) -> Option<Rc<SharedPrograms>> {
+        GROUP.with_borrow_mut(|g| {
+            g.contexts.retain(|c| c.strong_count() > 0);
+            let member = with.is_some_and(|w| g.contexts.iter().any(|c| c.as_ptr() == Rc::as_ptr(w)));
+            if !member && !g.contexts.is_empty() {
+                return None;
+            }
+            let programs = g.programs.upgrade().filter(|_| member).unwrap_or_default();
+            g.programs = Rc::downgrade(&programs);
+            g.contexts.push(Rc::downgrade(new));
+            Some(programs)
+        })
+    }
+
+    /// The next window starts afresh. Those open keep what they share.
+    pub(super) fn forget() {
+        GROUP.take();
+    }
 }
 
 // Bubble: a closing window lets the context go from its surface (which is about to be
@@ -100,12 +171,16 @@ thread_local! {
 
 /// Bubble: the next window makes a fresh configuration and context (after drawing failures,
 /// in case the kept context is the trouble). Windows still using the old one keep it.
+#[cfg(target_os = "windows")]
 pub(crate) fn forget_kept_context() {
-    #[cfg(target_os = "windows")]
-    {
-        KEPT.with(|k| k.borrow_mut().take());
-        KEPT_CONFIG.with(|k| k.borrow_mut().take());
-    }
+    KEPT.with(|k| k.borrow_mut().take());
+    KEPT_CONFIG.with(|k| k.borrow_mut().take());
+}
+
+/// Bubble: on macOS the next window shares nothing with those open, for the same reason.
+#[cfg(target_os = "macos")]
+pub(crate) fn forget_kept_context() {
+    sharing::forget();
 }
 
 impl OpenGLContext {
@@ -228,8 +303,33 @@ impl OpenGLContext {
         {
             return Err("Cannot create OpenGL context: test failure (BUBBLE_TEST_FAIL_GL_AFTER)".into());
         }
+        // Bubble: on macOS, sharing with the windows there are (`sharing`). GLES, asked for
+        // first by default, does not exist there.
+        #[cfg(target_os = "macos")]
+        let (shared_context, sharing_with) = {
+            let with = sharing::context();
+            let made = with.as_ref().and_then(|with| {
+                let attributes = ContextAttributesBuilder::new()
+                    .with_sharing(&**with)
+                    .build(raw_window_handle);
+                match unsafe { gl_display.create_context(&gl_config, &attributes) } {
+                    Ok(context) => Some(context),
+                    Err(e) => {
+                        crate::draw_failure::log_once(&format!(
+                            "a window's graphics are not shared with the others: {e}"
+                        ));
+                        None
+                    }
+                }
+            });
+            let with = with.filter(|_| made.is_some());
+            (made, with)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let shared_context = None;
         let not_current_gl_context = match kept_context {
             Some(_) => None,
+            None if shared_context.is_some() => shared_context,
             None => Some(unsafe {
                 gl_display
                     .create_context(&gl_config, &preferred_context_attributes)
@@ -333,6 +433,8 @@ impl OpenGLContext {
             .ok();
 
         let window = Arc::new(window);
+        #[cfg(target_os = "macos")]
+        let programs = std::cell::RefCell::new(sharing::join(&context, sharing_with.as_ref()));
 
         Ok((
             window.clone(),
@@ -342,6 +444,8 @@ impl OpenGLContext {
                 context,
                 surface,
                 winit_window: window,
+                #[cfg(target_os = "macos")]
+                programs,
             },
         ))
     }

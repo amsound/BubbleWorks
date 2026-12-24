@@ -1,6 +1,7 @@
 //! Bubble's application logic, kept apart from the interface (`bubble-ui`).
 //! Nothing here draws: the interface shows state from here and sends requests back.
 
+pub mod alerts;
 pub mod app;
 pub mod autosave;
 pub mod backups;
@@ -20,4 +21,4 @@ mod testutil;
 pub mod view;
 pub mod writer;
 
-pub use app::{Core, Intent, PendingAction, Prompts, Snapshot};
+pub use app::{Core, Intent, PageAt, PendingAction, Prompts, SettingEdit, Snapshot, SpeedField};

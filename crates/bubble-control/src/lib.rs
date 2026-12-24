@@ -10,9 +10,9 @@ pub mod memory;
 pub use assets::{AssetCache, AssetState};
 pub use bubble_engine::VoiceSection;
 pub use controller::{
-    AttrSet, CartClip, CartRuntime, CartState, ControlError, Controller, Conversion, LOG_CAPACITY,
-    Learn, LogEntry, LogKind, Machine, MouseButton, OutputTest, PageClip, PreparedFile, PreparedMoves,
+    Arrived, AttrSet, CartClip, CartRuntime, CartState, ControlError, Controller, Conversion, History, LOG_CAPACITY,
+    LastStart, Learn, LogEntry, LogKind, Machine, MouseButton, OutputTest, PageClip, PastedFile, PreparedFile, PreparedMoves,
     PreparedRelink, ReassignScope, Route, SaveAsDone, SaveAsPlan, StepTrigger, asset_files_of,
-    display_label,
+    display_label, rescale_points,
 };
 pub use input::{InputEvent, MidiEvent, TriggerSource, describe};

@@ -139,6 +139,37 @@ pub fn matches(source: &BindingSource, ev: &InputEvent) -> Hit {
     }
 }
 
+/// Whether one press can fire both: the same key, or the same note, controller or programme
+/// where the devices and channels they listen to have one in common. The two ends of a note
+/// are one press, and so is a controller however far it has to be turned.
+pub fn overlap(a: &BindingSource, b: &BindingSource) -> bool {
+    use BindingSource::{Key, Midi};
+    match (a, b) {
+        (Key { key, modifiers }, Key { key: k, modifiers: m }) => {
+            let sorted = |m: &[String]| {
+                let mut m = m.to_vec();
+                m.sort();
+                m
+            };
+            key == k && sorted(modifiers) == sorted(m)
+        }
+        (
+            Midi { device, channel, message, number, .. },
+            Midi { device: d, channel: c, message: m, number: n, .. },
+        ) => {
+            let end = |m: &MidiMessage| match m {
+                MidiMessage::NoteOff => MidiMessage::NoteOn,
+                m => *m,
+            };
+            number == n
+                && end(message) == end(m)
+                && (device == d || device == "*" || d == "*")
+                && (channel == c || channel.0.is_none() || c.0.is_none())
+        }
+        _ => false,
+    }
+}
+
 /// The binding source "learn" mode makes from this event.
 pub fn source_from_event(ev: &InputEvent) -> Option<BindingSource> {
     match ev {

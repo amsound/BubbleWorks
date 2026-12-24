@@ -11,13 +11,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bubble_control::{AssetState, CartState as Cs, VoiceSection, describe};
+use bubble_control::{AssetState, CartState as Cs, VoiceSection, describe, rescale_points};
 use bubble_core::app::Core;
 use bubble_core::meter::{Ppm, scale_pos, zone};
 use bubble_core::{Intent, Snapshot};
 use bubble_engine::Overview;
 use bubble_project::{
-    Action, BindingSource, Cart, FadeSpec, OutroStart, Retrigger, Section, Sections, StopScope,
+    Action, AssetRef, BindingSource, Cart, FadeSpec, OutroStart, Retrigger, Section, Sections, StopScope,
     Trim,
 };
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -116,7 +116,9 @@ pub struct Setup {
     pub delay_error: Option<&'static str>,
     pub draft: Cart,
     /// The cart as it is in the session (what OK compares against).
-    base: Cart,
+    pub base: Cart,
+    /// The file the points of both are counted in, as the session had it.
+    pub file: Option<AssetRef>,
     // The view: `start` and `span` in seconds of the file.
     start: f64,
     span: f64,
@@ -151,13 +153,6 @@ pub struct Setup {
     popup: Vec<Pick>,
     /// Sliders and text to set from here on the next show (opening, a reset).
     push: bool,
-    /// The file was replaced from here; Cancel takes that back.
-    pub replaced: bool,
-    /// How far back Cancel's undo goes then.
-    pub undo_mark: usize,
-    /// The cart's bindings when Tile setup opened: Learn and ✕ change the session at
-    /// once, so Cancel puts these back (B-108).
-    pub bindings: Vec<bubble_project::Binding>,
     /// Two-finger pinch on a touch screen: the fingers and the last distance.
     touches: Vec<(u64, f64, f64)>,
     pinch: Option<f64>,
@@ -375,6 +370,7 @@ impl Setup {
             delay_error: None,
             draft: cart.clone(),
             base: cart,
+            file: None,
             start: 0.0,
             span: 0.0,
             dur: 0.0,
@@ -399,9 +395,6 @@ impl Setup {
             regions_last: Vec::new(),
             popup: Vec::new(),
             push: true,
-            replaced: false,
-            undo_mark: 0,
-            bindings: Vec::new(),
             touches: Vec::new(),
             pinch: None,
             queued: Vec::new(),
@@ -1348,7 +1341,6 @@ impl Setup {
     /// the draft follows its file, trims and label (unless the label was edited here).
     fn follow(&mut self, cart: &Cart) {
         if cart.asset != self.base.asset {
-            self.replaced = true;
             self.draft.asset = cart.asset;
             self.draft.trim = cart.trim;
             self.base.asset = cart.asset;
@@ -1371,10 +1363,32 @@ impl Setup {
         // Bindings live in the session, not the cart: nothing else to follow.
     }
 
+    /// The file was converted to WAV at another sample rate meanwhile: the points here are
+    /// counted anew, as those of the session were.
+    fn follow_file(&mut self, now: Option<&AssetRef>, core: &Core) {
+        if self.file.as_ref() == now {
+            return;
+        }
+        if let (Some(file), Some(now)) = (&self.file, now)
+            && file.id == now.id
+        {
+            for (from, to) in core.lock().rates_since(file, now) {
+                rescale_points(&mut self.draft, from, to);
+                rescale_points(&mut self.base, from, to);
+                if self.dur > 0.0 {
+                    self.rate = to as f64;
+                    self.frames = (self.dur * self.rate).round() as u64;
+                }
+            }
+        }
+        self.file = now.cloned();
+    }
+
     pub fn show(&mut self, core: &mut Core, snap: &Snapshot) {
         let Some(cart) = snap.project.cart(self.id).cloned() else {
             return;
         };
+        self.follow_file(cart.asset.and_then(|a| snap.project.asset(a)), core);
         self.follow(&cart);
         let win = self.win.clone_strong();
 
@@ -1394,6 +1408,11 @@ impl Setup {
                         self.channels = ch;
                         self.dur = frames as f64 / self.rate;
                         self.zoom_fit();
+                    } else if self.rate == rate as f64 && self.frames != frames {
+                        // Converted: its length to the frame.
+                        self.frames = frames;
+                        self.dur = frames as f64 / self.rate;
+                        self.clamp_view();
                     }
                     if self.overview.is_none() {
                         self.overview = ctl.asset_overview(a);

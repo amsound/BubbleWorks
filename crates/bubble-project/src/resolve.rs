@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::fingerprint::{self, Match};
 use crate::model::{AbsoluteHint, AssetRef, Extra, Platform, Project};
+use crate::names;
 
 /// Converts a filesystem path to the portable string form.
 pub fn to_portable(path: &Path) -> String {
@@ -98,6 +99,7 @@ pub fn make_asset_ref(project_dir: Option<&Path>, file: &Path) -> std::io::Resul
             path: abs.to_string_lossy().to_string(),
         }),
         fingerprint: Some(fingerprint::fingerprint_file(&abs)?),
+        pasted: false,
         meta: None,
         extra: Extra::new(),
     })
@@ -106,16 +108,21 @@ pub fn make_asset_ref(project_dir: Option<&Path>, file: &Path) -> std::io::Resul
 /// Rewrites stored paths relative to a new project directory (used by Save As).
 pub fn rebase_paths(project: &mut Project, old_dir: Option<&Path>, new_dir: &Path) {
     for a in &mut project.assets {
-        let current = match old_dir {
-            Some(d) if !is_absolute_portable(&a.path) => d.join(from_portable(&a.path)),
-            _ => from_portable(&a.path),
-        };
-        if let Ok(abs) = std::path::absolute(&current)
-            && let Some(rel) = relative_path(&abs, new_dir)
-        {
-            a.path = rel;
+        if let Some(path) = rebased(&a.path, old_dir, new_dir) {
+            a.path = path;
         }
     }
+}
+
+/// One stored path as it is from `new_dir`: the full path where there is no relative one
+/// (another drive on Windows). `None` if it cannot be told.
+pub fn rebased(path: &str, old_dir: Option<&Path>, new_dir: &Path) -> Option<String> {
+    let current = match old_dir {
+        Some(d) if !is_absolute_portable(path) => d.join(from_portable(path)),
+        _ => from_portable(path),
+    };
+    let abs = std::path::absolute(&current).ok()?;
+    Some(relative_path(&abs, new_dir).unwrap_or_else(|| to_portable(&normalize(&abs))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +157,7 @@ impl Resolution {
 pub struct Resolver {
     project_dir: Option<PathBuf>,
     search_roots: Vec<PathBuf>,
-    /// File name (lower-case) → candidate paths, built lazily from the search roots.
+    /// File name (as [`names::as_read`]) → candidate paths, built lazily from the search roots.
     index: Option<HashMap<String, Vec<PathBuf>>>,
 }
 
@@ -195,24 +202,42 @@ impl Resolver {
         }
     }
 
+    /// Whether the asset is a pasted one still to be copied into the session's folder. An
+    /// earlier Bubble copies the file and leaves the mark, which then says nothing: it is
+    /// one of the session's own.
+    pub fn is_to_be_copied(&self, asset: &AssetRef) -> bool {
+        let own = |d: &PathBuf| self.stored_location(asset).starts_with(normalize(d));
+        asset.pasted && !self.project_dir.as_ref().is_some_and(own)
+    }
+
     pub fn resolve(&mut self, asset: &AssetRef) -> Resolution {
         let mut tried = Vec::new();
         let stored = self.stored_location(asset);
-        if stored.is_file() {
-            return found(stored, asset, Via::StoredPath);
+        // Then only the very file will do.
+        let exact = self.is_to_be_copied(asset);
+        if stored.is_file()
+            && let Some(found) = found(&stored, asset, exact, Via::StoredPath)
+        {
+            return found;
         }
         tried.push(stored);
         if let Some(h) = &asset.absolute_hint
             && h.platform == Platform::current()
         {
             let p = PathBuf::from(&h.path);
-            if p.is_file() {
-                return found(p, asset, Via::AbsoluteHint);
+            if p.is_file()
+                && let Some(found) = found(&p, asset, exact, Via::AbsoluteHint)
+            {
+                return found;
             }
             tried.push(p);
         }
-        let name = file_name_lower(&asset.path);
-        let candidates = self.index().get(&name).cloned().unwrap_or_default();
+        let name = file_name(&asset.path);
+        let mut candidates = self.index().get(&names::as_read(name)).cloned().unwrap_or_default();
+        // An accent may be written in another way by now (a session brought from a Mac);
+        // a file whose name is written the same goes first.
+        let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        candidates.sort_by_key(|p| lower(p) != Some(name.to_lowercase()));
         for c in candidates {
             match fingerprint::check(&c, asset.fingerprint.as_ref()) {
                 Ok(Match::Exact) => {
@@ -222,7 +247,7 @@ impl Resolver {
                         via: Via::Search,
                     };
                 }
-                Ok(Match::Unverified) => {
+                Ok(Match::Unverified) if !exact => {
                     return Resolution::Found {
                         path: c,
                         matched: Match::Unverified,
@@ -248,18 +273,18 @@ impl Resolver {
     }
 }
 
-fn found(path: PathBuf, asset: &AssetRef, via: Via) -> Resolution {
-    let matched =
-        fingerprint::check(&path, asset.fingerprint.as_ref()).unwrap_or(Match::Unverified);
-    Resolution::Found { path, matched, via }
+/// The file at the asset's own place. Another one there by now is still taken, and said to
+/// have changed, but not if it has to be the very file it was (`exact`).
+fn found(path: &Path, asset: &AssetRef, exact: bool, via: Via) -> Option<Resolution> {
+    let matched = match fingerprint::check(path, asset.fingerprint.as_ref()) {
+        Ok(Match::Changed) | Err(_) if exact => return None,
+        matched => matched.unwrap_or(Match::Unverified),
+    };
+    Some(Resolution::Found { path: path.to_path_buf(), matched, via })
 }
 
-fn file_name_lower(portable: &str) -> String {
-    portable
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(portable)
-        .to_lowercase()
+fn file_name(portable: &str) -> &str {
+    portable.rsplit(['/', '\\']).next().unwrap_or(portable)
 }
 
 fn walk(dir: &Path, depth: usize, budget: &mut usize, map: &mut HashMap<String, Vec<PathBuf>>) {
@@ -286,7 +311,7 @@ fn walk(dir: &Path, depth: usize, budget: &mut usize, map: &mut HashMap<String, 
         } else if ft.is_file()
             && let Some(n) = p.file_name()
         {
-            map.entry(n.to_string_lossy().to_lowercase())
+            map.entry(names::as_read(&n.to_string_lossy()))
                 .or_default()
                 .push(p);
         }
@@ -341,6 +366,7 @@ pub fn relink(
             platform: Platform::current(),
             path: abs.to_string_lossy().to_string(),
         });
+        a.pasted = false;
     };
 
     {
@@ -378,7 +404,7 @@ pub fn relink(
             let ok = matches!(
                 fingerprint::check(&c, other.fingerprint.as_ref()),
                 Ok(Match::Exact | Match::Unverified)
-            );
+            ) && !(other.pasted && other.fingerprint.is_none());
             if ok {
                 let a = project.asset_mut(other.id).expect("exists");
                 set_path(a, &c);
@@ -419,6 +445,23 @@ mod tests {
     fn resolver_over(proj_dir: Option<&Path>, roots: &[&Path]) -> Resolver {
         let paths: Vec<String> = roots.iter().map(|r| to_portable(r)).collect();
         Resolver::from_search_paths(proj_dir, &paths)
+    }
+
+    #[test]
+    fn a_path_from_a_folder_with_no_way_to_it_is_the_full_one() {
+        // Two drives, or a folder that is not a full path, where there are no drives.
+        let (old, new, full) = if cfg!(windows) {
+            (r"C:\Shows\Old", r"D:\Shows\New", "C:/Shows/")
+        } else {
+            ("/Shows/Old", "New", "/Shows/")
+        };
+        let from = |path: &str| rebased(path, Some(Path::new(old)), Path::new(new)).unwrap();
+        assert_eq!(from("Audio/a.wav"), format!("{full}Old/Audio/a.wav"));
+        assert_eq!(from("../Shared/b.wav"), format!("{full}Shared/b.wav"));
+        assert_eq!(from(&format!("{full}c.wav")), format!("{full}c.wav"));
+        // And relative again on the way back.
+        let back = rebased(&from("Audio/a.wav"), Some(Path::new(new)), Path::new(old));
+        assert_eq!(back.as_deref(), Some("Audio/a.wav"));
     }
 
     #[test]
@@ -516,6 +559,30 @@ mod tests {
                 assert!(path.ends_with("JINGLE.wav"), "{path:?}");
             }
             m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_is_found_by_its_name_however_the_accents_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = ("Caf\u{e9}.wav", "Cafe\u{301}.wav");
+        for (on_disk, named) in [(one, two), (two, one)] {
+            let (root, first) = (dir.path().join("Lib"), dir.path().join("First"));
+            write(&root.join(on_disk), b"aaaa");
+            let mut a = make_asset_ref(None, &root.join(on_disk)).unwrap();
+            a.absolute_hint = None;
+            a.path = format!("Audio/{named}");
+            let place = |r: Resolution| match r {
+                Resolution::Found { path, .. } => path.parent().unwrap().to_path_buf(),
+                r => panic!("{r:?}"),
+            };
+            assert_eq!(place(resolver_over(None, &[&root]).resolve(&a)), root);
+            // With nothing to tell them apart by, the name written the same goes first.
+            a.fingerprint = None;
+            write(&first.join(named), b"bbbb");
+            assert_eq!(place(resolver_over(None, &[&root, &first]).resolve(&a)), first);
+            fs::remove_dir_all(&root).unwrap();
+            fs::remove_dir_all(&first).unwrap();
         }
     }
 

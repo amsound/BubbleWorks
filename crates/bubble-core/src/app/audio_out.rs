@@ -18,8 +18,25 @@ use bubble_engine::device::{
 };
 
 use super::Core;
+use crate::alerts::Event;
 
-/// How long a passing problem stays on the page bar.
+/// What the log says of a device whose rate went from `was` to `now` under a stream at
+/// `stream` Hz; nothing when it did not really change (Bubble's own setting of it).
+fn rate_change_text(was: Option<u32>, now: Option<u32>, stream: u32) -> Option<String> {
+    if now.is_some() && now == was {
+        return None;
+    }
+    let hz = |r: Option<u32>| r.map_or("an unknown rate".to_string(), |r| format!("{r} Hz"));
+    Some(format!(
+        "the device's rate changed from {} to {}; playing on at \
+         {stream} Hz{}",
+        hz(was),
+        hz(now),
+        if now == Some(stream) { "" } else { ", converted by the system" }
+    ))
+}
+
+/// How long a choice that was refused stays in the page bar's alerts.
 pub const PROBLEM_SHOWN: Duration = Duration::from_secs(20);
 
 /// How often the device list is checked while a device is missing.
@@ -71,10 +88,6 @@ pub struct DeviceWatch {
     beats: Vec<(u64, Instant)>,
     /// When the streams were last checked.
     checked: Option<Instant>,
-    /// Dropouts counted so far on the current engines.
-    dropouts_seen: u64,
-    /// The same by cause: device xruns, late disk reads and the frames they lost.
-    causes_seen: (u64, u64, u64),
     /// When problems were last logged, so a struggling machine does not flood the log.
     problem_logged: Option<Instant>,
 }
@@ -695,7 +708,10 @@ impl Core {
                     outputs_text(&restarted),
                     if cut { "carts were playing" } else { "nothing was playing" }
                 ));
-                self.audio_recovered = Some((Instant::now(), restarted, cut));
+                // Only when carts were cut off: with nothing playing it is no problem.
+                if cut {
+                    self.happened(Event::Restarted(restarted));
+                }
             }
         } else {
             self.output_errors.splice(0..0, lost);
@@ -761,7 +777,7 @@ impl Core {
             let a = &mut self.audio[i];
             if let Some(id) = a.device_id.clone() {
                 ids.push((a.device_name.clone(), id));
-                // As it will be; the status line clears now.
+                // As it will be; its alert goes now.
                 a.volume = Some(bubble_engine::device_volume::DeviceVolume {
                     scalar: 1.0,
                     db: Some(0.0),
@@ -821,9 +837,17 @@ impl Core {
         }
         let mut dead = Vec::new();
         let mut lost = Vec::new();
-        for (i, a) in self.audio.iter().enumerate() {
+        for (i, a) in self.audio.iter_mut().enumerate() {
             for p in a.take_problems() {
                 match p {
+                    // It plays on: nothing is reopened and the rate is not set back (the
+                    // page bar says it is off, from `device_rate`).
+                    StreamProblem::RateChanged(rate) => {
+                        if let Some(text) = rate_change_text(a.device_rate, rate, a.sample_rate) {
+                            crate::log::info(&format!("audio on {}: {text}", a.device_name));
+                        }
+                        a.device_rate = rate.or(a.device_rate);
+                    }
                     StreamProblem::Fatal(msg) => {
                         if !dead.contains(&i) {
                             dead.push(i);
@@ -977,8 +1001,8 @@ impl Core {
             self.rebuild_audio(&[], true);
             return;
         }
-        // Windows and macOS: a stream stays on the device it was opened on (on a Mac,
-        // checked 2026-12-20), so a new default is followed here.
+        // Windows and macOS: a stream stays on the device it was opened on (it is opened
+        // by the device's id, see `default_endpoint`), so a new default is followed here.
         if !cfg!(any(windows, target_os = "macos")) {
             return;
         }
@@ -1015,92 +1039,22 @@ impl Core {
     /// a failed audio thread), and counts dropouts. A live stream's callback runs all the
     /// time, even with nothing playing.
     fn watch_streams(&mut self, dead: &mut Vec<usize>, lost: &mut Vec<String>) {
-        let (counts, dropouts, detail): (Vec<u64>, u64, Vec<bubble_engine::Diagnostics>) = {
+        let (counts, statuses): (Vec<u64>, Vec<std::sync::Arc<bubble_engine::EngineStatus>>) = {
             let c = self.lock();
             (
                 c.engines()
                     .iter()
                     .map(|e| e.status().callback_count())
                     .collect(),
-                c.engines().iter().map(|e| e.status().dropouts()).sum(),
-                c.engines()
-                    .iter()
-                    .map(|e| e.status().diagnostics())
-                    .collect(),
+                c.engines().iter().map(|e| e.status().clone()).collect(),
             )
         };
-        if dropouts > self.watch.dropouts_seen {
-            self.dropouts += dropouts - self.watch.dropouts_seen;
-            self.dropout_at = Some(Instant::now());
-            // Which kind: the device ran out (an xrun) or the disk was late (a long
-            // file), with the longest callback so far against its time to fill.
-            let kinds: Vec<String> = detail
-                .iter()
-                .map(|d| {
-                    let budget_us =
-                        d.last_callback_frames as u64 * 1_000_000 / d.sample_rate.max(1) as u64;
-                    format!(
-                        "xruns {}, disk late {} ({} frames), longest callback {} µs of {} µs",
-                        d.xruns,
-                        d.stream_underruns,
-                        d.stream_underrun_frames,
-                        d.max_process_ns / 1000,
-                        budget_us
-                    )
-                })
-                .collect();
-            // A late disk read: the slowest the reader was lately, and at what.
-            let slow = self
-                .lock()
-                .take_slowest_read()
-                .map_or(String::new(), |(d, what, file)| {
-                    format!("; slowest disk step {} ms {what} {file}", d.as_millis())
-                });
-            crate::log::info(&format!(
-                "audio dropout ({} so far): {}{slow}",
-                self.dropouts,
-                kinds.join("; ")
-            ));
-        }
-        // The playout log says what ran short.
-        let causes = detail.iter().fold((0, 0, 0), |a, d| {
-            (
-                a.0 + d.xruns,
-                a.1 + d.stream_underruns,
-                a.2 + d.stream_underrun_frames,
-            )
-        });
-        let seen = self.watch.causes_seen;
-        if causes.0 > seen.0 || causes.1 > seen.1 {
-            let rate = detail.first().map_or(48_000, |d| d.sample_rate.max(1)) as u64;
-            let mut c = self.lock();
-            for _ in seen.0..causes.0.min(seen.0 + 5) {
-                c.log_dropout("Device ran short".into());
-            }
-            if causes.1 > seen.1 {
-                let ms = causes.2.saturating_sub(seen.2) * 1000 / rate;
-                let n = causes.1 - seen.1;
-                c.log_dropout(if n == 1 {
-                    format!("Long file read late \u{b7} {ms} ms lost")
-                } else {
-                    format!("Long file read late ({n} times) \u{b7} {ms} ms lost")
-                });
-            }
-        }
-        self.watch.causes_seen = causes;
-        self.watch.dropouts_seen = dropouts;
+        self.count_dropouts(&statuses);
 
         let failed = self.lock().take_read_failure();
         if let Some(path) = failed {
             crate::log::info(&format!("could not read while playing: {path}"));
-            self.read_failure = Some((path, Instant::now()));
-        }
-        if self
-            .read_failure
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() > PROBLEM_SHOWN)
-        {
-            self.read_failure = None;
+            self.could_not_read(path);
         }
 
         let now = Instant::now();
@@ -1110,17 +1064,27 @@ impl Core {
             self.watch.beats = counts.iter().map(|n| (*n, now)).collect();
             return;
         }
+        let mut stuck = Vec::new();
         for (i, (beat, n)) in self.watch.beats.iter_mut().zip(&counts).enumerate() {
             if beat.0 != *n {
                 *beat = (*n, now);
             } else if now - beat.1 > STUCK_AFTER && !dead.contains(&i) {
                 dead.push(i);
+                // Cut off a playing cart: a dropout (its callback cannot say so).
+                if statuses.get(i).is_some_and(|s| s.active_voices() > 0) {
+                    stuck.push((i, beat.1));
+                }
                 if let Some(a) = self.audio.get(i) {
                     lost.push(format!(
                         "Audio stopped on {}: the device stopped responding",
                         a.device_name
                     ));
                 }
+            }
+        }
+        for (i, since) in stuck {
+            if let Some(st) = statuses.get(i) {
+                self.count_stuck(i, st, since);
             }
         }
     }
@@ -1202,7 +1166,7 @@ impl Core {
                 .is_some_and(|o| !o.is_not_set_up())
     }
 
-    /// Status-bar text while a device is missing: by output letter ("Output A not
+    /// The alert while a device is missing: by output letter ("Output A not
     /// available"), which the operator knows; device names are long and were cut off.
     pub fn audio_notice(&self) -> Option<String> {
         // An output on the system default that failed is not a missing device (it has
@@ -1271,5 +1235,20 @@ fn shown_device(name: &str) -> &str {
         if cfg!(target_os = "macos") { "System Default" } else { "System default" }
     } else {
         name
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::rate_change_text;
+
+    #[test]
+    fn a_rate_change_is_said_once_and_only_when_real() {
+        assert_eq!(rate_change_text(Some(48_000), Some(48_000), 48_000), None);
+        let off = rate_change_text(Some(48_000), Some(24_000), 48_000).unwrap();
+        assert!(off.contains("from 48000 Hz to 24000 Hz") && off.contains("converted"));
+        let back = rate_change_text(Some(24_000), Some(48_000), 48_000).unwrap();
+        assert!(!back.contains("converted"));
+        assert!(rate_change_text(Some(48_000), None, 48_000).unwrap().contains("unknown"));
     }
 }

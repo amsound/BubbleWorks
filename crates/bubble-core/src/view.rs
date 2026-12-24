@@ -1,12 +1,14 @@
 //! What every interface shows the same way: the text on a cart tile, the window title,
-//! the status line, the busy strip, and where the keyboard cursor and new carts go.
+//! what is wrong, the busy strip, and where the keyboard cursor and new carts go.
 //! Pure text and positions; drawing them is the interface's job.
 
 use std::time::Instant;
 
 use bubble_control::{CartRuntime, CartState, describe};
 use bubble_project::{Cart, Project, StopScope};
+use uuid::Uuid;
 
+use crate::alerts::{Kind, Problem, file_name};
 use crate::app::{Core, Snapshot};
 
 /// Tile clock: MM:SS (H:MM:SS from an hour). `round_up` for durations and
@@ -181,20 +183,6 @@ pub fn tile_text(cart: &Cart, project: &Project, rt: &CartRuntime) -> TileText {
     }
 }
 
-/// How much a status message matters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Warn,
-    Error,
-}
-
-/// One part of the status line.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StatusItem {
-    pub text: String,
-    pub level: Level,
-}
-
 /// What Bubble is busy with (opening, importing, copying, converting, preparing audio),
 /// for a strip that keeps long operations from looking like a hang.
 #[derive(Clone, Debug, PartialEq)]
@@ -260,110 +248,93 @@ impl Core {
         }
     }
 
-    /// The status line: audio problems, missing files, cloud folders, failing saves
-    /// and MIDI activity. Empty when there is nothing to say.
-    pub fn status_items(&self, snap: &Snapshot) -> Vec<StatusItem> {
-        let item = |text: String, level| StatusItem { text, level };
+    /// What is wrong now, for the alerts (see [`crate::alerts`]). Empty when all is well.
+    pub fn problems(&self, snap: &Snapshot) -> Vec<Problem> {
         let mut out = Vec::new();
         if let Some(e) = &self.audio_error {
-            out.push(item(format!("No audio: {e}"), Level::Error));
+            out.push(Problem::new(Kind::NoAudio, format!("No audio: {e}")));
         } else if let Some(n) = self.audio_notice() {
-            out.push(item(n, Level::Warn));
+            let lost = &self.watch;
+            let parts = lost.rerouted.iter().map(usize::to_string);
+            out.push(Problem::new(Kind::Outputs, n).parts(parts.chain(lost.missing.iter().cloned())));
         } else if !self.output_errors.is_empty() {
-            out.push(item("Some outputs are unavailable".into(), Level::Warn));
+            out.push(
+                Problem::new(Kind::Outputs, "Some outputs are unavailable")
+                    .parts(self.output_errors.iter().cloned()),
+            );
         }
-        if self.audio_error.is_none()
-            && let Some((_, name, rate)) = self.rate_mismatches().first()
-        {
-            out.push(item(
-                format!(
+        if self.audio_error.is_none() {
+            for (key, name, rate) in self.rate_mismatches() {
+                let text = format!(
                     "{name} is at {}, BubbleWorks at {}: change it in {}",
-                    khz(*rate),
+                    khz(rate),
                     khz(self.prefs.rate()),
                     if cfg!(target_os = "macos") {
                         "Audio MIDI Setup"
                     } else {
                         "Windows Sound settings"
                     }
-                ),
-                Level::Warn,
-            ));
-        }
-        if self.audio_error.is_none()
-            && let Some((_, name, level)) = self.volume_warnings().first()
-        {
-            out.push(item(
-                format!("{name}'s system volume is {level}"),
-                Level::Warn,
-            ));
-        }
-        // Only when carts were cut off: a reconnect with nothing playing is no problem.
-        if let Some((at, outputs, true)) = &self.audio_recovered
-            && at.elapsed() < crate::app::audio_out::PROBLEM_SHOWN
-        {
-            out.push(item(
-                format!(
-                    "{} restarted: tiles playing there stopped",
-                    crate::app::audio_out::outputs_text(outputs)
-                ),
-                Level::Error,
-            ));
+                );
+                let rates = format!("{rate} {}", self.prefs.rate());
+                out.push(Problem::new(Kind::SampleRate, text).about(key).parts([rates]));
+            }
+            for (i, name, level) in self.volume_warnings() {
+                let text = format!("{name}'s system volume is {level}");
+                let a = &self.audio[i];
+                let muted = a.volume.is_some_and(|v| v.muted).then(|| "muted".into());
+                out.push(
+                    Problem::new(Kind::Volume, text)
+                        // Two devices can have one name.
+                        .about(a.device_id.clone().unwrap_or(name))
+                        .parts(muted)
+                        .level(a.volume.map_or(1.0, |v| v.scalar)),
+                );
+            }
         }
         if let Some(job) = &self.closing_after_job {
-            out.push(item(
-                format!(
-                    "Closing when \u{201c}{}\u{201d} is done; close again to close now",
-                    job.trim_end_matches('…')
-                ),
-                Level::Warn,
+            let job = job.trim_end_matches('…');
+            out.push(Problem::new(
+                Kind::Closing,
+                format!("Closing when \u{201c}{job}\u{201d} is done; close again to close now"),
             ));
         }
-        if let Some((note, at)) = &self.import_note
-            && at.elapsed() < crate::app::audio_out::PROBLEM_SHOWN
-        {
-            out.push(item(note.clone(), Level::Warn));
+        for e in &self.midi.errors {
+            out.push(Problem::new(Kind::Midi, format!("MIDI: {e}")).about(e));
         }
-        if let Some((path, _)) = &self.read_failure {
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            out.push(item(
-                format!("Could not read {name}: its tile stopped"),
-                Level::Error,
-            ));
+        if let [first, ..] = snap.missing.as_slice() {
+            let text = match snap.project.asset(*first) {
+                Some(a) if snap.missing.len() == 1 => format!("{} missing", file_name(&a.path)),
+                _ if snap.missing.len() == 1 => "1 file missing".into(),
+                _ => format!("{} files missing", snap.missing.len()),
+            };
+            out.push(
+                Problem::new(Kind::Missing, text).parts(snap.missing.iter().map(Uuid::to_string)),
+            );
         }
-        if self
-            .dropout_at
-            .is_some_and(|t| t.elapsed() < crate::app::audio_out::PROBLEM_SHOWN)
-        {
-            out.push(item(
-                format!("Audio dropouts this run: {}", self.dropouts),
-                Level::Warn,
-            ));
-        }
-        if let Some(e) = self.midi.errors.first() {
-            out.push(item(format!("MIDI: {e}"), Level::Warn));
-        }
-        if !snap.missing.is_empty() {
-            out.push(item(
-                format!("{} missing file(s)", snap.missing.len()),
-                Level::Warn,
-            ));
-        }
-        // A problem held back from an alert until nothing is playing.
+        // Problems held back from an alert box until nothing is playing.
         if let Some((short, _)) = &self.prompts.held {
-            out.push(item(short.clone(), Level::Warn));
+            for line in short.lines() {
+                out.push(Problem::new(Kind::Held, line).about(line));
+            }
+        }
+        if let Some((note, at)) = self.saving_note() {
+            // Refused again, it is said again.
+            out.push(Problem::new(Kind::NotDone, note).parts([format!("{note} {at:?}")]));
+        }
+        if let Some(note) = self.later_note(snap) {
+            out.push(Problem::new(Kind::Later, note.clone()).parts([note]));
         }
         if let Some(slow) = &self.autosave_slow {
-            out.push(item(slow.clone(), Level::Warn));
+            out.push(Problem::new(Kind::SlowSave, slow).parts([slow.clone()]));
         }
-        // A session in a cloud-synced folder is only logged; the status line says
-        // nothing. An alert still comes if any of its audio is online-only.
+        // A session in a cloud-synced folder is only logged. An alert box still comes if
+        // any of its audio is online-only.
         // Never let a failing autosave or preferences save go unnoticed.
-        for p in self
-            .autosave_problem
-            .iter()
-            .chain(self.prefs_problem.iter())
-        {
-            out.push(item(p.clone(), Level::Error));
+        if let Some(p) = &self.autosave_problem {
+            out.push(Problem::new(Kind::Autosave, p));
+        }
+        if let Some(p) = &self.prefs_problem {
+            out.push(Problem::new(Kind::Preferences, p));
         }
         out
     }
@@ -426,16 +397,18 @@ impl Core {
         }
     }
 
-    /// Copies audio from outside the session into it once nothing else is running.
+    /// Has audio from outside the session copied into it once nothing else is running. It is
+    /// looked for on a helper thread first; [`Core::poll_outside`] goes on from there.
     pub fn collect_when_idle(&mut self) {
-        if self.want_collect
-            && self.job.is_none()
-            && self.opening.is_none()
-            && !self.cleanup.moving()
-        {
+        if self.want_collect && !self.looking_outside() && self.may_collect() {
             self.want_collect = false;
-            self.collect_external();
+            self.look_outside();
         }
+    }
+
+    /// Nothing runs that audio must not be copied in beside.
+    pub(crate) fn may_collect(&self) -> bool {
+        !self.has_jobs() && self.opening.is_none() && !self.cleanup.moving()
     }
 
     /// For testing crash handling, a few seconds in, with unsaved work:

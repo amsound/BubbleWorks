@@ -109,9 +109,9 @@ pub struct PlayParams {
     /// Fade used when the voice is stopped without an explicit fade.
     pub fade_out: Fade,
     pub retrigger: Retrigger,
-    /// Exclusive group (0 = none). Starting a member stops other carts in the group.
+    /// Exclusive group: any number that stays the group's own (0 = none). Starting a member stops other carts in the group.
     pub group: u32,
-    /// Page tag for page-scoped stops.
+    /// Page tag for page-scoped stops: any number that stays the page's own.
     pub page: u32,
     pub stop_others: StopOthers,
     /// Whether `stop_others` uses the other voices' fade-outs (true) or a fast ramp.
@@ -197,6 +197,10 @@ pub enum EngineCommand {
         instantly: bool,
         region: (usize, usize),
     },
+    /// The page tag of a cart's voices from now on: its tile is on another page.
+    SetPage { cart: CartKey, page: u32 },
+    /// The exclusive group of a cart's voices from now on (0 = none).
+    SetGroup { cart: CartKey, group: u32 },
     /// Turn looping on/off for playing voices (REF "Loop+").
     SetLoop { cart: CartKey, looping: bool },
     /// New fades for a cart's playing voices (an edit while it plays): the fade into
@@ -284,6 +288,14 @@ impl EngineCommand {
                 cart: *cart,
                 instantly: *instantly,
                 region: *region,
+            },
+            SetPage { cart, page } => SetPage {
+                cart: *cart,
+                page: *page,
+            },
+            SetGroup { cart, group } => SetGroup {
+                cart: *cart,
+                group: *group,
             },
             SetLoop { cart, looping } => SetLoop {
                 cart: *cart,

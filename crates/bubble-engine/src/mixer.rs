@@ -665,6 +665,16 @@ impl Mixer {
                     v.env.retime_in(fade_in, ease);
                 }
             }
+            EngineCommand::SetPage { cart, page } => {
+                for v in self.voices.iter_mut().filter(|v| v.active && v.cart == cart) {
+                    v.page = page;
+                }
+            }
+            EngineCommand::SetGroup { cart, group } => {
+                for v in self.voices.iter_mut().filter(|v| v.active && v.cart == cart) {
+                    v.group = group;
+                }
+            }
             EngineCommand::SetLoop { cart, looping } => {
                 for v in self
                     .voices
@@ -1094,6 +1104,9 @@ impl Mixer {
                                 if !v.starved {
                                     v.starved = true;
                                     underruns += 1;
+                                    if let Some(s) = v.stream.as_ref() {
+                                        s.note_underrun();
+                                    }
                                 }
                             } else {
                                 wait_frames += 1;
@@ -1284,6 +1297,17 @@ impl Mixer {
         }
         let st = &self.status;
         if underrun_frames > 0 {
+            if underruns > 0 {
+                st.events.push(crate::events::DropoutEvent {
+                    kind: crate::events::DropoutKind::DiskLate,
+                    at_ms: crate::clock::now_ms(),
+                    a: underrun_frames,
+                    b: 0,
+                    c: underruns as u32,
+                    d: 0,
+                    e: 0,
+                });
+            }
             st.stream_underruns.fetch_add(underruns, Relaxed);
             st.stream_underrun_frames
                 .fetch_add(underrun_frames, Relaxed);

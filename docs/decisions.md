@@ -292,7 +292,7 @@ The warning symbol is kept for when carts are playing.
 
 ## D-55 No unrequested pop-ups during a show — Accepted (app, 2026-11-20)
 
-An alert nobody asked for ("Volume low" after a device change, the cloud-folder warning, a crash report) waits until nothing has played for 2 seconds and no session is loading. The status line shows the problem meanwhile. A pop-up would take the keyboard and disable the main window mid-show.
+An alert nobody asked for ("Volume low" after a device change, the cloud-folder warning, a crash report) waits until nothing has played for 2 seconds and no session is loading. The page bar's alerts (D-91) show the problem meanwhile. A pop-up would take the keyboard and disable the main window mid-show.
 
 ## D-56 Hot keys work from every Bubble window — Accepted (app, 2026-11-20)
 
@@ -304,7 +304,7 @@ Finding and checking files (adding, relinking, moving, converting, Save As) runs
 
 ## D-58 Saving: autosave on its own thread, slow writes reported — Accepted (app, 2026-11-20)
 
-Autosave writes on a thread of its own, so a stuck network folder cannot hold up Save, Save As or preferences. Any write still running after 10 seconds shows "Saving is taking a long time" in the status line. A Save never removes an autosave of newer edits.
+Autosave writes on a thread of its own, so a stuck network folder cannot hold up Save, Save As or preferences. Any write still running after 10 seconds shows "Saving is taking a long time" in the alerts (D-91). A Save never removes an autosave of newer edits.
 
 ## D-59 The log is written off-thread and kept — Accepted (app, 2026-11-20)
 
@@ -456,3 +456,147 @@ the right of each row, and native alerts. The renderer stays femtovg on OpenGL o
 (D-48): on a MacBook Air (Apple silicon) femtovg on OpenGL, femtovg on Metal and Skia all
 drew a full page of playing tiles in 7–8 ms, well within a frame (measured 2026-12-20). If
 macOS drops OpenGL, femtovg on Metal is the fallback.
+
+## D-85 BubbleWorks keeps the computer and screen awake — Accepted (2026-12-22)
+
+While BubbleWorks runs, on Windows and on a Mac, the computer does not sleep and the screen
+does not turn off for want of use (owner, 2026-12-22): a playout laptop has to be ready for
+the next cue, and nobody should have to remember to change its power settings before a show.
+On a Mac, starting BubbleWorks also turns on a screen that is off (Windows offers no
+documented way to). It holds for as long as BubbleWorks is open, playing or not, and there
+is no setting for it. Closing the lid, the power button and choosing Sleep still work, and
+BubbleWorks asks again when the user wakes the computer. A screen saver is refused while the
+main window is in front, unless the PC's policy enforces it. One limit is Windows' own: a newer laptop
+(Modern Standby) running on battery may still sleep, so a show runs on mains power. This
+replaces leaving idle sleep to the system.
+
+## D-86 Where tool windows open — Accepted (2026-12-22, Speed bar 2026-12-23)
+
+The same on Windows and on a Mac, in dp without the title bar. Settings (920 × 588), Tile
+setup (860 × 652) and the Playout log (940 × 480) open over the middle of the main window,
+moved only as far as keeps them wholly on the usable part of its screen. Settings and Tile
+setup open at that size every time and are never narrower; they are shorter only when the
+screen cannot hold the full height and the title bar (Tile setup down to 616, its waveform
+giving up the difference). The Playout log keeps its place and size while BubbleWorks runs.
+A Speed bar opens right against its tile, so it is plain which tile it adjusts: below it, or
+above when there is no room below. Quick edit plays no part while it is closed. While it is
+open, the bar keeps clear of where it is, if there is room. In a cramped window, or with
+another Speed bar in the way, the bar opens at the nearest free place, which may be beside
+its tile. It is always wholly on the screen, and never on its tile or on another Speed bar
+while there is a free place anywhere. Its place is worked out once, when it opens: nothing
+moves when quick edit opens later, and the bar then lies over it. (The owner's compromise,
+2026-12-23, after trying it on the Pro 7: a bar used to open up to a tile's height off its
+tile, to keep off the place where quick edit would open.) It can be moved, and
+opening it again leaves it where it is. This adds to D-74, which gives Settings' size but
+neither its place nor when it may be shorter.
+
+## D-87 Undo starts afresh with each session — Accepted (2026-12-22)
+
+Opening another session, or restoring a backup, resets the undo levels: Undo and Redo are
+both empty, and greyed in the Edit menu, until the first edit (owner, 2026-12-22). An undo
+step is the whole session as it was, so a step kept from the session before would put that
+one's content under the new one's name. The same holds for a new session, an import into a
+new session, recovery after a crash and Close Session. Adding an import to the open session
+is an ordinary edit and can be undone. A load that is cancelled, or fails, leaves the
+session that was open with the undo levels it had.
+
+## D-88 What a tile pasted into another session brings — Accepted (2026-12-22)
+
+A tile or page copied in one session and pasted into another brings its audio with it
+(owner's decision, 2026-12-22), because that is how a session handles its audio (D-26): the
+file is copied into that session's own folder, the same file is reused if it is there, and
+a different one of the same name gets a number. The tile is there at once and plays the
+original until the copy is done, but only while that is the very file that was copied: the
+session file marks it until then, so another file put in its place is never played or
+copied in, not even after a crash. A file that is missing by then, or has another in its
+place, is said; the tile is kept without audio, and never plays another file that only has
+the same name. An untitled session is given a folder first, as when a file is dropped on it.
+A paste inside the same session copies nothing. If the copying is cancelled, or a file
+cannot be copied, that is said, and it is done when the session is next opened.
+
+A pasted tile whose exclusive group is not in the session joins no group (owner's decision,
+2026-12-22): the group of the same number there is another one, and joining it would stop
+tiles nobody meant. In its own session it keeps its group. For the same reason Paste
+Attributes leaves a tile in its own group when the copied one is unknown, and the keys and
+MIDI notes of a cut tile come along only where no press would then fire two tiles (a note
+heard on any device or channel counts for all of them), Step to next included. The output stays the same letter, since letters belong to the computer and
+not to the session; colour, gain, fades and points are the tile's own. "Session default"
+choices follow the session the tile is in.
+
+A Stop Group button is not pasted into another session at all (owner's decision,
+2026-12-23), as its group is not there and it is nothing without one: a cell it is pasted on
+stays as it was, its cell in a pasted page stays empty, and Paste tile is dimmed when it is
+all there is to paste. In its own session, or a copy of it, it keeps its group, any number
+of them; for the same reason it can be given another group but not "No group". Stop Page and
+Stop All are pasted and work: Stop Page stops the page it is then on. A paste says nothing
+about what a tile came without (owner's decision, 2026-12-23): a missing group, key or MIDI
+note can be seen on the tile.
+
+## D-89 Clean up keeps the audio of backups — Accepted (2026-12-22)
+
+Clean up… in Session settings moves only audio files that nothing uses: not the session, its
+undo and redo, its autosaves or its backups, not the clipboard, not another session in the
+same folder with its own autosaves and backups, and nothing while files are still coming in
+(owner's decision, 2026-12-22). A backup restored without its audio would be a wall of
+missing files, just when it is needed. The row says how many files are kept for backups
+only. Backups make room for newer ones by themselves (the latest 30, then one for each of the
+last 14 days), and what only they used is offered from then on. A backup that cannot be
+read, or needs a newer BubbleWorks, may use any of the files: nothing is offered then, and
+the row says which backup it is. What Clean up cannot see: a session in another folder that
+points into this one, backups of this session on another computer, and the sessions of
+another folder whose Audio folder is a link to this one.
+
+## D-90 A Mac locks the main window as Windows does — Accepted (2026-12-23)
+
+While Tile setup, Settings, a question or a file panel that BubbleWorks waits for is open, the
+main window is locked on a Mac exactly as on Windows (owner's decision, 2026-12-23): the mouse
+does nothing there and the menus are off, the stops included, and files cannot be dropped on
+it. Keys and MIDI notes given to tiles work as they do on Windows. The Playout Log's Export
+panel leaves the main window usable, also as on Windows.
+
+Command-Q asks to quit from the main window, a Speed Bar and the Playout Log. Under Tile setup
+or Settings it is off, as Exit and Ctrl+Q are on Windows, so edits there cannot be lost by it.
+
+Stop All Now is Shift-Command-A on a Mac, the same keys as Ctrl+Shift+A on Windows (owner's
+decision, 2026-12-23), and like the other menu shortcuts it is off while the menus are.
+Command-. has only its usual Mac meaning: Cancel in Tile setup, a question, a file panel
+(Export included) or the Colours panel, and it closes Settings, a Speed Bar or the Playout
+Log. In the main window it does nothing: a press meant to dismiss a window must never cut the
+show.
+
+## D-91 Alerts have a button in the page bar, only when there are any — Accepted (2026-12-23)
+
+What was a line of small text between the tabs and Edit, cut off when the tabs needed the
+room, is a list behind a square button left of Edit (owner's decision, 2026-12-23). Normal use
+shows nothing at all: the button takes room only while there is an alert, and the tabs have it
+back when the last one goes. It is red with an error circle if anything needs doing now,
+otherwise yellow with a warning triangle, on the light theme too. It neither comes nor goes
+while a tab is held, so that no tab moves under a finger.
+
+Alerts must not pile up, so each is one row however often it comes, with its latest time and a
+count, and missing files are one row together, named when there is one:
+
+- A problem that goes on until it is put right (no audio, an output lost, files missing,
+  autosave or preferences not saved) is red, has no X and goes by itself.
+- Something that happened and needs a read stays until it is dismissed: red for outputs that
+  restarted and cut tiles off and for a file that could not be read, yellow for dropouts, an
+  import's note, and files not added or tiles not pasted because of a save or a change of
+  session. It no longer goes after 20 seconds, before anyone has looked, nor when another
+  session is opened: it is still to be read.
+- A warning that can end by itself (a MIDI device, slow saving, the system's volume, a sample
+  rate, a problem held for a quiet moment, D-55) is yellow, has an X, and also goes when it is
+  over. Dismissed, it stays away until it has ended and happens again, or becomes another or
+  a worse one: another file is slow to save, a device runs at another wrong rate, the
+  system's volume is muted, or is lower than when it was dismissed by a tenth of the full
+  volume or to half of what it was. A volume that wanders a little, or goes up and down
+  again, and a save that is only slow for longer, do not bring it back.
+- Why something just asked for has to wait, or a menu choice was refused during a save, is
+  yellow and has no X. It goes by itself when the wait is over.
+
+The list never opens by itself, for a wait neither: only its button opens it (owner's
+decision, 2026-12-23). It closes when its last row goes.
+
+The list is drawn in the main window and never takes the keyboard. Hot keys and MIDI go on,
+and a press outside closes it and still does what it was for: a tile plays, a stop stops.
+Escape closes it, unless Escape is a trigger. Rows in place keep still while it is open; red
+first and the newest first applies each time it opens. Alert boxes stay as they are (D-55).

@@ -85,7 +85,7 @@ pub fn online_only(path: &Path) -> bool {
 
 /// How the warning should be shown.
 pub struct CloudCheck {
-    /// One line for the status bar.
+    /// One line for the log.
     pub status: String,
     /// A fuller explanation when files are already online-only.
     pub alert: Option<String>,

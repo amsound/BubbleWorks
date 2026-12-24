@@ -137,7 +137,44 @@ pub struct EngineStatus {
     pub(crate) output_latency_us: AtomicU64,
     /// Longest callback processing time observed (ns), measured by the device layer.
     pub(crate) max_process_ns: AtomicU64,
+    /// Underruns the audio system reported itself (none on Windows: cpal does not report
+    /// WASAPI output underruns).
     pub(crate) xruns: AtomicU64,
+    /// macOS: CoreAudio overload notices while a voice played (one per device per
+    /// 50 ms, not in a stream's first second): counted as dropouts.
+    pub(crate) overloads: AtomicU64,
+    /// The rest (at a stream's start, or in silence): logged, not counted.
+    pub(crate) overloads_quiet: AtomicU64,
+    /// When the latest of either came ([`crate::clock`] ms).
+    pub(crate) overload_at_ms: AtomicU64,
+    /// Times the device ran dry while a voice was playing, as the callback timing shows
+    /// ([`crate::callback_watch`]): audible, counted as dropouts.
+    pub(crate) device_starved: AtomicU64,
+    /// Times the device stopped asking for audio for over 2 s while a voice was playing
+    /// (seen when it came back): counted as dropouts.
+    pub(crate) device_stalls: AtomicU64,
+    /// The same with nothing playing (silence went missing): logged, not counted.
+    pub(crate) device_starved_silent: AtomicU64,
+    /// Callbacks that came late but in time (the buffer held): logged, not counted.
+    pub(crate) late_callbacks: AtomicU64,
+    /// The longest gap before a late callback since last taken (µs).
+    pub(crate) late_worst_us: AtomicU64,
+    /// Times the device stopped calling for over two seconds with nothing playing (sleep,
+    /// a stopped stream): logged, not counted.
+    pub(crate) device_pauses: AtomicU64,
+    /// Playback position jumps on WASAPI-like devices (the timeline moved on without the
+    /// buffer emptying): position noise, logged, not counted; the largest since last
+    /// taken (µs).
+    pub(crate) position_jumps: AtomicU64,
+    pub(crate) jump_worst_us: AtomicU64,
+    /// The largest timeline wobble in callbacks judged fine, since last taken (µs).
+    pub(crate) skip_noise_us: AtomicU64,
+    /// The last counted dropouts, each with its details: those the audio thread saw
+    /// (the callback timing, the mixer), and those the audio system's notices brought
+    /// (its error callback, which cpal calls from one thread at a time). One writer per
+    /// ring, so a slot is never written by two at once.
+    pub(crate) events: crate::events::EventRing,
+    pub(crate) notices: crate::events::EventRing,
     /// Times a streamed voice ran out of data mid-play (the disk reader fell behind).
     pub(crate) stream_underruns: AtomicU64,
     /// Frames output silent because of those underruns.
@@ -177,6 +214,20 @@ impl EngineStatus {
             output_latency_us: AtomicU64::new(0),
             max_process_ns: AtomicU64::new(0),
             xruns: AtomicU64::new(0),
+            overloads: AtomicU64::new(0),
+            overloads_quiet: AtomicU64::new(0),
+            overload_at_ms: AtomicU64::new(0),
+            device_starved: AtomicU64::new(0),
+            device_stalls: AtomicU64::new(0),
+            device_starved_silent: AtomicU64::new(0),
+            late_callbacks: AtomicU64::new(0),
+            late_worst_us: AtomicU64::new(0),
+            device_pauses: AtomicU64::new(0),
+            position_jumps: AtomicU64::new(0),
+            jump_worst_us: AtomicU64::new(0),
+            skip_noise_us: AtomicU64::new(0),
+            events: Default::default(),
+            notices: Default::default(),
             stream_underruns: AtomicU64::new(0),
             stream_underrun_frames: AtomicU64::new(0),
             stream_wait_frames: AtomicU64::new(0),
@@ -188,10 +239,61 @@ impl EngineStatus {
         self.callbacks.load(Relaxed)
     }
 
-    /// Times audio was late or missing so far: the device ran out (an xrun), or a long
-    /// file could not be read from disk in time.
+    /// Times audio went missing so far while playing: the device ran out (reported by
+    /// the system, or seen in the callback timing), or a long file could not be read from
+    /// disk in time. Late callbacks the buffer absorbed are not counted.
     pub fn dropouts(&self) -> u64 {
-        self.xruns.load(Relaxed) + self.stream_underruns.load(Relaxed)
+        self.device_dropouts() + self.stream_underruns.load(Relaxed)
+    }
+
+    /// The device part of [`Self::dropouts`].
+    pub fn device_dropouts(&self) -> u64 {
+        self.xruns.load(Relaxed)
+            + self.overloads.load(Relaxed)
+            + self.device_starved.load(Relaxed)
+            + self.device_stalls.load(Relaxed)
+    }
+
+    /// When the latest CoreAudio overload notice came ([`crate::clock`] ms), if any.
+    pub fn last_overload_ms(&self) -> Option<u64> {
+        Some(self.overload_at_ms.load(Relaxed)).filter(|ms| *ms != 0)
+    }
+
+    /// Counted dropouts after `from` (a mark from an earlier call, or the default for
+    /// all), each with its details, in time order: the events still kept, how many were
+    /// overwritten before they could be read, and the mark to start from next time (an
+    /// event still being written stops the reading of its ring there, to be picked up
+    /// then).
+    pub fn dropout_events(
+        &self,
+        from: EventMark,
+    ) -> (Vec<crate::events::DropoutEvent>, u64, EventMark) {
+        let mut got = Vec::new();
+        let mut missing = 0;
+        let audio = read_ring(&self.events, from.audio, &mut got, &mut missing);
+        let notices = read_ring(&self.notices, from.notices, &mut got, &mut missing);
+        got.sort_by_key(|e| e.at_ms);
+        (got, missing, EventMark { audio, notices })
+    }
+
+    /// Whether dropout events have come since `mark`.
+    pub fn dropout_events_since(&self, mark: EventMark) -> bool {
+        self.events.count() > mark.audio || self.notices.count() > mark.notices
+    }
+
+    /// The largest position jump since last asked (µs; 0 for none).
+    pub fn take_jump_worst_us(&self) -> u64 {
+        self.jump_worst_us.swap(0, Relaxed)
+    }
+
+    /// The largest timeline wobble in fine callbacks since last asked (µs).
+    pub fn take_skip_noise_us(&self) -> u64 {
+        self.skip_noise_us.swap(0, Relaxed)
+    }
+
+    /// The longest gap before a late callback since last asked (µs; 0 for none).
+    pub fn take_late_worst_us(&self) -> u64 {
+        self.late_worst_us.swap(0, Relaxed)
     }
 
     /// For testing failures: the next callback panics (1) or hangs (2).
@@ -322,6 +424,14 @@ impl EngineStatus {
             output_latency_us: self.output_latency_us.load(Relaxed),
             max_process_ns: self.max_process_ns.load(Relaxed),
             xruns: self.xruns.load(Relaxed),
+            overloads: self.overloads.load(Relaxed),
+            overloads_quiet: self.overloads_quiet.load(Relaxed),
+            device_starved: self.device_starved.load(Relaxed),
+            device_stalls: self.device_stalls.load(Relaxed),
+            device_starved_silent: self.device_starved_silent.load(Relaxed),
+            late_callbacks: self.late_callbacks.load(Relaxed),
+            device_pauses: self.device_pauses.load(Relaxed),
+            position_jumps: self.position_jumps.load(Relaxed),
             stream_underruns: self.stream_underruns.load(Relaxed),
             stream_underrun_frames: self.stream_underrun_frames.load(Relaxed),
             stream_wait_frames: self.stream_wait_frames.load(Relaxed),
@@ -347,7 +457,44 @@ pub struct Diagnostics {
     pub output_latency_us: u64,
     pub max_process_ns: u64,
     pub xruns: u64,
+    pub overloads: u64,
+    pub overloads_quiet: u64,
+    pub device_starved: u64,
+    pub device_stalls: u64,
+    pub device_starved_silent: u64,
+    pub late_callbacks: u64,
+    pub device_pauses: u64,
+    pub position_jumps: u64,
     pub stream_underruns: u64,
     pub stream_underrun_frames: u64,
     pub stream_wait_frames: u64,
+}
+
+/// Where reading of an engine's dropout events got to (see
+/// [`EngineStatus::dropout_events`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventMark {
+    audio: u64,
+    notices: u64,
+}
+
+/// Reads one ring from `from` on into `got`; returns where to start next time.
+fn read_ring(
+    ring: &crate::events::EventRing,
+    from: u64,
+    got: &mut Vec<crate::events::DropoutEvent>,
+    missing: &mut u64,
+) -> u64 {
+    use crate::events::Entry;
+    let n = ring.count();
+    let mut next = from;
+    while next < n {
+        match ring.get(next) {
+            Entry::Ready(e) => got.push(e),
+            Entry::Gone => *missing += 1,
+            Entry::Pending => break,
+        }
+        next += 1;
+    }
+    next
 }

@@ -79,7 +79,7 @@ pub enum WriteDone {
     Prefs(Result<(), String>),
 }
 
-/// Test aid: a disk that hangs, to see the status line's warning.
+/// Test aid: a disk that hangs, to see the alert.
 fn test_delay() {
     if let Some(ms) = std::env::var("BUBBLE_TEST_SLOW_SAVE_MS")
         .ok()
@@ -392,7 +392,7 @@ impl Writer {
     }
 
     /// Queues a job. If its thread has died it is started again; if that fails the
-    /// job is reported as failed (on the status line or in an alert). The disk is
+    /// job is reported as failed (in the page bar's alerts or an alert box). The disk is
     /// never touched on the caller's thread.
     pub fn submit(&self, job: WriteJob) {
         let lane = if is_autosave_lane(&job) { &self.auto } else { &self.main };
@@ -581,7 +581,7 @@ mod tests {
         }
         assert!(got, "the save waited for the stuck autosave thread");
         assert_eq!(std::fs::read(&file).unwrap(), b"saved");
-        // The stuck one is named for the status line.
+        // The stuck one is named for the alert.
         assert_eq!(
             w.slow(Duration::ZERO),
             Some(("stalled.test".to_string(), true))

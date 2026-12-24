@@ -35,6 +35,18 @@ use framebuffer::Framebuffer;
 mod uniform_array;
 use uniform_array::UniformArray;
 
+/// Bubble: the shader programs of windows whose OpenGL contexts share their objects, each
+/// compiled once, by the first window to use it (macOS, B-133: Apple's OpenGL keeps what it
+/// made of every program ever compiled until the process ends, whatever is deleted, so a
+/// set for each window opened was never given back).
+///
+/// A renderer holds them for as long as it lives, so they outlive the window that made them
+/// and are deleted by the last renderer, with its context current. A program's uniforms go
+/// with it from window to window: `render` and `select_main_program` set them all again.
+/// Everything else (blending, stencil, textures and buffers bound) belongs to a context.
+#[derive(Debug, Default)]
+pub struct SharedPrograms(std::cell::RefCell<FnvHashMap<(u8, bool), Rc<MainProgram>>>);
+
 /// Represents an OpenGL renderer.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
@@ -47,12 +59,14 @@ pub struct OpenGl {
     // All types of the vertex/fragment shader, indexed by shader_type when has_glyph_texture is true
     // Bubble: compiled when first used (see `main_program`): a compile takes 20 ms or more on
     // some drivers, there are 16 of them, every window has its own, and few are needed.
-    main_programs_with_glyph_texture: [OnceCell<Option<MainProgram>>; 11],
+    main_programs_with_glyph_texture: [OnceCell<Option<Rc<MainProgram>>>; 11],
     // Same shader programs but with has_glyph_texture being false
-    main_programs_without_glyph_texture: [OnceCell<Option<MainProgram>>; 11],
+    main_programs_without_glyph_texture: [OnceCell<Option<Rc<MainProgram>>>; 11],
     // Made at the start, so a driver that can't compile them is found out there. Also stands
     // in if a later compile fails.
-    fill_color_program: MainProgram,
+    fill_color_program: Rc<MainProgram>,
+    // Bubble: where the programs come from if this context shares them (macOS).
+    shared: Option<Rc<SharedPrograms>>,
     // Bubble: `Some` when linked program binaries can be cached in this context (see
     // `program::driver_key`).
     program_driver: Option<String>,
@@ -105,7 +119,7 @@ impl OpenGl {
         });
         let version = context.get_parameter_string(glow::VERSION);
         let is_opengles_2_0 = version.starts_with("OpenGL ES 2.");
-        Self::new_from_context(context, is_opengles_2_0, found.get() == 7)
+        Self::new_from_context(context, is_opengles_2_0, found.get() == 7, None)
     }
 
     /// Creates a new OpenGL renderer from a function loader that takes C-style strings.
@@ -115,6 +129,22 @@ impl OpenGl {
     /// and create a valid OpenGL context.
     #[cfg(not(target_arch = "wasm32"))]
     pub unsafe fn new_from_function_cstr<F>(load_fn: F) -> Result<Self, ErrorKind>
+    where
+        F: FnMut(&std::ffi::CStr) -> *const c_void,
+    {
+        Self::new_from_function_cstr_sharing(load_fn, None)
+    }
+
+    /// Bubble: as `new_from_function_cstr`, with the programs of other renderers.
+    ///
+    /// # Safety
+    /// As there. The context must share its objects with those of every other renderer given
+    /// the same `shared`, and all must be used on one thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unsafe fn new_from_function_cstr_sharing<F>(
+        load_fn: F,
+        shared: Option<Rc<SharedPrograms>>,
+    ) -> Result<Self, ErrorKind>
     where
         F: FnMut(&std::ffi::CStr) -> *const c_void,
     {
@@ -128,7 +158,7 @@ impl OpenGl {
         });
         let version = context.get_parameter_string(glow::VERSION);
         let is_opengles_2_0 = version.starts_with("OpenGL ES 2.");
-        Self::new_from_context(context, is_opengles_2_0, found.get() == 7)
+        Self::new_from_context(context, is_opengles_2_0, found.get() == 7, shared)
     }
 
     /// Creates a new OpenGL renderer from a Glutin display.
@@ -155,10 +185,15 @@ impl OpenGl {
         };
 
         let context = glow::Context::from_webgl2_context(webgl2_context);
-        Self::new_from_context(context, true, false)
+        Self::new_from_context(context, true, false, None)
     }
 
-    fn new_from_context(context: glow::Context, is_opengles_2_0: bool, binary_entry_points: bool) -> Result<Self, ErrorKind> {
+    fn new_from_context(
+        context: glow::Context,
+        is_opengles_2_0: bool,
+        binary_entry_points: bool,
+        shared: Option<Rc<SharedPrograms>>,
+    ) -> Result<Self, ErrorKind> {
         let debug = cfg!(debug_assertions);
         let antialias = true;
 
@@ -166,7 +201,7 @@ impl OpenGl {
 
         let program_driver = program::driver_key(&context, binary_entry_points);
         let fill_color_program =
-            MainProgram::new(&context, antialias, ShaderType::FillColor, false, program_driver.as_deref())?;
+            Self::make_program(&context, antialias, ShaderType::FillColor, false, program_driver.as_deref(), &shared)?;
 
         let mut opengl = Self {
             debug,
@@ -177,6 +212,7 @@ impl OpenGl {
             main_programs_with_glyph_texture: Default::default(),
             main_programs_without_glyph_texture: Default::default(),
             fill_color_program,
+            shared,
             program_driver,
             programs_bound: 0,
             first_use_pending: false,
@@ -225,6 +261,27 @@ impl OpenGl {
         })
     }
 
+    // Bubble: a program from the shared ones, or compiled (and then shared). One that failed
+    // to compile is not remembered for the other windows.
+    fn make_program(
+        context: &Rc<glow::Context>,
+        antialias: bool,
+        shader: ShaderType,
+        with_glyphs: bool,
+        driver: Option<&str>,
+        shared: &Option<Rc<SharedPrograms>>,
+    ) -> Result<Rc<MainProgram>, ErrorKind> {
+        let key = (shader.to_u8(), with_glyphs);
+        if let Some(program) = shared.as_ref().and_then(|s| s.0.borrow().get(&key).cloned()) {
+            return Ok(program);
+        }
+        let program = Rc::new(MainProgram::new(context, antialias, shader, with_glyphs, driver)?);
+        if let Some(shared) = shared {
+            shared.0.borrow_mut().insert(key, program.clone());
+        }
+        Ok(program)
+    }
+
     // Bubble: optional (`BUBBLE_SHADER_PREWARM=1`): the first context builds every program at
     // start-up to fill the binary cache. Off by default: measured on a Surface Go 3 (Intel UHD
     // 615), it added ~0.3 s before the first frame and made Cart Setup slower to open
@@ -249,12 +306,13 @@ impl OpenGl {
                 if let Some(shader) = Self::program_shader(index, with_glyphs) {
                     slot.get_or_init(|| {
                         prof::PREWARM_COUNT.fetch_add(1, Relaxed);
-                        MainProgram::new(
+                        Self::make_program(
                             &self.context,
                             self.antialias,
                             shader,
                             with_glyphs,
                             self.program_driver.as_deref(),
+                            &self.shared,
                         )
                         .ok()
                     });
@@ -797,12 +855,13 @@ impl OpenGl {
         programs[self.current_program as usize]
             .get_or_init(|| {
                 let shader = Self::program_shader(self.current_program as usize, with_glyphs)?;
-                MainProgram::new(
+                Self::make_program(
                     &self.context,
                     self.antialias,
                     shader,
                     with_glyphs,
                     self.program_driver.as_deref(),
+                    &self.shared,
                 )
                 .ok()
             })
@@ -869,6 +928,15 @@ impl Renderer for OpenGl {
         let render_start = prof::begin();
         self.current_program = 0;
         self.main_program().bind();
+        // Bubble: a shared program comes with what the last window to use it set. Its other
+        // uniform (`set_config`) is set for every draw. A frame begins by choosing its target,
+        // which sets the view as well; this does not count on it.
+        if self.shared.is_some() {
+            let program = self.main_program();
+            program.set_tex(0);
+            program.set_glyphtex(1);
+            program.set_view(self.view);
+        }
         self.note_bind();
 
         unsafe {
